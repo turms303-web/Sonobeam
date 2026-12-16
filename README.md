@@ -1,4 +1,4 @@
-# Sonobeam
+# SonoBeam
 
 **Sonobeam** è un broadcast audio encoder in Python progettato per **NetBSD 11.1**, disponibile sia in versione a riga di comando (`Sonobeam.py`) sia con interfaccia grafica Tkinter (`SonoBeam_gui.py`).
 
