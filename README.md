@@ -1,4 +1,5 @@
-<img width="1024" height="1024" alt="image_f4607a2d" src="https://github.com/user-attachments/assets/662ec0a3-e114-4380-8d1e-9eb93b656ce8" />
+<img width="150" height="150" alt="SonoBeam" src="https://github.com/user-attachments/assets/bc718b21-408c-4841-8eb3-0ccaa6c7ff07" />
+
 
 
 # SonoBeam
