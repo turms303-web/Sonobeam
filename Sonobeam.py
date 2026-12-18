@@ -721,7 +721,7 @@ def main():
                     enc_proc = None
 
             sys.stdout.write("\033[H\033[J")
-            sys.stdout.write("=== NETBUTT PYTHON (NetBSD 11.1) ===\n")
+            sys.stdout.write("=== SonoBeam PYTHON (NetBSD 11.1) ===\n")
             sys.stdout.write(
                 f"Server : {srv.proto.upper()} {srv.host}:{srv.port}{srv.mount} "
                 f"({'CONNECTED' if connected else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"

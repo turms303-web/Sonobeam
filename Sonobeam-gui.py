@@ -16,7 +16,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from netbutt import (
+from Sonobeam import (
     BroadcastConfig,
     BroadcastSender,
     ProtocolQualityConfig,
@@ -134,10 +134,10 @@ class VuMeterCanvas(tk.Canvas):
         )
 
 
-class NetButtTkApp:
+class SonoBeamTkApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("netbutt — Broadcast Studio (NetBSD 11.1)")
+        self.root.title("SonoBeam — Broadcast Studio (NetBSD 11.1)")
         self.root.configure(bg="#0d1117")
         self.root.resizable(False, False)
 
@@ -1052,7 +1052,7 @@ class NetButtTkApp:
 
 def main():
     root = tk.Tk()
-    app = NetButtTkApp(root)
+    app = SonoBeamTkApp(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
     root.mainloop()
 
