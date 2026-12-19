@@ -205,7 +205,36 @@ def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
     return f"  {label} [{''.join(bar)}] RMS {rms_db:6.1f} dB | PEAK {peak_hold_db:6.1f} dB"
 
 
+def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int) -> bool:
+    """Imposta formato record slinear_le 16-bit su NetBSD se audioctl è disponibile."""
+    audioctl_bin = shutil.which("audioctl")
+    if not audioctl_bin:
+        return False
+    cmd = [
+        audioctl_bin,
+        "-d",
+        audio_dev,
+        "-w",
+        f"record.rate={int(sample_rate)}",
+        f"record.channels={int(channels)}",
+        "record.precision=16",
+        "record.encoding=slinear_le",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
+
     """Restituisce il riepilogo dettagliato della qualità per il codec attivo."""
     c = cfg.codec.lower()
     if c in ("aac", "aac+"):
@@ -314,6 +343,8 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
 
         if cfg.mp3_mode == "vbr":
             cmd += ["-q:a", str(cfg.mp3_vbr_q)]
+        elif cfg.mp3_mode == "abr":
+            cmd += ["-abr", "1", "-b:a", f"{cfg.mp3_bitrate_kbps}k"]
         else:
             cmd += ["-b:a", f"{cfg.mp3_bitrate_kbps}k"]
         cmd += ["-f", "mp3"]
@@ -357,13 +388,16 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
     cmd.append("pipe:1")
 
     try:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+        return proc
     except OSError:
         return None
 
@@ -437,7 +471,7 @@ class BroadcastSender:
             ctype = CONTENT_TYPES.get(self.cfg.codec.lower(), "audio/mpeg")
             br = self._bitrate_for_header()
             pub_flag = "1" if self.srv.public else "0"
-            song_hdr = self.cfg.song_title.replace("\r", "").replace("\n", "")
+
 
             if self.srv.proto.lower() == "icecast":
                 auth = base64.b64encode(f"{self.srv.user}:{self.srv.password}".encode("utf-8")).decode("ascii")
@@ -453,8 +487,9 @@ class BroadcastSender:
                     f"ice-bitrate: {br}\r\n"
                     f"ice-audio-info: bitrate={br};samplerate={self.cfg.sample_rate};channels={self.cfg.channels}\r\n"
                     f"icy-metadata: 1\r\n"
-                    f"icy-name: {song_hdr}\r\n"
+                    f"icy-name: {self.srv.name}\r\n"
                     f"\r\n"
+
                 )
             else:
                 req = (
@@ -620,16 +655,23 @@ def main():
     parser.add_argument("--title", default="Artista - Titolo Brano")
     args = parser.parse_args()
 
+    srv_name = args.name.replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Stream"
+    srv_genre = args.genre.replace("\r", "").replace("\n", "").strip() or "Live"
     srv = ServerConfig(
-        name=args.name,
-        genre=args.genre,
+        name=srv_name,
+        genre=srv_genre,
         proto=args.proto,
         host=args.host,
         port=args.port,
         mount=args.mount,
         user=args.user,
         password=args.password,
+        quality=ProtocolQualityConfig(
+            icecast_bitrate_kbps=args.bitrate,
+            shoutcast_bitrate_kbps=args.bitrate,
+        ),
     )
+
     cfg = BroadcastConfig(
         audio_dev=args.dev,
         sample_rate=args.rate,
@@ -648,11 +690,17 @@ def main():
     rec_fp = open(cfg.record_path, "wb") if cfg.record_local else None
     enc_proc = build_ffmpeg_encoder(srv, cfg)
 
+    configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels)
     audio_fd = None
     try:
         audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         audio_fd = None
+        sys.stderr.write(
+            f"[AVVISO] Impossibile aprire {cfg.audio_dev}: attivo tono di test 440 Hz.\n"
+        )
+        sys.stderr.flush()
+
 
     frames_per_block = 1024
     block_bytes = frames_per_block * cfg.channels * 2
@@ -707,9 +755,13 @@ def main():
                         rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
                         if not rlist:
                             break
-                        encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                        try:
+                            encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                        except BlockingIOError:
+                            break
                         if not encoded:
                             break
+
                         if rec_fp:
                             rec_fp.write(encoded)
                         connected, q_bytes = sender.send_buffered(encoded)
@@ -723,7 +775,7 @@ def main():
             sys.stdout.write("\033[H\033[J")
             sys.stdout.write("=== SonoBeam PYTHON (NetBSD 11.1) ===\n")
             sys.stdout.write(
-                f"Server : {srv.proto.upper()} {srv.host}:{srv.port}{srv.mount} "
+                f"Server : {srv.proto.upper()} {srv.name} — {srv.host}:{srv.port}{srv.mount} "
                 f"({'CONNECTED' if connected else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
             )
             sys.stdout.write(f"Detail : {effective_quality_summary(srv, cfg)}\n")
