@@ -8,6 +8,8 @@ gestisce Content-Type corretti e permette di configurare la qualità per codec/p
 import argparse
 import base64
 from collections import deque
+from dataclasses import asdict, dataclass, field
+import json
 import math
 import os
 import select
@@ -19,17 +21,45 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any, Deque, Dict, List, Optional, Tuple
 import urllib.parse
-from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
 
 RUNNING = True
+
+# Percorsi di configurazione in stile Aggro Fortezza per NetBSD
+BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
+PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "presets.d")
+CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
+BACKUP_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf.bak")
+INIT_MARKER_PATH = os.path.join(BASE_CONFIG_DIR, ".sonobeam-initialized")
+PAD_ACTIVE_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.conf")
+PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
 
 
 def handle_sig(signum, frame):
     global RUNNING
     RUNNING = False
 
+
+def remove_if_exists(path: str) -> None:
+    if os.path.lexists(path):
+        os.remove(path)
+
+
+def is_pad_loopback_active() -> bool:
+    return os.path.exists(PAD_ACTIVE_PATH)
+
+
+def generate_pad_loopback_content(pad_dev: str = "/dev/pad0", sample_rate: int = 48000, channels: int = 2) -> str:
+    data = {
+        "description": "SonoBeam Virtual Loopback (NetBSD pad)",
+        "device": pad_dev,
+        "sample_rate": int(sample_rate),
+        "channels": int(channels),
+        "precision": 16,
+        "encoding": "slinear_le",
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 @dataclass
 class ProtocolQualityConfig:
@@ -60,54 +90,67 @@ class ServerConfig:
 @dataclass
 class BroadcastConfig:
     audio_dev: str = "/dev/audio"
-    sample_rate: int = 44100
+    sample_rate: int = 48000
     channels: int = 2
-    codec: str = "aac"  # "aac" | "mp3" | "vorbis" | "opus" | "flac" | "wav"
+    # Gerarchia qualitativa: 1. opus -> 2. vorbis -> 3. aac -> 4. mp3 -> 5. flac -> 6. wav
+    codec: str = "opus"
     bitrate_kbps: int = 128
 
-    # AAC opzioni dettagliate
-    aac_profile: str = "aac_lc"       # "aac_lc" | "he_aac" | "he_aac_v2"
-    aac_rate_mode: str = "cbr"        # "cbr" | "vbr" | "abr"
-    aac_vbr_q: int = 3                # 1 .. 5
-    aac_stereo_mode: str = "stereo"   # "joint_stereo" | "stereo" | "mono"
-
-    # MP3 opzioni dettagliate
-    mp3_mode: str = "cbr"             # "cbr" | "vbr" | "abr"
-    mp3_bitrate_kbps: int = 192
-    mp3_vbr_q: int = 2                # 0 .. 9
-    mp3_stereo_mode: str = "joint_stereo"  # "joint_stereo" | "stereo" | "mono"
-    mp3_enc_quality: str = "standard" # "high" | "standard" | "fast"
-
-    # Vorbis opzioni dettagliate
-    vorbis_mode: str = "vbr"          # "vbr" | "cbr" | "abr"
-    vorbis_q: float = 5.0             # -1.0 .. 10.0
-    vorbis_bitrate_kbps: int = 160
-    vorbis_channels: int = 2
-
-    # Opus opzioni dettagliate
+    # 1. Opus opzioni dettagliate (Priorità Massima)
     opus_mode: str = "vbr"            # "vbr" | "cbr" | "constrained_vbr"
     opus_bitrate_kbps: int = 128
     opus_frame_ms: str = "20"         # "2.5" | "5" | "10" | "20" | "40" | "60"
     opus_complexity: int = 10         # 0 .. 10
     opus_channels: int = 2
 
-    # FLAC opzioni dettagliate
+    # 2. Vorbis opzioni dettagliate (Seconda Scelta Lossy)
+    vorbis_mode: str = "vbr"          # "vbr" | "cbr" | "abr"
+    vorbis_q: float = 5.0             # -1.0 .. 10.0
+    vorbis_bitrate_kbps: int = 160
+    vorbis_channels: int = 2
+
+    # 3. AAC opzioni dettagliate (Terza Scelta Lossy)
+    aac_profile: str = "aac_lc"       # "aac_lc" | "he_aac" | "he_aac_v2"
+    aac_rate_mode: str = "cbr"        # "cbr" | "vbr" | "abr"
+    aac_vbr_q: int = 3                # 1 .. 5
+    aac_stereo_mode: str = "stereo"   # "joint_stereo" | "stereo" | "mono"
+
+    # 4. MP3 opzioni dettagliate (Quarta Scelta Lossy)
+    mp3_mode: str = "cbr"             # "cbr" | "vbr" | "abr"
+    mp3_bitrate_kbps: int = 192
+    mp3_vbr_q: int = 2                # 0 .. 9
+    mp3_stereo_mode: str = "joint_stereo"  # "joint_stereo" fino a 192k, "stereo" a 320k
+    mp3_enc_quality: str = "standard" # "high" | "standard" | "fast"
+
+    # 5. FLAC opzioni dettagliate (Quinto Livello Lossless)
     flac_level: int = 5               # 0 .. 8
-    flac_rate: int = 44100
+    flac_rate: int = 48000
     flac_channels: int = 2
 
-    # WAV opzioni dettagliate
+    # 6. WAV opzioni dettagliate (Sesto Livello PCM Non Compresso)
     wav_sample_fmt: str = "pcm_s16le" # "pcm_s16le" | "pcm_s24le" | "pcm_f32le"
-    wav_rate: int = 44100
+    wav_rate: int = 48000
     wav_channels: int = 2
+
+    # DSP, Resampler libsoxr & Dither (stile Aggro SPA)
+    resample_disable: bool = True     # True = bit-perfect bypass se rate coincide
+    resample_precision: int = 20      # 16 (veloce) .. 28 (VHQ master)
+    resample_phase: str = "linear"    # "linear" | "minimum" (zero pre-ringing) | "intermediate"
+    resample_cutoff: float = 0.0      # 0.00 = automatico, oppure 0.80 .. 0.99
+    dither_method: str = "none"       # "none" | "rectangular" | "triangular" | "shibata" | "lipshitz"
+    channelmix_lock: bool = True      # Preserva bilanciamento L/R senza normalizzazioni
+
+    # Kernel NetBSD audioctl & Loopback pad(4)
+    kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel NetBSD in ms
+    pad_device: str = "/dev/pad0"
+    active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
 
     stereo_mode: str = "joint_stereo"
     input_gain_db: float = 0.0
     output_gain_db: float = 0.0
     record_local: bool = False
-    record_path: str = "broadcast_python.aac"
+    record_path: str = "broadcast_python.opus"
     song_title: str = "Artista - Titolo Brano"
-
 
 @dataclass
 class VuMeterState:
@@ -205,11 +248,12 @@ def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
     return f"  {label} [{''.join(bar)}] RMS {rms_db:6.1f} dB | PEAK {peak_hold_db:6.1f} dB"
 
 
-def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int) -> bool:
-    """Imposta formato record slinear_le 16-bit su NetBSD se audioctl è disponibile."""
+def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int, blk_ms: int = 20) -> bool:
+    """Imposta formato record slinear_le 16-bit, rate e blk_ms su NetBSD se audioctl è disponibile."""
     audioctl_bin = shutil.which("audioctl")
     if not audioctl_bin:
         return False
+    safe_blk = max(5, min(200, int(blk_ms)))
     cmd = [
         audioctl_bin,
         "-d",
@@ -219,6 +263,7 @@ def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int) -> b
         f"record.channels={int(channels)}",
         "record.precision=16",
         "record.encoding=slinear_le",
+        f"record.blk_ms={safe_blk}",
     ]
     try:
         res = subprocess.run(
@@ -228,10 +273,74 @@ def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int) -> b
             timeout=2.0,
             check=False,
         )
+        if res.returncode != 0:
+            # Fallback se il driver specifico non supporta record.blk_ms
+            cmd_fallback = cmd[:-1]
+            res = subprocess.run(
+                cmd_fallback,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
+
+def read_netbsd_audio_status(audio_dev: str = "/dev/audio") -> str:
+    """Legge lo stato live del kernel audio(4) tramite audioctl -a (equivalente pw-top)."""
+    audioctl_bin = shutil.which("audioctl")
+    if not audioctl_bin:
+        return f"audioctl non trovato nel sistema (dispositivo configurato: {audio_dev})."
+    try:
+        res = subprocess.run(
+            [audioctl_bin, "-d", audio_dev, "-a"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if not lines:
+            err = res.stderr.strip()
+            return f"Nessun dato da audioctl su {audio_dev}" + (f": {err}" if err else ".")
+        return "\n".join(lines[:28])
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"Errore interrogazione audioctl ({audio_dev}): {exc}"
+
+
+def detect_ffmpeg_encoders() -> Dict[str, bool]:
+    """Verifica quali encoder audio della gerarchia sono disponibili in ffmpeg."""
+    available = {
+        "opus": False,
+        "vorbis": False,
+        "aac": False,
+        "mp3": False,
+        "flac": False,
+        "wav": False,
+    }
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return available
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        out = res.stdout
+        available["opus"] = "libopus" in out
+        available["vorbis"] = "libvorbis" in out
+        available["aac"] = " aac " in out or "libfdk_aac" in out
+        available["mp3"] = "libmp3lame" in out
+        available["flac"] = " flac " in out
+        available["wav"] = "pcm_s16le" in out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return available
 
 def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
 
@@ -265,7 +374,7 @@ def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
 
 
 def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[subprocess.Popen]:
-    """Avvia ffmpeg applicando tutte le opzioni specifiche del formato/codec selezionato."""
+    """Avvia ffmpeg applicando pipeline DSP (soxr/dither) e opzioni specifiche del codec."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return None
@@ -277,23 +386,48 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
     out_rate = cfg.sample_rate
     out_ch = cfg.channels
 
-    if codec == "flac":
-        out_rate = cfg.flac_rate
-        out_ch = cfg.flac_channels
-    elif codec == "wav":
-        out_rate = cfg.wav_rate
-        out_ch = cfg.wav_channels
+    if codec == "opus":
+        # Opus lavora nativamente a 48 kHz
+        out_rate = 48000
+        out_ch = cfg.opus_channels
     elif codec == "vorbis":
         out_ch = cfg.vorbis_channels
-    elif codec == "opus":
-        out_ch = cfg.opus_channels
-    elif codec == "mp3":
-        out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, cfg.channels)
     elif codec in ("aac", "aac+"):
         if cfg.aac_stereo_mode == "mono":
             out_ch = 1
         elif cfg.aac_profile == "he_aac_v2":
             out_ch = 2
+    elif codec == "mp3":
+        out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, cfg.channels)
+    elif codec == "flac":
+        out_rate = cfg.flac_rate
+        out_ch = cfg.flac_channels
+    elif codec == "wav":
+        out_rate = cfg.wav_rate
+        out_ch = cfg.wav_channels
+
+    # Costruzione catena filtri DSP (equivalente stream.properties / SPA di Aggro)
+    af_filters: List[str] = []
+    needs_resample = (in_rate != out_rate) or (not cfg.resample_disable)
+    has_dither = cfg.dither_method != "none"
+
+    if needs_resample or has_dither:
+        aresample_opts = [f"out_sample_rate={out_rate}"]
+        if needs_resample:
+            prec = max(16, min(28, int(cfg.resample_precision)))
+            aresample_opts.append("resampler=soxr")
+            aresample_opts.append(f"precision={prec}")
+            if cfg.resample_phase == "minimum":
+                aresample_opts.append("phase_shift=0")
+            elif cfg.resample_phase == "intermediate":
+                aresample_opts.append("phase_shift=25")
+            else:
+                aresample_opts.append("phase_shift=50")
+            if 0.50 <= float(cfg.resample_cutoff) <= 0.99:
+                aresample_opts.append(f"cutoff={float(cfg.resample_cutoff):.2f}")
+        if has_dither:
+            aresample_opts.append(f"dither_method={cfg.dither_method}")
+        af_filters.append("aresample=" + ":".join(aresample_opts))
 
     cmd = [
         ffmpeg_bin,
@@ -308,6 +442,10 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
         str(in_ch),
         "-i",
         "pipe:0",
+    ]
+    if af_filters:
+        cmd += ["-af", ",".join(af_filters)]
+    cmd += [
         "-ar",
         str(out_rate),
         "-ac",
@@ -627,6 +765,199 @@ class BroadcastSender:
             self.sock = None
 
 
+def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
+    """
+    Adatta automaticamente i parametri del codec attivo alla fascia del preset TX.
+    - Sotto 128 kbps (tx_96): privilegia Opus / Vorbis; MP3 usa joint_stereo.
+    - 128-192 kbps (tx_128 / tx_192): privilegia Opus; MP3 usa joint_stereo.
+    - 320 kbps (tx_320): massima fedeltà; MP3 commuta su stereo puro (L/R).
+    """
+    t = (tier or "custom").lower()
+    if t == "custom":
+        return
+
+    c = cfg.codec.lower()
+    base_rate = int(cfg.sample_rate)
+
+    if t == "tx_96":
+        if c == "opus":
+            cfg.opus_mode = "vbr"
+            cfg.opus_bitrate_kbps = 96
+            cfg.opus_frame_ms = "20"
+            cfg.opus_complexity = 10
+        elif c == "vorbis":
+            cfg.vorbis_mode = "cbr"
+            cfg.vorbis_bitrate_kbps = 96
+            cfg.vorbis_q = 2.0
+        elif c in ("aac", "aac+"):
+            cfg.aac_profile = "aac_lc"
+            cfg.aac_rate_mode = "cbr"
+            cfg.bitrate_kbps = 96
+            cfg.aac_stereo_mode = "stereo"
+        elif c == "mp3":
+            cfg.mp3_mode = "cbr"
+            cfg.mp3_bitrate_kbps = 96
+            cfg.mp3_stereo_mode = "joint_stereo"
+            cfg.mp3_enc_quality = "standard"
+        elif c == "flac":
+            cfg.flac_rate = base_rate
+        elif c == "wav":
+            cfg.wav_rate = base_rate
+
+    elif t == "tx_128":
+        if c == "opus":
+            cfg.opus_mode = "vbr"
+            cfg.opus_bitrate_kbps = 128
+            cfg.opus_frame_ms = "20"
+            cfg.opus_complexity = 10
+        elif c == "vorbis":
+            cfg.vorbis_mode = "vbr"
+            cfg.vorbis_bitrate_kbps = 128
+            cfg.vorbis_q = 4.0
+        elif c in ("aac", "aac+"):
+            cfg.aac_profile = "aac_lc"
+            cfg.aac_rate_mode = "cbr"
+            cfg.bitrate_kbps = 128
+            cfg.aac_stereo_mode = "stereo"
+        elif c == "mp3":
+            cfg.mp3_mode = "cbr"
+            cfg.mp3_bitrate_kbps = 128
+            cfg.mp3_stereo_mode = "joint_stereo"
+            cfg.mp3_enc_quality = "standard"
+        elif c == "flac":
+            cfg.flac_rate = base_rate
+        elif c == "wav":
+            cfg.wav_rate = base_rate
+
+    elif t == "tx_192":
+        if c == "opus":
+            cfg.opus_mode = "vbr"
+            cfg.opus_bitrate_kbps = 192
+            cfg.opus_frame_ms = "20"
+            cfg.opus_complexity = 10
+        elif c == "vorbis":
+            cfg.vorbis_mode = "vbr"
+            cfg.vorbis_bitrate_kbps = 192
+            cfg.vorbis_q = 6.0
+        elif c in ("aac", "aac+"):
+            cfg.aac_profile = "aac_lc"
+            cfg.aac_rate_mode = "cbr"
+            cfg.bitrate_kbps = 192
+            cfg.aac_stereo_mode = "stereo"
+        elif c == "mp3":
+            cfg.mp3_mode = "cbr"
+            cfg.mp3_bitrate_kbps = 192
+            cfg.mp3_stereo_mode = "joint_stereo"
+            cfg.mp3_enc_quality = "high"
+        elif c == "flac":
+            cfg.flac_rate = base_rate
+        elif c == "wav":
+            cfg.wav_rate = base_rate
+
+    elif t == "tx_320":
+        if c == "opus":
+            cfg.opus_mode = "vbr"
+            cfg.opus_bitrate_kbps = 256
+            cfg.opus_frame_ms = "20"
+            cfg.opus_complexity = 10
+        elif c == "vorbis":
+            cfg.vorbis_mode = "vbr"
+            cfg.vorbis_bitrate_kbps = 320
+            cfg.vorbis_q = 9.0
+        elif c in ("aac", "aac+"):
+            cfg.aac_profile = "aac_lc"
+            cfg.aac_rate_mode = "cbr"
+            cfg.bitrate_kbps = 320
+            cfg.aac_stereo_mode = "stereo"
+        elif c == "mp3":
+            cfg.mp3_mode = "cbr"
+            cfg.mp3_bitrate_kbps = 320
+            cfg.mp3_stereo_mode = "stereo"
+            cfg.mp3_enc_quality = "high"
+        elif c == "flac":
+            cfg.flac_rate = base_rate
+        elif c == "wav":
+            cfg.wav_rate = base_rate
+
+
+def serialize_full_config(srv: ServerConfig, cfg: BroadcastConfig) -> str:
+    payload = {
+        "version": "2.0-aggro-netbsd",
+        "server": asdict(srv),
+        "broadcast": asdict(cfg),
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+
+def save_full_config(srv: ServerConfig, cfg: BroadcastConfig, path: str = CONFIG_PATH) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write(serialize_full_config(srv, cfg))
+
+
+def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, BroadcastConfig]]:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            raw = json.load(fp)
+        srv_raw = raw.get("server", {})
+        qual_raw = srv_raw.pop("quality", {}) if isinstance(srv_raw, dict) else {}
+        q_cfg = ProtocolQualityConfig(**{k: v for k, v in qual_raw.items() if k in ProtocolQualityConfig.__dataclass_fields__})
+        srv = ServerConfig(
+            **{k: v for k, v in srv_raw.items() if k in ServerConfig.__dataclass_fields__ and k != "quality"},
+            quality=q_cfg,
+        )
+        brd_raw = raw.get("broadcast", {})
+        cfg = BroadcastConfig(**{k: v for k, v in brd_raw.items() if k in BroadcastConfig.__dataclass_fields__})
+        return srv, cfg
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def initialize_config_env() -> None:
+    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+    os.makedirs(PRESETS_DIR, exist_ok=True)
+    default_srv = ServerConfig(mount="/live.opus")
+    default_cfg = BroadcastConfig()
+    if not os.path.exists(BACKUP_PATH):
+        save_full_config(default_srv, default_cfg, BACKUP_PATH)
+    if not os.path.exists(INIT_MARKER_PATH):
+        if not os.path.exists(CONFIG_PATH):
+            save_full_config(default_srv, default_cfg, CONFIG_PATH)
+        if not os.path.exists(PAD_ACTIVE_PATH) and not os.path.exists(PAD_DISABLED_PATH):
+            with open(PAD_DISABLED_PATH, "w", encoding="utf-8") as fp:
+                fp.write(generate_pad_loopback_content())
+        with open(INIT_MARKER_PATH, "w", encoding="utf-8") as fp:
+            fp.write("initialized\n")
+
+
+def restore_config_from_backup() -> Tuple[ServerConfig, BroadcastConfig, bool]:
+    loaded = load_full_config(BACKUP_PATH)
+    if loaded is not None:
+        srv, cfg = loaded
+        save_full_config(srv, cfg, CONFIG_PATH)
+        return srv, cfg, True
+    srv = ServerConfig(mount="/live.opus")
+    cfg = BroadcastConfig()
+    save_full_config(srv, cfg, CONFIG_PATH)
+    return srv, cfg, False
+
+
+def set_pad_loopback_state(active: bool, pad_dev: str = "/dev/pad0", sample_rate: int = 48000, channels: int = 2) -> str:
+    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+    content = generate_pad_loopback_content(pad_dev=pad_dev, sample_rate=sample_rate, channels=channels)
+    if active:
+        remove_if_exists(PAD_DISABLED_PATH)
+        with open(PAD_ACTIVE_PATH, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        return PAD_ACTIVE_PATH
+    remove_if_exists(PAD_ACTIVE_PATH)
+    with open(PAD_DISABLED_PATH, "w", encoding="utf-8") as fp:
+        fp.write(content)
+    return PAD_DISABLED_PATH
+
+
 def main():
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
@@ -635,18 +966,18 @@ def main():
     parser.add_argument("--proto", default="icecast", choices=["icecast", "shoutcast"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--mount", default="/live.aac")
+    parser.add_argument("--mount", default="/live.opus")
     parser.add_argument("--user", default="source")
     parser.add_argument("--pass", dest="password", default="hackme")
     parser.add_argument("--name", default="NetBSD Strawberry Stream")
     parser.add_argument("--genre", default="Live")
     parser.add_argument("--dev", default="/dev/audio")
-    parser.add_argument("--rate", type=int, default=44100)
+    parser.add_argument("--rate", type=int, default=48000)
     parser.add_argument("--channels", type=int, default=2)
     parser.add_argument(
         "--codec",
-        default="aac",
-        choices=["aac", "mp3", "vorbis", "opus", "flac", "wav"],
+        default="opus",
+        choices=["opus", "vorbis", "aac", "mp3", "flac", "wav"],
     )
     parser.add_argument("--bitrate", type=int, default=128)
     parser.add_argument("--gain-in", type=float, default=0.0)

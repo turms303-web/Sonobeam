@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-SonoBeam_gui.py - Interfaccia grafica Tkinter per SonoBeam.py su NetBSD 11.1
-Tutte le opzioni di qualità e codifica sono ordinate per formato audio e ben visibili,
-con connessione rinforzata (backoff, buffer limitato e riavvio sicuro encoder).
+SonoBeam_gui.py - Audio Control Center & Broadcast Studio (NetBSD 11.1)
+Estetica e architettura a schede stile Aggro Fortezza, con gerarchia codec
+(Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV), preset TX adattivi,
+controllo DSP libsoxr/dither e gestione kernel audio(4) / pad(4).
 """
 
 import json
@@ -15,20 +16,90 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from Sonobeam import (
+    BACKUP_PATH,
+    BASE_CONFIG_DIR,
+    CONFIG_PATH,
+    PAD_ACTIVE_PATH,
+    PAD_DISABLED_PATH,
+    PRESETS_DIR,
     BroadcastConfig,
     BroadcastSender,
     ProtocolQualityConfig,
     ServerConfig,
     VuMeterState,
+    adapt_codec_to_tier,
     apply_gain_pcm16,
     build_ffmpeg_encoder,
     configure_netbsd_audio,
+    detect_ffmpeg_encoders,
     effective_quality_summary,
+    initialize_config_env,
+    is_pad_loopback_active,
+    load_full_config,
+    read_netbsd_audio_status,
+    remove_if_exists,
+    restore_config_from_backup,
+    save_full_config,
+    set_pad_loopback_state,
     update_vu_meter,
 )
+
+DETTAGLI_TECNICI = {
+    "codec-hierarchy": (
+        "• Gerarchia Qualitativa Codec (Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV):\n"
+        "- 1. Opus (Priorità Massima): codec moderno a bassa latenza nativo a 48 kHz, superiore su ogni bitrate (da 48 a 256+ kbps).\n"
+        "- 2. Ogg Vorbis: seconda scelta open-source, ideale per compatibilità Icecast e streaming trasparente VBR/CBR.\n"
+        "- 3. AAC / HE-AAC: indicato per player mobili/Safari su contenitore ADTS.\n"
+        "- 4. MP3 (LAME): usa Joint Stereo (Mid/Side) fino a 192 kbps per evitare artefatti e commuta su Stereo puro (L/R) a 320 kbps.\n"
+        "- 5. FLAC & 6. WAV: flussi lossless compressi o PCM non compressi per rete locale."
+    ),
+    "dsp-resample": (
+        "• Motore DSP & Resampler libsoxr (aresample):\n"
+        "- Bypass Bit-Perfect (resample.disable = true): se il rate di /dev/audio coincide con il codec, ffmpeg invia i campioni senza filtri.\n"
+        "- Precisione (16 - 28 bit): regola la profondità di calcolo del filtro polifase SoXR (20 bit standard, 28 bit VHQ Master).\n"
+        "- Fase / Controllo Ringing: 'linear' (50%, simmetrico), 'intermediate' (25%), 'minimum' (0%, elimina completamente il pre-ringing sui transienti)."
+    ),
+    "dsp-dither": (
+        "• Gestione Dither (dither_method):\n"
+        "- none: nessun dither applicato (consigliato per codifica lossy Opus/Vorbis/AAC/MP3 e bit-stream puro).\n"
+        "- rectangular / triangular (TPDF): linearizza l'errore di quantizzazione nella riduzione a 16-bit.\n"
+        "- shibata / lipshitz: noise shaping psicoacustico ad alta frequenza per uscite PCM/FLAC."
+    ),
+    "kernel-clock": (
+        "• Kernel Audio NetBSD (audioctl) & Famiglie Rate:\n"
+        "- Famiglia 48.0 kHz (48000 / 96000 Hz): frequenza nativa di Opus e standard studio/broadcast.\n"
+        "- Famiglia 44.1 kHz (22050 / 44100 Hz): frequenza nativa CD, ideale per MP3 e archivi 44.1k.\n"
+        "- Quantum / Blocco Kernel (record.blk_ms): dimensione in millisecondi dei blocchi DMA del kernel audio(4) (es. 20 ms)."
+    ),
+    "pad-loopback": (
+        "• Dispositivo Virtuale Loopback NetBSD (pad(4) / 10-pad-loopback.conf):\n"
+        "- Equivale al Virtual Sink di Aggro: permette di catturare l'audio riprodotto da player come Strawberry su NetBSD senza scheda fisica.\n"
+        "- Attivo (.conf) / Disattivato (.disable): sincronizza i parametri di cattura su ~/.config/sonobeam/."
+    ),
+    "preset-tx-96": (
+        "• Preset 96 kbps TX (Bassa Banda — Opus / Vorbis Privilegiati):\n"
+        "- Privilegia Opus 96 kbps VBR (48 kHz) con filtro SoXR anti-ringing a fase minima e dither disattivato.\n"
+        "- Se cambi codec manualmente dopo aver attivato questo preset, il sistema adatta automaticamente i parametri a 96 kbps (con MP3 in Joint Stereo)."
+    ),
+    "preset-tx-128": (
+        "• Preset 128 kbps TX (Standard Streaming — Opus Privilegiato):\n"
+        "- Privilegia Opus 128 kbps VBR (48 kHz) per trasparenza elevata con banda contenuta.\n"
+        "- Adatta automaticamente Vorbis (Q4), AAC (128k LC) o MP3 (128k Joint Stereo) in caso di cambio codec."
+    ),
+    "preset-tx-192": (
+        "• Preset 192 kbps TX (Alta Qualità Broadcast — Opus Privilegiato):\n"
+        "- Privilegia Opus 192 kbps VBR (48 kHz) con precisione SoXR a 24 bit.\n"
+        "- Adatta automaticamente Vorbis (Q6), AAC (192k LC) o MP3 (192k Joint Stereo High Quality) al cambio codec."
+    ),
+    "preset-tx-320": (
+        "• Preset 320 kbps TX (Master Studio — Trasparenza Massima):\n"
+        "- Privilegia Opus 256 kbps VBR (tetto trasparente Opus) con precisione DSP a 28 bit VHQ.\n"
+        "- Se selezioni MP3, commuta automaticamente su 320 kbps CBR in modalità Stereo puro (L/R indipendenti)."
+    ),
+}
 
 class StrawberryDbusReader:
     """Interroga Strawberry via D-Bus (MPRIS) per estrarre 'Artista - Titolo'."""
@@ -137,10 +208,19 @@ class VuMeterCanvas(tk.Canvas):
 
 class SonoBeamTkApp:
     def __init__(self, root: tk.Tk):
+        initialize_config_env()
+        self.available_encoders = detect_ffmpeg_encoders()
+
         self.root = root
-        self.root.title("SonoBeam — Broadcast Studio (NetBSD 11.1)")
-        self.root.configure(bg="#0d1117")
+        self.root.title("SonoBeam Fortezza — Audio Control Center (NetBSD 11.1)")
+        self.root.geometry("1180x740")
         self.root.resizable(False, False)
+
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
 
         self.streaming = False
         self.stop_event = threading.Event()
@@ -157,776 +237,656 @@ class SonoBeamTkApp:
         self.live_gain_out: float = 0.0
         self.live_auto_dbus: bool = True
 
-        # Ingresso & Formato attivo
+        # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
         self.var_dev = tk.StringVar(value="/dev/audio")
-        self.var_codec = tk.StringVar(value="aac")
-        self.var_rate = tk.StringVar(value="44100")
+        self.var_codec = tk.StringVar(value="opus")
+        self.var_rate = tk.StringVar(value="48000")
         self.var_channels = tk.StringVar(value="2")
+        self.var_active_tier = tk.StringVar(value="custom")
 
-        # AAC opzioni dettagliate
-        self.var_aac_profile = tk.StringVar(value="aac_lc")
-        self.var_aac_bitrate = tk.StringVar(value="128")
-        self.var_aac_rate_mode = tk.StringVar(value="cbr")
-        self.var_aac_vbr_q = tk.StringVar(value="3")
-        self.var_aac_stereo = tk.StringVar(value="stereo")
-
-        # MP3 opzioni dettagliate
-        self.var_mp3_mode = tk.StringVar(value="cbr")
-        self.var_mp3_bitrate = tk.StringVar(value="192")
-        self.var_mp3_vbr_q = tk.StringVar(value="2")
-        self.var_mp3_stereo = tk.StringVar(value="joint_stereo")
-        self.var_mp3_enc_q = tk.StringVar(value="standard")
-
-        # Vorbis opzioni dettagliate
-        self.var_vorbis_mode = tk.StringVar(value="vbr")
-        self.var_vorbis_q = tk.StringVar(value="5.0")
-        self.var_vorbis_bitrate = tk.StringVar(value="160")
-        self.var_vorbis_ch = tk.StringVar(value="2")
-
-        # Opus opzioni dettagliate
+        # 1. Opus opzioni dettagliate (Priorità Massima)
         self.var_opus_mode = tk.StringVar(value="vbr")
         self.var_opus_bitrate = tk.StringVar(value="128")
         self.var_opus_frame = tk.StringVar(value="20")
         self.var_opus_comp = tk.StringVar(value="10")
         self.var_opus_ch = tk.StringVar(value="2")
 
-        # FLAC opzioni dettagliate
+        # 2. Vorbis opzioni dettagliate
+        self.var_vorbis_mode = tk.StringVar(value="vbr")
+        self.var_vorbis_q = tk.StringVar(value="5.0")
+        self.var_vorbis_bitrate = tk.StringVar(value="160")
+        self.var_vorbis_ch = tk.StringVar(value="2")
+
+        # 3. AAC opzioni dettagliate
+        self.var_aac_profile = tk.StringVar(value="aac_lc")
+        self.var_aac_bitrate = tk.StringVar(value="128")
+        self.var_aac_rate_mode = tk.StringVar(value="cbr")
+        self.var_aac_vbr_q = tk.StringVar(value="3")
+        self.var_aac_stereo = tk.StringVar(value="stereo")
+
+        # 4. MP3 opzioni dettagliate
+        self.var_mp3_mode = tk.StringVar(value="cbr")
+        self.var_mp3_bitrate = tk.StringVar(value="192")
+        self.var_mp3_vbr_q = tk.StringVar(value="2")
+        self.var_mp3_stereo = tk.StringVar(value="joint_stereo")
+        self.var_mp3_enc_q = tk.StringVar(value="standard")
+
+        # 5. FLAC opzioni dettagliate
         self.var_flac_level = tk.StringVar(value="5")
-        self.var_flac_rate = tk.StringVar(value="44100")
+        self.var_flac_rate = tk.StringVar(value="48000")
         self.var_flac_ch = tk.StringVar(value="2")
 
-        # WAV opzioni dettagliate
+        # 6. WAV opzioni dettagliate
         self.var_wav_fmt = tk.StringVar(value="pcm_s16le")
-        self.var_wav_rate = tk.StringVar(value="44100")
+        self.var_wav_rate = tk.StringVar(value="48000")
         self.var_wav_ch = tk.StringVar(value="2")
+
+        # DSP, Resampler libsoxr & Dither
+        self.var_res_bypass = tk.BooleanVar(value=True)
+        self.var_res_precision = tk.StringVar(value="20")
+        self.var_res_phase = tk.StringVar(value="linear")
+        self.var_res_cutoff = tk.StringVar(value="0.00")
+        self.var_dither_method = tk.StringVar(value="none")
+
+        # Kernel NetBSD audioctl & Loopback pad(4)
+        self.var_kernel_blk_ms = tk.StringVar(value="20")
+        self.var_pad_active = tk.BooleanVar(value=is_pad_loopback_active())
+        self.var_pad_dev = tk.StringVar(value="/dev/pad0")
 
         # Server & Protocollo
         self.var_proto = tk.StringVar(value="icecast")
         self.var_host = tk.StringVar(value="127.0.0.1")
         self.var_port = tk.StringVar(value="8000")
-        self.var_mount = tk.StringVar(value="/live.aac")
+        self.var_mount = tk.StringVar(value="/live.opus")
         self.var_user = tk.StringVar(value="source")
         self.var_pass = tk.StringVar(value="hackme")
         self.var_srv_name = tk.StringVar(value="NetBSD Strawberry Radio")
         self.var_srv_genre = tk.StringVar(value="Live")
 
-        # Guadagni
+        # Guadagni, Metadati e Registrazione
         self.var_gain_in = tk.DoubleVar(value=0.0)
         self.var_gain_out = tk.DoubleVar(value=0.0)
-
-        # Metadati
         self.var_title = tk.StringVar(value="Artista - Titolo Brano")
         self.var_auto_dbus = tk.BooleanVar(value=True)
-
-        # Registrazione locale
         self.var_record = tk.BooleanVar(value=False)
-        self.var_rec_path = tk.StringVar(value="broadcast_netbsd.aac")
+        self.var_rec_path = tk.StringVar(value="broadcast_netbsd.opus")
+
+        self.codec_leds: dict[str, tuple[tk.Canvas, int]] = {}
 
         self._build_ui()
-        self._style_labelframes(self.root)
+        self._load_saved_startup_config()
+        self._refresh_leds_and_ui()
         self._poll_ui()
 
-    def _style_labelframes(self, parent: tk.Misc):
-        for child in parent.winfo_children():
-            if isinstance(child, tk.LabelFrame):
-                child.configure(
-                    highlightthickness=1,
-                    highlightbackground="#693415",
-                    highlightcolor="#f26711",
-                    bd=1,
-                    relief="solid",
-                )
-            self._style_labelframes(child)
+    def _set_tech_detail(self, key: str):
+        if not hasattr(self, "txt_exp"):
+            return
+        self.txt_exp.config(state="normal")
+        self.txt_exp.delete("1.0", tk.END)
+        self.txt_exp.insert("1.0", DETTAGLI_TECNICI.get(key, "Seleziona un'opzione per visualizzare i dettagli tecnici."))
+        self.txt_exp.config(state="disabled")
+
+    def _make_led_check(self, parent, text: str, var: tk.BooleanVar, tech_key: str, cmd=None):
+        row = ttk.Frame(parent)
+        row.pack(anchor="w", padx=10, pady=2)
+        cv = tk.Canvas(row, width=14, height=14, highlightthickness=0)
+        cv.pack(side="left", padx=(0, 6))
+        led = cv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+
+        def on_toggle():
+            self._refresh_leds_and_ui()
+            if tech_key:
+                self._set_tech_detail(tech_key)
+            if cmd:
+                cmd()
+
+        chk = ttk.Checkbutton(row, text=text, variable=var, command=on_toggle)
+        chk.pack(side="left")
+        return cv, led, chk
 
     def _build_ui(self):
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-
-        hdr_card = tk.Frame(
-            self.root,
-            bg="#161b22",
-            highlightthickness=1,
-            highlightbackground="#693415",
-            padx=12,
-            pady=8,
-        )
-        hdr_card.pack(fill="x", padx=8, pady=(8, 4))
-
-        hdr_left = tk.Frame(hdr_card, bg="#161b22")
-        hdr_left.pack(side="left")
+        # Barra superiore in stile Aggro Fortezza
+        hdr = ttk.Frame(self.root)
+        hdr.pack(fill="x", padx=10, pady=(8, 2))
 
         tk.Label(
-            hdr_left,
-            text="AMBIENTE NATIVO BSD",
-            bg="#161b22",
-            fg="#f26711",
-            font=("TkFixedFont", 7, "bold"),
-            anchor="w",
-        ).pack(anchor="w")
-        tk.Label(
-            hdr_left,
-            text="NetBSD Setup — Sonobeam",
-            bg="#161b22",
-            fg="#f0f6fc",
-            font=("TkDefaultFont", 12, "bold"),
-            anchor="w",
-        ).pack(anchor="w")
-
-        tk.Label(
-            hdr_card,
-            text="/dev/audio + ffmpeg",
-            bg="#2b1910",
-            fg="#f26711",
-            font=("TkFixedFont", 8, "bold"),
-            padx=8,
-            pady=4,
-            highlightthickness=1,
-            highlightbackground="#693415",
-        ).pack(side="right", pady=2)
-
-        main_grid = tk.Frame(self.root, bg="#0d1117")
-        main_grid.pack(fill="both", expand=True, padx=8, pady=(4, 4))
-
-        left_col = tk.Frame(main_grid, bg="#0d1117")
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-
-        right_col = tk.Frame(main_grid, bg="#0d1117")
-        right_col.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
-
-        # =====================================================================
-        # COLONNA SINISTRA: Metering, Guadagni, Metadati, Server, Registrazione
-        # =====================================================================
-
-        vu_frame = tk.LabelFrame(
-            left_col,
-            text=" VU Meter (dBFS) ",
-            bg="#161b22",
-            fg="#c9d1d9",
-            font=("TkDefaultFont", 9, "bold"),
-            padx=8,
-            pady=4,
-        )
-        vu_frame.pack(fill="x", pady=(0, 5))
-
-        self.vu_left = VuMeterCanvas(vu_frame, "L", width=435, height=20)
-        self.vu_left.pack(pady=(0, 3))
-        self.vu_right = VuMeterCanvas(vu_frame, "R", width=435, height=20)
-        self.vu_right.pack()
-
-        gain_frame = tk.LabelFrame(
-            left_col,
-            text=" Guadagni Audio (dB) ",
-            bg="#161b22",
-            fg="#c9d1d9",
-            font=("TkDefaultFont", 9, "bold"),
-            padx=8,
-            pady=4,
-        )
-        gain_frame.pack(fill="x", pady=(0, 5))
-
-        tk.Label(gain_frame, text="Input:", bg="#161b22", fg="#8b949e", width=7, anchor="w").grid(
-            row=0, column=0, sticky="w"
-        )
-        tk.Scale(
-            gain_frame,
-            from_=-24.0,
-            to=24.0,
-            resolution=0.5,
-            orient="horizontal",
-            variable=self.var_gain_in,
-            bg="#161b22",
-            fg="#f0f6fc",
-            highlightthickness=0,
-            troughcolor="#21262d",
-            length=275,
-        ).grid(row=0, column=1, padx=4)
-        self.lbl_gain_in = tk.Label(
-            gain_frame, text="+0.0 dB", bg="#161b22", fg="#58a6ff", font=("TkFixedFont", 8), width=9
-        )
-        self.lbl_gain_in.grid(row=0, column=2)
-
-        tk.Label(gain_frame, text="Output:", bg="#161b22", fg="#8b949e", width=7, anchor="w").grid(
-            row=1, column=0, sticky="w"
-        )
-        tk.Scale(
-            gain_frame,
-            from_=-24.0,
-            to=24.0,
-            resolution=0.5,
-            orient="horizontal",
-            variable=self.var_gain_out,
-            bg="#161b22",
-            fg="#f0f6fc",
-            highlightthickness=0,
-            troughcolor="#21262d",
-            length=275,
-        ).grid(row=1, column=1, padx=4)
-        self.lbl_gain_out = tk.Label(
-            gain_frame, text="+0.0 dB", bg="#161b22", fg="#58a6ff", font=("TkFixedFont", 8), width=9
-        )
-        self.lbl_gain_out.grid(row=1, column=2)
-
-        meta_frame = tk.LabelFrame(
-            left_col,
-            text=" Metadati Brano — D-Bus (Strawberry) & ICY ",
-            bg="#161b22",
-            fg="#c9d1d9",
-            font=("TkDefaultFont", 9, "bold"),
-            padx=8,
-            pady=4,
-        )
-        meta_frame.pack(fill="x", pady=(0, 5))
-
-        tk.Label(meta_frame, text="Titolo:", bg="#161b22", fg="#8b949e").grid(row=0, column=0, sticky="w")
-        ent_title = tk.Entry(
-            meta_frame,
-            textvariable=self.var_title,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=33,
-        )
-        ent_title.grid(row=0, column=1, padx=6, sticky="w")
-        ent_title.bind("<Return>", lambda e: self.send_title_now())
-
-        tk.Button(
-            meta_frame,
-            text="Invia Titolo",
-            command=self.send_title_now,
-            bg="#1f6feb",
-            fg="#ffffff",
-            relief="flat",
-            padx=10,
-        ).grid(row=0, column=2, padx=4)
-
-        tk.Checkbutton(
-            meta_frame,
-            text="Auto da Strawberry (D-Bus MPRIS)",
-            variable=self.var_auto_dbus,
-            bg="#161b22",
-            fg="#3fb950",
-            selectcolor="#0d1117",
-            activebackground="#161b22",
-            activeforeground="#3fb950",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
-
-        srv_frame = tk.LabelFrame(
-            left_col,
-            text=" Connessione Server ",
-            bg="#161b22",
-            fg="#c9d1d9",
-            font=("TkDefaultFont", 9, "bold"),
-            padx=8,
-            pady=5,
-        )
-        srv_frame.pack(fill="x", pady=(0, 5))
-
-        tk.Label(srv_frame, text="Proto:", bg="#161b22", fg="#8b949e").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(
-            srv_frame,
-            textvariable=self.var_proto,
-            values=["icecast", "shoutcast"],
-            state="readonly",
-            width=9,
-        ).grid(row=0, column=1, padx=(4, 8), sticky="w")
-
-        tk.Label(srv_frame, text="Host:", bg="#161b22", fg="#8b949e").grid(row=0, column=2, sticky="w")
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_host,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=14,
-        ).grid(row=0, column=3, padx=(4, 8), sticky="w")
-
-        tk.Label(srv_frame, text="Porta:", bg="#161b22", fg="#8b949e").grid(row=0, column=4, sticky="w")
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_port,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=6,
-        ).grid(row=0, column=5, padx=4, sticky="w")
-
-        tk.Label(srv_frame, text="Mount:", bg="#161b22", fg="#8b949e").grid(row=1, column=0, sticky="w", pady=(5, 0))
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_mount,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=11,
-        ).grid(row=1, column=1, padx=(4, 8), pady=(5, 0), sticky="w")
-
-        tk.Label(srv_frame, text="User:", bg="#161b22", fg="#8b949e").grid(row=1, column=2, sticky="w", pady=(5, 0))
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_user,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=10,
-        ).grid(row=1, column=3, padx=(4, 8), pady=(5, 0), sticky="w")
-
-        tk.Label(srv_frame, text="Pass:", bg="#161b22", fg="#8b949e").grid(row=1, column=4, sticky="w", pady=(5, 0))
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_pass,
-            show="*",
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=10,
-        ).grid(row=1, column=5, padx=4, pady=(5, 0), sticky="w")
-
-        tk.Label(srv_frame, text="Nome:", bg="#161b22", fg="#8b949e").grid(row=2, column=0, sticky="w", pady=(5, 0))
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_srv_name,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=26,
-        ).grid(row=2, column=1, columnspan=3, padx=(4, 8), pady=(5, 0), sticky="we")
-
-        tk.Label(srv_frame, text="Genere:", bg="#161b22", fg="#8b949e").grid(row=2, column=4, sticky="w", pady=(5, 0))
-        tk.Entry(
-            srv_frame,
-            textvariable=self.var_srv_genre,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=10,
-        ).grid(row=2, column=5, padx=4, pady=(5, 0), sticky="w")
-
-        chain_frame = tk.Frame(
-            left_col,
-            bg="#161b22",
-            highlightthickness=1,
-            highlightbackground="#693415",
-            padx=10,
-            pady=6,
-        )
-        chain_frame.pack(fill="x", pady=(0, 5))
-
-        chain_items = [
-            ("Strawberry", "D-Bus MPRIS (dbus-send)", None),
-            ("/dev/audio", "Kernel Audio 48 kHz", None),
-            ("Master_me", "Mastering automatico", "BETA"),
-            ("Sonobeam", "NetBSD Music Broadcaster", None),
-        ]
-        for idx, (title, desc, badge) in enumerate(chain_items):
-            if idx > 0:
-                tk.Frame(chain_frame, bg="#2c333d", height=1).pack(fill="x", pady=3)
-            row = tk.Frame(chain_frame, bg="#161b22")
-            row.pack(fill="x")
-            tk.Label(
-                row,
-                text=title,
-                bg="#161b22",
-                fg="#f26711" if title == "Sonobeam" else "#f0f6fc",
-                font=("TkFixedFont", 8, "bold"),
-            ).pack(side="left")
-            if badge:
-                tk.Label(
-                    row,
-                    text=badge,
-                    bg="#2b1910",
-                    fg="#f26711",
-                    font=("TkFixedFont", 6, "bold"),
-                    padx=4,
-                    highlightthickness=1,
-                    highlightbackground="#693415",
-                ).pack(side="left", padx=(6, 0))
-            tk.Label(
-                row,
-                text=desc,
-                bg="#161b22",
-                fg="#8b949e",
-                font=("TkDefaultFont", 8),
-            ).pack(side="right")
-
-        rec_frame = tk.LabelFrame(
-            left_col,
-            text=" Registrazione Locale ",
-            bg="#161b22",
-            fg="#c9d1d9",
-            font=("TkDefaultFont", 9, "bold"),
-            padx=8,
-            pady=4,
-        )
-        rec_frame.pack(fill="x")
-
-        tk.Checkbutton(
-            rec_frame,
-            text="Registra",
-            variable=self.var_record,
-            bg="#161b22",
-            fg="#f0f6fc",
-            selectcolor="#0d1117",
-            activebackground="#161b22",
-            activeforeground="#f0f6fc",
+            hdr,
+            text="SonoBeam Fortezza — Audio Control Center (NetBSD 11.1)",
+            font=("Arial", 11, "bold"),
         ).pack(side="left")
-
-        tk.Entry(
-            rec_frame,
-            textvariable=self.var_rec_path,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=31,
-        ).pack(side="left", padx=6)
-
-        tk.Button(
-            rec_frame,
-            text="Sfoglia",
-            command=self._choose_rec_file,
-            bg="#21262d",
-            fg="#f0f6fc",
-            relief="flat",
-            padx=8,
-        ).pack(side="left")
-
-        # =====================================================================
-        # COLONNA DESTRA: Codec Attivo + Opzioni Dettagliate per Ogni Formato
-        # =====================================================================
-
-        top_codec_frame = tk.LabelFrame(
-            right_col,
-            text=" Codec Attivo & Ingresso PCM (NetBSD /dev/audio) ",
-            bg="#161b22",
-            fg="#c9d1d9",
-            font=("TkDefaultFont", 9, "bold"),
-            padx=8,
-            pady=4,
-        )
-        top_codec_frame.pack(fill="x", pady=(0, 4))
-
-        tk.Label(top_codec_frame, text="Codec:", bg="#161b22", fg="#58a6ff", font=("TkDefaultFont", 9, "bold")).grid(
-            row=0, column=0, sticky="w"
-        )
-        cmb_codec = ttk.Combobox(
-            top_codec_frame,
-            textvariable=self.var_codec,
-            values=["aac", "mp3", "vorbis", "opus", "flac", "wav"],
-            state="readonly",
-            width=9,
-        )
-        cmb_codec.grid(row=0, column=1, padx=(4, 10), sticky="w")
-        cmb_codec.bind("<<ComboboxSelected>>", self._on_codec_changed)
-
-        tk.Label(top_codec_frame, text="Dev:", bg="#161b22", fg="#8b949e").grid(row=0, column=2, sticky="w")
-        tk.Entry(
-            top_codec_frame,
-            textvariable=self.var_dev,
-            bg="#0d1117",
-            fg="#f0f6fc",
-            insertbackground="#f0f6fc",
-            width=12,
-        ).grid(row=0, column=3, padx=(4, 10), sticky="w")
-
-        tk.Label(top_codec_frame, text="Rate:", bg="#161b22", fg="#8b949e").grid(row=0, column=4, sticky="w")
-        ttk.Combobox(
-            top_codec_frame,
-            textvariable=self.var_rate,
-            values=["22050", "44100", "48000"],
-            state="readonly",
-            width=7,
-        ).grid(row=0, column=5, padx=(4, 8), sticky="w")
-
-        tk.Label(top_codec_frame, text="Ch:", bg="#161b22", fg="#8b949e").grid(row=0, column=6, sticky="w")
-        ttk.Combobox(
-            top_codec_frame,
-            textvariable=self.var_channels,
-            values=["1", "2"],
-            state="readonly",
-            width=4,
-        ).grid(row=0, column=7, padx=2, sticky="w")
-
-        codecs_grid = tk.Frame(right_col, bg="#0d1117")
-        codecs_grid.pack(fill="both", expand=True, pady=(4, 0))
-        codecs_grid.columnconfigure(0, weight=1)
-        codecs_grid.columnconfigure(1, weight=1)
-
-        # --- 1. AAC ---
-        f_aac = tk.LabelFrame(
-            codecs_grid,
-            text=" 1. AAC ",
-            bg="#161b22",
-            fg="#79c0ff",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=7,
-            pady=5,
-        )
-        f_aac.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 4))
-
-        tk.Label(f_aac, text="Profilo:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=0, sticky="w", pady=(0, 4))
-        ttk.Combobox(
-            f_aac, textvariable=self.var_aac_profile, values=["aac_lc", "he_aac", "he_aac_v2"], state="readonly", width=9
-        ).grid(row=0, column=1, padx=(3, 6), pady=(0, 4), sticky="w")
-
-        tk.Label(f_aac, text="kbps:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=2, sticky="w", pady=(0, 4))
-        ttk.Combobox(
-            f_aac, textvariable=self.var_aac_bitrate, values=["32", "48", "64", "96", "128", "160", "192", "256", "320"], width=4
-        ).grid(row=0, column=3, padx=(3, 0), pady=(0, 4), sticky="w")
-
-        tk.Label(f_aac, text="Modo:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=0, sticky="w")
-        ttk.Combobox(
-            f_aac, textvariable=self.var_aac_rate_mode, values=["cbr", "vbr", "abr"], state="readonly", width=4
-        ).grid(row=1, column=1, padx=(3, 6), sticky="w")
-
-        tk.Label(f_aac, text="Q / St:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=2, sticky="w")
-        aac_sub = tk.Frame(f_aac, bg="#161b22")
-        aac_sub.grid(row=1, column=3, padx=(3, 0), sticky="w")
-        ttk.Combobox(
-            aac_sub, textvariable=self.var_aac_vbr_q, values=["1", "2", "3", "4", "5"], state="readonly", width=2
-        ).pack(side="left", padx=(0, 3))
-        ttk.Combobox(
-            aac_sub, textvariable=self.var_aac_stereo, values=["stereo", "joint_stereo", "mono"], state="readonly", width=9
-        ).pack(side="left")
-
-        # --- 2. MP3 ---
-        f_mp3 = tk.LabelFrame(
-            codecs_grid,
-            text=" 2. MP3 ",
-            bg="#161b22",
-            fg="#d2a8ff",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=7,
-            pady=5,
-        )
-        f_mp3.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 4))
-
-        tk.Label(f_mp3, text="Modo:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=0, sticky="w", pady=(0, 4))
-        ttk.Combobox(
-            f_mp3, textvariable=self.var_mp3_mode, values=["cbr", "vbr", "abr"], state="readonly", width=4
-        ).grid(row=0, column=1, padx=(3, 6), pady=(0, 4), sticky="w")
-
-        tk.Label(f_mp3, text="kbps:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=2, sticky="w", pady=(0, 4))
-        ttk.Combobox(
-            f_mp3, textvariable=self.var_mp3_bitrate, values=["64", "96", "128", "160", "192", "224", "256", "320"], width=4
-        ).grid(row=0, column=3, padx=(3, 0), pady=(0, 4), sticky="w")
-
-        tk.Label(f_mp3, text="Q / St:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=0, sticky="w")
-        mp3_sub = tk.Frame(f_mp3, bg="#161b22")
-        mp3_sub.grid(row=1, column=1, padx=(3, 6), sticky="w")
-        ttk.Combobox(
-            mp3_sub, textvariable=self.var_mp3_vbr_q, values=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], state="readonly", width=2
-        ).pack(side="left", padx=(0, 3))
-        ttk.Combobox(
-            mp3_sub, textvariable=self.var_mp3_stereo, values=["joint_stereo", "stereo", "mono"], state="readonly", width=9
-        ).pack(side="left")
-
-        tk.Label(f_mp3, text="Qual.:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=2, sticky="w")
-        ttk.Combobox(
-            f_mp3, textvariable=self.var_mp3_enc_q, values=["high", "standard", "fast"], state="readonly", width=7
-        ).grid(row=1, column=3, padx=(3, 0), sticky="w")
-
-        # --- 3. OGG VORBIS ---
-        f_vorbis = tk.LabelFrame(
-            codecs_grid,
-            text=" 3. Ogg Vorbis ",
-            bg="#161b22",
-            fg="#3fb950",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=12,
-            pady=8,
-        )
-        f_vorbis.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=(0, 6))
-
-        tk.Label(f_vorbis, text="Modo:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=0, sticky="w", pady=(0, 5))
-        ttk.Combobox(
-            f_vorbis, textvariable=self.var_vorbis_mode, values=["vbr", "cbr", "abr"], state="readonly", width=7
-        ).grid(row=0, column=1, padx=(4, 12), pady=(0, 5), sticky="w")
-
-        tk.Label(f_vorbis, text="Qualità Q:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=2, sticky="w", pady=(0, 5))
-        ttk.Combobox(
-            f_vorbis,
-            textvariable=self.var_vorbis_q,
-            values=["-1.0", "0.0", "1.0", "2.0", "3.0", "4.0", "5.0", "6.0", "7.0", "8.0", "9.0", "10.0"],
-            width=6,
-        ).grid(row=0, column=3, padx=(4, 0), pady=(0, 5), sticky="w")
-
-        tk.Label(f_vorbis, text="kbps:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=0, sticky="w")
-        ttk.Combobox(
-            f_vorbis, textvariable=self.var_vorbis_bitrate, values=["64", "96", "128", "160", "192", "256", "320"], width=6
-        ).grid(row=1, column=1, padx=(4, 12), sticky="w")
-
-        tk.Label(f_vorbis, text="Canali:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=2, sticky="w")
-        ttk.Combobox(
-            f_vorbis, textvariable=self.var_vorbis_ch, values=["1", "2"], state="readonly", width=4
-        ).grid(row=1, column=3, padx=(4, 0), sticky="w")
-
-        # --- 4. OPUS ---
-        f_opus = tk.LabelFrame(
-            codecs_grid,
-            text=" 4. Opus ",
-            bg="#161b22",
-            fg="#a5d6ff",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=7,
-            pady=5,
-        )
-        f_opus.grid(row=1, column=1, sticky="nsew", padx=(4, 0), pady=(0, 4))
-
-        tk.Label(f_opus, text="Modo:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=0, sticky="w", pady=(0, 4))
-        ttk.Combobox(
-            f_opus, textvariable=self.var_opus_mode, values=["vbr", "cbr", "constrained_vbr"], state="readonly", width=11
-        ).grid(row=0, column=1, padx=(3, 6), pady=(0, 4), sticky="w")
-
-        tk.Label(f_opus, text="kbps:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=2, sticky="w", pady=(0, 4))
-        ttk.Combobox(
-            f_opus, textvariable=self.var_opus_bitrate, values=["24", "32", "48", "64", "96", "128", "160", "192", "256", "512"], width=4
-        ).grid(row=0, column=3, padx=(3, 0), pady=(0, 4), sticky="w")
-
-        tk.Label(f_opus, text="ms / C:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=0, sticky="w")
-        opus_sub = tk.Frame(f_opus, bg="#161b22")
-        opus_sub.grid(row=1, column=1, padx=(3, 6), sticky="w")
-        ttk.Combobox(
-            opus_sub, textvariable=self.var_opus_frame, values=["2.5", "5", "10", "20", "40", "60"], state="readonly", width=4
-        ).pack(side="left", padx=(0, 3))
-        ttk.Combobox(
-            opus_sub, textvariable=self.var_opus_comp, values=["0", "2", "4", "6", "8", "10"], state="readonly", width=3
-        ).pack(side="left")
-
-        tk.Label(f_opus, text="Ch:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=2, sticky="w")
-        ttk.Combobox(
-            f_opus, textvariable=self.var_opus_ch, values=["1", "2"], state="readonly", width=3
-        ).grid(row=1, column=3, padx=(3, 0), sticky="w")
-
-        # --- 5. FLAC ---
-        f_flac = tk.LabelFrame(
-            codecs_grid,
-            text=" 5. FLAC Lossless ",
-            bg="#161b22",
-            fg="#ffa657",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=12,
-            pady=8,
-        )
-        f_flac.grid(row=2, column=0, sticky="nsew", padx=(0, 6))
-
-        tk.Label(f_flac, text="Livello:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=0, sticky="w", pady=(0, 5))
-        ttk.Combobox(
-            f_flac, textvariable=self.var_flac_level, values=["0", "1", "2", "3", "4", "5", "6", "7", "8"], state="readonly", width=4
-        ).grid(row=0, column=1, padx=(4, 12), pady=(0, 5), sticky="w")
-
-        tk.Label(f_flac, text="Rate:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=2, sticky="w", pady=(0, 5))
-        ttk.Combobox(
-            f_flac, textvariable=self.var_flac_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=7
-        ).grid(row=0, column=3, padx=(4, 0), pady=(0, 5), sticky="w")
-
-        tk.Label(f_flac, text="Canali:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=0, sticky="w")
-        ttk.Combobox(
-            f_flac, textvariable=self.var_flac_ch, values=["1", "2"], state="readonly", width=4
-        ).grid(row=1, column=1, padx=(4, 0), sticky="w")
-
-        # --- 6. WAV ---
-        f_wav = tk.LabelFrame(
-            codecs_grid,
-            text=" 6. WAV PCM ",
-            bg="#161b22",
-            fg="#f2cc60",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=12,
-            pady=8,
-        )
-        f_wav.grid(row=2, column=1, sticky="nsew", padx=(6, 0))
-
-        tk.Label(f_wav, text="Formato:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=0, sticky="w", pady=(0, 5))
-        ttk.Combobox(
-            f_wav, textvariable=self.var_wav_fmt, values=["pcm_s16le", "pcm_s24le", "pcm_f32le"], state="readonly", width=11
-        ).grid(row=0, column=1, padx=(4, 12), pady=(0, 5), sticky="w")
-
-        tk.Label(f_wav, text="Rate:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=0, column=2, sticky="w", pady=(0, 5))
-        ttk.Combobox(
-            f_wav, textvariable=self.var_wav_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=7
-        ).grid(row=0, column=3, padx=(4, 0), pady=(0, 5), sticky="w")
-
-        tk.Label(f_wav, text="Canali:", bg="#161b22", fg="#f0f6fc", font=("TkDefaultFont", 8)).grid(row=1, column=0, sticky="w")
-        ttk.Combobox(
-            f_wav, textvariable=self.var_wav_ch, values=["1", "2"], state="readonly", width=4
-        ).grid(row=1, column=1, padx=(4, 0), sticky="w")
-
-
-        # =====================================================================
-        # BARRA INFERIORE: Controlli Avvio / Stop & Stato
-        # =====================================================================
-        ctrl_frame = tk.Frame(self.root, bg="#0d1117")
-        ctrl_frame.pack(fill="x", padx=8, pady=(3, 8))
 
         self.btn_toggle = tk.Button(
-            ctrl_frame,
+            hdr,
             text="AVVIA STREAM",
             command=self.toggle_stream,
-            bg="#f26711",
-            activebackground="#d9590b",
+            bg="#007700",
             fg="#ffffff",
-            activeforeground="#ffffff",
-            font=("TkDefaultFont", 10, "bold"),
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground="#693415",
-            padx=16,
-            pady=5,
+            font=("Arial", 9, "bold"),
+            padx=14,
+            pady=3,
         )
-
-        self.btn_toggle.pack(side="left")
+        self.btn_toggle.pack(side="right", padx=(8, 0))
 
         self.lbl_status = tk.Label(
-            ctrl_frame,
+            hdr,
             text="Stato: Pronto (Standby)",
-            bg="#0d1117",
-            fg="#8b949e",
-            font=("TkFixedFont", 9),
+            font=("Arial", 9, "bold"),
+            fg="#444444",
         )
-        self.lbl_status.pack(side="left", padx=12)
+        self.lbl_status.pack(side="right", padx=10)
 
-        tk.Button(
-            ctrl_frame,
-            text="Carica Preset",
-            command=self.load_preset,
-            bg="#21262d",
-            fg="#f0f6fc",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).pack(side="right", padx=(4, 0))
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=6)
 
-        tk.Button(
-            ctrl_frame,
-            text="Salva Preset",
-            command=self.save_preset,
-            bg="#21262d",
-            fg="#f0f6fc",
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).pack(side="right")
+        # --- TAB 1: BROADCAST, METERING & SERVER ---
+        tab_main = ttk.Frame(self.notebook)
+        self.notebook.add(tab_main, text="Broadcast & Server")
+
+        top_split = ttk.Frame(tab_main)
+        top_split.pack(fill="x", padx=10, pady=5)
+
+        vu_frame = ttk.LabelFrame(top_split, text="VU Meter Digitale (dBFS) & Guadagni")
+        vu_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
+
+        self.vu_left = VuMeterCanvas(vu_frame, "L", width=470, height=20)
+        self.vu_left.pack(padx=8, pady=(6, 3))
+        self.vu_right = VuMeterCanvas(vu_frame, "R", width=470, height=20)
+        self.vu_right.pack(padx=8, pady=(0, 6))
+
+        f_gains = ttk.Frame(vu_frame)
+        f_gains.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Label(f_gains, text="Gain Input (dB):", width=16).grid(row=0, column=0, sticky="w")
+        tk.Scale(f_gains, from_=-24.0, to=24.0, resolution=0.5, orient="horizontal", variable=self.var_gain_in, length=270).grid(row=0, column=1, padx=4)
+        self.lbl_gain_in = ttk.Label(f_gains, text="+0.0 dB", width=9)
+        self.lbl_gain_in.grid(row=0, column=2)
+
+        ttk.Label(f_gains, text="Gain Output (dB):", width=16).grid(row=1, column=0, sticky="w")
+        tk.Scale(f_gains, from_=-24.0, to=24.0, resolution=0.5, orient="horizontal", variable=self.var_gain_out, length=270).grid(row=1, column=1, padx=4)
+        self.lbl_gain_out = ttk.Label(f_gains, text="+0.0 dB", width=9)
+        self.lbl_gain_out.grid(row=1, column=2)
+
+        meta_frame = ttk.LabelFrame(top_split, text="Metadati Live (D-Bus Strawberry & ICY) & Registrazione")
+        meta_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
+
+        f_t1 = ttk.Frame(meta_frame)
+        f_t1.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(f_t1, text="Titolo Brano:", width=13).pack(side="left")
+        ent_title = ttk.Entry(f_t1, textvariable=self.var_title, width=34)
+        ent_title.pack(side="left", padx=4)
+        ent_title.bind("<Return>", lambda e: self.send_title_now())
+        ttk.Button(f_t1, text="Invia Ora", command=self.send_title_now).pack(side="left", padx=4)
+
+        self.cv_dbus, self.led_dbus, _ = self._make_led_check(
+            meta_frame,
+            "Sincronizza automaticamente titolo da Strawberry (D-Bus MPRIS)",
+            self.var_auto_dbus,
+            "",
+        )
+
+        f_t3 = ttk.Frame(meta_frame)
+        f_t3.pack(fill="x", padx=10, pady=(6, 6))
+        self.cv_rec = tk.Canvas(f_t3, width=14, height=14, highlightthickness=0)
+        self.cv_rec.pack(side="left", padx=(0, 6))
+        self.led_rec = self.cv_rec.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+        ttk.Checkbutton(f_t3, text="Registra copia locale:", variable=self.var_record, command=self._refresh_leds_and_ui).pack(side="left")
+        ttk.Entry(f_t3, textvariable=self.var_rec_path, width=26).pack(side="left", padx=4)
+        ttk.Button(f_t3, text="Sfoglia...", command=self._choose_rec_file).pack(side="left")
+
+        srv_frame = ttk.LabelFrame(tab_main, text="Configurazione Server Icecast / Shoutcast & Device Kernel")
+        srv_frame.pack(fill="x", padx=10, pady=5)
+
+        r0 = ttk.Frame(srv_frame)
+        r0.pack(fill="x", padx=8, pady=4)
+        ttk.Label(r0, text="Protocollo:", width=11).pack(side="left")
+        ttk.Combobox(r0, textvariable=self.var_proto, values=["icecast", "shoutcast"], state="readonly", width=11).pack(side="left", padx=(0, 10))
+        ttk.Label(r0, text="Host:", width=6).pack(side="left")
+        ttk.Entry(r0, textvariable=self.var_host, width=18).pack(side="left", padx=(0, 10))
+        ttk.Label(r0, text="Porta:", width=6).pack(side="left")
+        ttk.Entry(r0, textvariable=self.var_port, width=8).pack(side="left", padx=(0, 10))
+        ttk.Label(r0, text="Mountpoint:", width=11).pack(side="left")
+        ttk.Entry(r0, textvariable=self.var_mount, width=16).pack(side="left", padx=(0, 10))
+        ttk.Label(r0, text="Device:", width=7).pack(side="left")
+        ttk.Entry(r0, textvariable=self.var_dev, width=14).pack(side="left")
+
+        r1 = ttk.Frame(srv_frame)
+        r1.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Label(r1, text="Utente:", width=11).pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_user, width=13).pack(side="left", padx=(0, 10))
+        ttk.Label(r1, text="Password:", width=9).pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_pass, show="*", width=15).pack(side="left", padx=(0, 10))
+        ttk.Label(r1, text="Nome Radio:", width=11).pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_srv_name, width=26).pack(side="left", padx=(0, 10))
+        ttk.Label(r1, text="Genere:", width=7).pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_srv_genre, width=15).pack(side="left")
+
+        # --- TAB 2: CODEC IMPILATI IN ORDINE GERARCHICO ---
+        tab_codecs = ttk.Frame(self.notebook)
+        self.notebook.add(tab_codecs, text="Codec (Ordine Gerarchico)")
+
+        hdr_c = ttk.Frame(tab_codecs)
+        hdr_c.pack(fill="x", padx=10, pady=4)
+        tk.Label(
+            hdr_c,
+            text="Gerarchia: 1. Opus -> 2. Ogg Vorbis -> 3. AAC -> 4. MP3 -> 5. FLAC -> 6. WAV (tutti disponibili)",
+            font=("Arial", 10, "bold"),
+        ).pack(side="left")
+
+        ttk.Label(hdr_c, text="Codec Attivo:").pack(side="right", padx=(8, 4))
+        self.cmb_codec = ttk.Combobox(
+            hdr_c,
+            textvariable=self.var_codec,
+            values=["opus", "vorbis", "aac", "mp3", "flac", "wav"],
+            state="readonly",
+            width=10,
+        )
+        self.cmb_codec.pack(side="right")
+        self.cmb_codec.bind("<<ComboboxSelected>>", self._on_codec_changed)
+
+        self.lbl_tier_badge = tk.Label(
+            hdr_c,
+            text="Profilo TX: Personalizzato",
+            font=("Arial", 9, "italic"),
+            fg="#0055aa",
+        )
+        self.lbl_tier_badge.pack(side="right", padx=12)
+
+        self.codec_stack_box = ttk.Frame(tab_codecs)
+        self.codec_stack_box.pack(fill="both", expand=True, padx=10, pady=2)
+
+        def _add_codec_panel(title: str, key: str) -> ttk.Frame:
+            lf = ttk.LabelFrame(self.codec_stack_box, text=title)
+            lf.pack(fill="x", pady=2)
+            row = ttk.Frame(lf)
+            row.pack(fill="x", padx=8, pady=2)
+            cv = tk.Canvas(row, width=14, height=14, highlightthickness=0)
+            cv.pack(side="left", padx=(0, 6))
+            led = cv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+            self.codec_leds[key] = (cv, led)
+            ttk.Radiobutton(row, text="Attiva", variable=self.var_codec, value=key, command=self._on_codec_changed).pack(side="left", padx=(0, 10))
+            ok_ff = self.available_encoders.get(key, False)
+            tk.Label(row, text="[ffmpeg OK]" if ok_ff else "[non rilevato]", font=("Arial", 8), fg="#007700" if ok_ff else "#888888").pack(side="right")
+            return row
+
+        self._add_codec_panel = _add_codec_panel
+
+        # 1. OPUS
+        r1 = self._add_codec_panel("1. OPUS — Priorità Massima (Privilegiato < 128 kbps e >= 128 kbps, nativo 48 kHz)", "opus")
+        ttk.Label(r1, text="Modo:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.var_opus_mode, values=["vbr", "cbr", "constrained_vbr"], state="readonly", width=14).pack(side="left", padx=(3, 10))
+        ttk.Label(r1, text="kbps:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.var_opus_bitrate, values=["32", "48", "64", "96", "128", "160", "192", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r1, text="Frame ms:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.var_opus_frame, values=["2.5", "5", "10", "20", "40", "60"], state="readonly", width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r1, text="Complessità:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.var_opus_comp, values=["0", "2", "4", "6", "8", "10"], state="readonly", width=3).pack(side="left", padx=(3, 10))
+        ttk.Label(r1, text="Ch:").pack(side="left")
+        ttk.Combobox(r1, textvariable=self.var_opus_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=3)
+
+        # 2. OGG VORBIS
+        r2 = self._add_codec_panel("2. OGG VORBIS — Seconda Scelta Lossy (Alternativa < 128 kbps e Standard Open Broadcast)", "vorbis")
+        ttk.Label(r2, text="Modo:").pack(side="left")
+        ttk.Combobox(r2, textvariable=self.var_vorbis_mode, values=["vbr", "cbr", "abr"], state="readonly", width=6).pack(side="left", padx=(3, 10))
+        ttk.Label(r2, text="Qualità Q:").pack(side="left")
+        ttk.Combobox(r2, textvariable=self.var_vorbis_q, values=["0.0", "1.0", "2.0", "3.0", "4.0", "5.0", "6.0", "7.0", "8.0", "9.0", "10.0"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r2, text="kbps:").pack(side="left")
+        ttk.Combobox(r2, textvariable=self.var_vorbis_bitrate, values=["64", "96", "128", "160", "192", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r2, text="Ch:").pack(side="left")
+        ttk.Combobox(r2, textvariable=self.var_vorbis_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=3)
+
+        # 3. AAC / HE-AAC
+        r3 = self._add_codec_panel("3. AAC / HE-AAC — Terza Scelta Lossy (Compatibilità Mobile / Safari / ADTS)", "aac")
+        ttk.Label(r3, text="Profilo:").pack(side="left")
+        ttk.Combobox(r3, textvariable=self.var_aac_profile, values=["aac_lc", "he_aac", "he_aac_v2"], state="readonly", width=9).pack(side="left", padx=(3, 10))
+        ttk.Label(r3, text="Modo:").pack(side="left")
+        ttk.Combobox(r3, textvariable=self.var_aac_rate_mode, values=["cbr", "vbr", "abr"], state="readonly", width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r3, text="kbps:").pack(side="left")
+        ttk.Combobox(r3, textvariable=self.var_aac_bitrate, values=["48", "64", "96", "128", "160", "192", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r3, text="VBR Q:").pack(side="left")
+        ttk.Combobox(r3, textvariable=self.var_aac_vbr_q, values=["1", "2", "3", "4", "5"], state="readonly", width=3).pack(side="left", padx=(3, 10))
+        ttk.Label(r3, text="Stereo:").pack(side="left")
+        ttk.Combobox(r3, textvariable=self.var_aac_stereo, values=["stereo", "joint_stereo", "mono"], state="readonly", width=11).pack(side="left", padx=3)
+
+        # 4. MP3
+        r4 = self._add_codec_panel("4. MP3 (LAME) — Quarta Scelta Lossy (Joint Stereo <= 192 kbps, Stereo puro a 320 kbps)", "mp3")
+        ttk.Label(r4, text="Modo:").pack(side="left")
+        ttk.Combobox(r4, textvariable=self.var_mp3_mode, values=["cbr", "vbr", "abr"], state="readonly", width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r4, text="kbps:").pack(side="left")
+        ttk.Combobox(r4, textvariable=self.var_mp3_bitrate, values=["64", "96", "128", "160", "192", "224", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Label(r4, text="VBR Q:").pack(side="left")
+        ttk.Combobox(r4, textvariable=self.var_mp3_vbr_q, values=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], state="readonly", width=3).pack(side="left", padx=(3, 10))
+        ttk.Label(r4, text="Stereo:").pack(side="left")
+        ttk.Combobox(r4, textvariable=self.var_mp3_stereo, values=["joint_stereo", "stereo", "mono"], state="readonly", width=11).pack(side="left", padx=(3, 10))
+        ttk.Label(r4, text="Qualità:").pack(side="left")
+        ttk.Combobox(r4, textvariable=self.var_mp3_enc_q, values=["high", "standard", "fast"], state="readonly", width=8).pack(side="left", padx=3)
+
+        # 5. FLAC
+        r5 = self._add_codec_panel("5. FLAC — Quinto Livello (Lossless Compresso)", "flac")
+        ttk.Label(r5, text="Livello (0-8):").pack(side="left")
+        ttk.Combobox(r5, textvariable=self.var_flac_level, values=["0", "1", "2", "3", "4", "5", "6", "7", "8"], state="readonly", width=3).pack(side="left", padx=(3, 12))
+        ttk.Label(r5, text="Rate:").pack(side="left")
+        ttk.Combobox(r5, textvariable=self.var_flac_rate, values=["44100", "48000", "96000"], state="readonly", width=7).pack(side="left", padx=(3, 12))
+        ttk.Label(r5, text="Ch:").pack(side="left")
+        ttk.Combobox(r5, textvariable=self.var_flac_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=3)
+
+        # 6. WAV
+        r6 = self._add_codec_panel("6. WAV PCM — Sesto Livello (Audio Non Compresso)", "wav")
+        ttk.Label(r6, text="Formato:").pack(side="left")
+        ttk.Combobox(r6, textvariable=self.var_wav_fmt, values=["pcm_s16le", "pcm_s24le", "pcm_f32le"], state="readonly", width=10).pack(side="left", padx=(3, 12))
+        ttk.Label(r6, text="Rate:").pack(side="left")
+        ttk.Combobox(r6, textvariable=self.var_wav_rate, values=["44100", "48000", "96000"], state="readonly", width=7).pack(side="left", padx=(3, 12))
+        ttk.Label(r6, text="Ch:").pack(side="left")
+        ttk.Combobox(r6, textvariable=self.var_wav_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=3)
+
+        # --- TAB 3: PRESET STREAMING (TX ADATTIVI) ---
+        tab_tx = ttk.Frame(self.notebook)
+        self.notebook.add(tab_tx, text="Preset Streaming (TX)")
+
+        tk.Label(
+            tab_tx,
+            text="Profili TX calibrati: Opus privilegiato (>= 128k e < 128k), Vorbis secondo; adattamento automatico se cambi codec.",
+            font=("Arial", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=6)
+
+        tx_cols = ttk.Frame(tab_tx)
+        tx_cols.pack(fill="x", padx=10, pady=4)
+
+        f_tx_opus = ttk.LabelFrame(tx_cols, text="Profili Primari — Opus (48.0 kHz Nativo)")
+        f_tx_opus.pack(side="left", fill="both", expand=True, padx=(0, 5))
+
+        ttk.Button(
+            f_tx_opus,
+            text="96 kbps TX — Opus VBR 96k (Bassa Banda / Anti-Ringing Minimum)",
+            command=lambda: self._apply_tx_preset("tx_96", "opus", "48000", 18, "minimum", "preset-tx-96", "96 kbps TX (Opus Primario)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        ttk.Button(
+            f_tx_opus,
+            text="128 kbps TX — Opus VBR 128k (Standard Streaming Privilegiato)",
+            command=lambda: self._apply_tx_preset("tx_128", "opus", "48000", 20, "linear", "preset-tx-128", "128 kbps TX (Opus Primario)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        ttk.Button(
+            f_tx_opus,
+            text="192 kbps TX — Opus VBR 192k (Alta Qualità Broadcast / 24-bit SoXR)",
+            command=lambda: self._apply_tx_preset("tx_192", "opus", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Opus Primario)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        ttk.Button(
+            f_tx_opus,
+            text="320 kbps TX — Opus VBR 256k Master (28-bit VHQ / Trasparenza Totale)",
+            command=lambda: self._apply_tx_preset("tx_320", "opus", "48000", 28, "linear", "preset-tx-320", "320 kbps TX (Opus Master)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        f_tx_alt = ttk.LabelFrame(tx_cols, text="Profili Alternativi — Ogg Vorbis & Retrocompatibilità")
+        f_tx_alt.pack(side="right", fill="both", expand=True, padx=(5, 0))
+
+        ttk.Button(
+            f_tx_alt,
+            text="96 kbps TX — Ogg Vorbis 96k (Alternativa < 128 kbps / 48 kHz)",
+            command=lambda: self._apply_tx_preset("tx_96", "vorbis", "48000", 18, "minimum", "preset-tx-96", "96 kbps TX (Vorbis Alternativo)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        ttk.Button(
+            f_tx_alt,
+            text="192 kbps TX — Ogg Vorbis Q6.0 (Broadcast Open / 48 kHz)",
+            command=lambda: self._apply_tx_preset("tx_192", "vorbis", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Vorbis Q6.0)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        ttk.Button(
+            f_tx_alt,
+            text="192 kbps TX — MP3 Joint Stereo 44.1 kHz (Compatibilità Legacy)",
+            command=lambda: self._apply_tx_preset("tx_192", "mp3", "44100", 24, "linear", "preset-tx-192", "192 kbps TX (MP3 Joint Stereo)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        ttk.Button(
+            f_tx_alt,
+            text="320 kbps TX — MP3 Stereo Puro 44.1 kHz (L/R Indipendenti VHQ)",
+            command=lambda: self._apply_tx_preset("tx_320", "mp3", "44100", 28, "linear", "preset-tx-320", "320 kbps TX (MP3 Stereo Puro)"),
+        ).pack(fill="x", padx=10, pady=5)
+
+        self.lbl_tx_status = tk.Label(
+            tab_tx,
+            text="Seleziona un profilo TX: se poi cambi codec nella scheda Codec, i parametri verranno adattati automaticamente.",
+            font=("Arial", 9, "italic"),
+            fg="#007700",
+        )
+        self.lbl_tx_status.pack(anchor="w", padx=12, pady=8)
+
+        # --- TAB 4: DSP, RESAMPLER (SOXR) & DITHER ---
+        tab_dsp = ttk.Frame(self.notebook)
+        self.notebook.add(tab_dsp, text="DSP, Resampler & Dither")
+
+        tk.Label(
+            tab_dsp,
+            text="Controllo del motore DSP ffmpeg/libsoxr, fase/ringing e dithering (equivalente SPA di Aggro)",
+            font=("Arial", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=6)
+
+        f_bypass = ttk.LabelFrame(tab_dsp, text="Percorso Segnale & Bit-Perfect")
+        f_bypass.pack(fill="x", padx=10, pady=4)
+        self.cv_res_bypass, self.led_res_bypass, _ = self._make_led_check(
+            f_bypass,
+            "Bypass Resampler (resample.disable = true — bit-perfect diretto quando il sample rate coincide)",
+            self.var_res_bypass,
+            "dsp-resample",
+        )
+
+        f_soxr = ttk.LabelFrame(tab_dsp, text="Parametri Filtro Polifase SoXR (Controllo Ringing & Fase)")
+        f_soxr.pack(fill="x", padx=10, pady=4)
+
+        r_s1 = ttk.Frame(f_soxr)
+        r_s1.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_s1, text="Precisione Filtro SoXR (16-bit fast -> 28-bit VHQ):", width=48).pack(side="left")
+        self.cb_res_prec = ttk.Combobox(r_s1, textvariable=self.var_res_precision, values=["16", "18", "20", "24", "28"], state="readonly", width=8)
+        self.cb_res_prec.pack(side="left", padx=5)
+        self.cb_res_prec.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-resample"))
+
+        r_s2 = ttk.Frame(f_soxr)
+        r_s2.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_s2, text="Risposta di Fase / Anti-Ringing (linear / intermediate / minimum):", width=48).pack(side="left")
+        self.cb_res_phase = ttk.Combobox(r_s2, textvariable=self.var_res_phase, values=["linear", "intermediate", "minimum"], state="readonly", width=14)
+        self.cb_res_phase.pack(side="left", padx=5)
+        self.cb_res_phase.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-resample"))
+
+        r_s3 = ttk.Frame(f_soxr)
+        r_s3.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_s3, text="Cutoff Roll-off (0.00 = automatico, oppure 0.80 - 0.99):", width=48).pack(side="left")
+        self.ent_res_cut = ttk.Entry(r_s3, textvariable=self.var_res_cutoff, width=10)
+        self.ent_res_cut.pack(side="left", padx=5)
+        self.ent_res_cut.bind("<FocusIn>", lambda e: self._set_tech_detail("dsp-resample"))
+
+        f_dith = ttk.LabelFrame(tab_dsp, text="Gestione Dither in Uscita (dither_method)")
+        f_dith.pack(fill="x", padx=10, pady=4)
+        r_d1 = ttk.Frame(f_dith)
+        r_d1.pack(fill="x", padx=10, pady=5)
+        ttk.Label(r_d1, text="Algoritmo Dithering (consigliato 'none' per codec lossy):", width=48).pack(side="left")
+        cb_dith = ttk.Combobox(r_d1, textvariable=self.var_dither_method, values=["none", "rectangular", "triangular", "shibata", "lipshitz"], state="readonly", width=16)
+        cb_dith.pack(side="left", padx=5)
+        cb_dith.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-dither"))
+
+        # --- TAB 5: KERNEL AUDIO (AUDIOCTL), CLOCK & LOOPBACK PAD(4) ---
+        tab_kern = ttk.Frame(self.notebook)
+        self.notebook.add(tab_kern, text="Kernel Clock & Loopback (pad)")
+
+        tk.Label(
+            tab_kern,
+            text="Configurazione hardware/kernel audio(4) NetBSD tramite audioctl e dispositivo virtuale pad(4)",
+            font=("Arial", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=6)
+
+        f_clk = ttk.LabelFrame(tab_kern, text="Famiglie Frequenza & Quantum Kernel (record.rate / record.blk_ms)")
+        f_clk.pack(fill="x", padx=10, pady=4)
+
+        r_k1 = ttk.Frame(f_clk)
+        r_k1.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_k1, text="Sample Rate Kernel (/dev/audio):", width=34).pack(side="left")
+        cb_rate = ttk.Combobox(r_k1, textvariable=self.var_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=10)
+        cb_rate.pack(side="left", padx=5)
+        cb_rate.bind("<<ComboboxSelected>>", lambda e: [self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")])
+
+        ttk.Label(r_k1, text="Canali:", width=8).pack(side="left", padx=(15, 0))
+        ttk.Combobox(r_k1, textvariable=self.var_channels, values=["1", "2"], state="readonly", width=5).pack(side="left", padx=5)
+
+        r_k2 = ttk.Frame(f_clk)
+        r_k2.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_k2, text="Blocco Buffer Kernel / Quantum (record.blk_ms):", width=34).pack(side="left")
+        ent_blk = ttk.Entry(r_k2, textvariable=self.var_kernel_blk_ms, width=10)
+        ent_blk.pack(side="left", padx=5)
+        ent_blk.bind("<FocusIn>", lambda e: self._set_tech_detail("kernel-clock"))
+        ttk.Button(r_k2, text="Applica Subito al Kernel (audioctl)", command=self._apply_kernel_now).pack(side="left", padx=12)
+
+        f_pad = ttk.LabelFrame(tab_kern, text="Dispositivo Virtuale Loopback NetBSD — pad(4) (10-pad-loopback.conf / .disable)")
+        f_pad.pack(fill="x", padx=10, pady=6)
+
+        self.cv_pad, self.led_pad, _ = self._make_led_check(
+            f_pad,
+            "Abilita profilo Loopback Virtuale pad(4) (10-pad-loopback.conf)",
+            self.var_pad_active,
+            "pad-loopback",
+            cmd=lambda: self._toggle_pad_loopback(self.var_pad_active.get()),
+        )
+
+        r_p1 = ttk.Frame(f_pad)
+        r_p1.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_p1, text="Device Loopback (es. /dev/pad0):", width=30).pack(side="left")
+        ttk.Entry(r_p1, textvariable=self.var_pad_dev, width=16).pack(side="left", padx=5)
+        ttk.Button(r_p1, text="Usa come Sorgente Cattura", command=self._use_pad_as_capture).pack(side="left", padx=8)
+
+        self.lbl_pad_path = tk.Label(f_pad, text="", font=("Arial", 9, "italic"))
+        self.lbl_pad_path.pack(anchor="w", padx=10, pady=(2, 6))
+
+        # --- TAB 6: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
+        tab_ctrl = ttk.Frame(self.notebook)
+        self.notebook.add(tab_ctrl, text="Salvataggio & Diagnostica")
+
+        tk.Label(
+            tab_ctrl,
+            text="Gestione cartella ~/.config/sonobeam/ (sonobeam.conf, .bak, presets.d/) e diagnostica kernel live",
+            font=("Arial", 10, "bold"),
+        ).pack(anchor="center", pady=10)
+
+        f_btns1 = ttk.Frame(tab_ctrl)
+        f_btns1.pack(anchor="center", pady=4)
+
+        ttk.Button(f_btns1, text="Salva & Sincronizza Configurazione", command=self._save_all_config).pack(side="left", padx=6)
+        ttk.Button(f_btns1, text="Ripristina da Backup (.bak)", command=self._restore_backup).pack(side="left", padx=6)
+        ttk.Button(f_btns1, text="Rimuovi Configurazione Attiva", command=self._remove_active_config).pack(side="left", padx=6)
+
+        f_btns2 = ttk.Frame(tab_ctrl)
+        f_btns2.pack(anchor="center", pady=6)
+
+        ttk.Button(f_btns2, text="Salva Preset in presets.d/...", command=self.save_preset).pack(side="left", padx=6)
+        ttk.Button(f_btns2, text="Carica Preset da presets.d/...", command=self.load_preset).pack(side="left", padx=6)
+        ttk.Button(f_btns2, text="Verifica Kernel Live (audioctl -a)", command=self._inspect_kernel_live).pack(side="left", padx=6)
+
+        self.lbl_files_info = tk.Label(tab_ctrl, text="", font=("Arial", 9, "italic"), fg="#444444", justify="left")
+        self.lbl_files_info.pack(anchor="center", pady=8)
+
+        # --- RIQUADRO FISSO CONDIVISO IN STILE AGGRO FORTEZZA ---
+        frame_exp = ttk.LabelFrame(self.root, text="Dettaglio Tecnico & Diagnostica Live (NetBSD / DSP / Codec)")
+        frame_exp.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        self.txt_exp = tk.Text(frame_exp, wrap="word", height=6, bg="#f4f4f4", font=("Arial", 9))
+        self.txt_exp.pack(fill="both", expand=True, padx=6, pady=6)
+        self.txt_exp.insert(
+            "1.0",
+            "Benvenuto in SonoBeam Fortezza — Audio Control Center (NetBSD 11.1).\n"
+            "Gerarchia attiva: 1. Opus -> 2. Ogg Vorbis -> 3. AAC -> 4. MP3 -> 5. FLAC -> 6. WAV.\n"
+            "Seleziona un preset TX, un codec o un parametro DSP/Kernel per visualizzare i dettagli tecnici.",
+        )
+        self.txt_exp.config(state="disabled")
 
     def _on_codec_changed(self, event=None):
-        c = self.var_codec.get()
-        mount = self.var_mount.get()
+
+        c = self.var_codec.get().lower()
+        tier = self.var_active_tier.get()
+        if tier != "custom":
+            tmp_cfg = self._build_broadcast_config()
+            tmp_cfg.codec = c
+            adapt_codec_to_tier(tmp_cfg, tier)
+            self._apply_broadcast_config_to_vars(tmp_cfg)
+
         ext_map = {
+            "opus": ".opus",
+            "vorbis": ".ogg",
             "aac": ".aac",
             "mp3": ".mp3",
-            "vorbis": ".ogg",
-            "opus": ".opus",
             "flac": ".flac",
             "wav": ".wav",
         }
-        ext = ext_map.get(c, ".aac")
+        ext = ext_map.get(c, ".opus")
+        mount = self.var_mount.get()
         if mount.startswith("/live."):
             self.var_mount.set(f"/live{ext}")
         rec_p = self.var_rec_path.get()
         base, _ = os.path.splitext(rec_p)
         if base:
             self.var_rec_path.set(f"{base}{ext}")
+
+        self._refresh_leds_and_ui()
+        self._set_tech_detail("codec-hierarchy")
+
+    def _apply_tx_preset(self, tier: str, codec_name: str, rate_hz: str, prec_bits: int, phase_mode: str, tech_key: str, label: str):
+        self.var_active_tier.set(tier)
+        self.var_rate.set(rate_hz)
+        self.var_res_bypass.set(False)
+        self.var_res_precision.set(str(prec_bits))
+        self.var_res_phase.set(phase_mode)
+        self.var_res_cutoff.set("0.00")
+        self.var_dither_method.set("none")
+        self.var_codec.set(codec_name)
+        self._on_codec_changed()
+        if hasattr(self, "lbl_tx_status"):
+            self.lbl_tx_status.config(
+                text=f"Profilo attivo: {label} (cambio codec adattivo attivo su {tier})",
+                fg="#007700",
+            )
+        self._set_tech_detail(tech_key)
+
+    def _refresh_leds_and_ui(self):
+        active_c = self.var_codec.get().lower()
+        for k, (cv, led) in self.codec_leds.items():
+            cv.itemconfig(led, fill="#00FF00" if k == active_c else "#555555")
+
+        res_bypass = self.var_res_bypass.get()
+        if hasattr(self, "cv_res_bypass"):
+            self.cv_res_bypass.itemconfig(self.led_res_bypass, fill="#00FF00" if res_bypass else "#555555")
+            st_dsp = "disabled" if res_bypass else "readonly"
+            self.cb_res_prec.config(state=st_dsp)
+            self.cb_res_phase.config(state=st_dsp)
+            self.ent_res_cut.config(state="disabled" if res_bypass else "normal")
+
+        if hasattr(self, "cv_dbus"):
+            self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
+        if hasattr(self, "cv_rec"):
+            self.cv_rec.itemconfig(self.led_rec, fill="#00FF00" if self.var_record.get() else "#555555")
+
+        pad_on = is_pad_loopback_active()
+        self.var_pad_active.set(pad_on)
+        if hasattr(self, "cv_pad"):
+            self.cv_pad.itemconfig(self.led_pad, fill="#00FF00" if pad_on else "#555555")
+            self.lbl_pad_path.config(
+                text=f"File attivo: {PAD_ACTIVE_PATH}" if pad_on else f"File disattivato: {PAD_DISABLED_PATH}",
+                fg="#007700" if pad_on else "#666666",
+            )
+
+        tier = self.var_active_tier.get()
+        if hasattr(self, "lbl_tier_badge"):
+            self.lbl_tier_badge.config(text=f"Profilo TX: {tier.upper() if tier != 'custom' else 'Personalizzato'}")
+
+        if hasattr(self, "lbl_files_info"):
+            s_cfg = "ATTIVO" if os.path.exists(CONFIG_PATH) else "ASSENTE"
+            s_bak = "PRESENTE" if os.path.exists(BACKUP_PATH) else "ASSENTE"
+            s_pad = "ATTIVO (.conf)" if pad_on else "DISATTIVO (.disable)"
+            self.lbl_files_info.config(
+                text=(
+                    f"Stato cartella {BASE_CONFIG_DIR}:\n"
+                    f"• Configurazione ({s_cfg}): {CONFIG_PATH}\n"
+                    f"• Backup Sicurezza ({s_bak}): {BACKUP_PATH}\n"
+                    f"• Loopback pad(4) ({s_pad})\n"
+                    f"• Cartella Preset Utente: {PRESETS_DIR}"
+                )
+            )
 
     def _choose_rec_file(self):
         path = filedialog.asksaveasfilename(
@@ -936,65 +896,248 @@ class SonoBeamTkApp:
         if path:
             self.var_rec_path.set(path)
 
-    def _preset_vars(self) -> dict[str, tk.Variable]:
-        return {
-            "dev": self.var_dev,
-            "codec": self.var_codec,
-            "rate": self.var_rate,
-            "channels": self.var_channels,
-            "aac_profile": self.var_aac_profile,
-            "aac_bitrate": self.var_aac_bitrate,
-            "aac_rate_mode": self.var_aac_rate_mode,
-            "aac_vbr_q": self.var_aac_vbr_q,
-            "aac_stereo": self.var_aac_stereo,
-            "mp3_mode": self.var_mp3_mode,
-            "mp3_bitrate": self.var_mp3_bitrate,
-            "mp3_vbr_q": self.var_mp3_vbr_q,
-            "mp3_stereo": self.var_mp3_stereo,
-            "mp3_enc_q": self.var_mp3_enc_q,
-            "vorbis_mode": self.var_vorbis_mode,
-            "vorbis_q": self.var_vorbis_q,
-            "vorbis_bitrate": self.var_vorbis_bitrate,
-            "vorbis_ch": self.var_vorbis_ch,
-            "opus_mode": self.var_opus_mode,
-            "opus_bitrate": self.var_opus_bitrate,
-            "opus_frame": self.var_opus_frame,
-            "opus_comp": self.var_opus_comp,
-            "opus_ch": self.var_opus_ch,
-            "flac_level": self.var_flac_level,
-            "flac_rate": self.var_flac_rate,
-            "flac_ch": self.var_flac_ch,
-            "wav_fmt": self.var_wav_fmt,
-            "wav_rate": self.var_wav_rate,
-            "wav_ch": self.var_wav_ch,
-            "proto": self.var_proto,
-            "host": self.var_host,
-            "port": self.var_port,
-            "mount": self.var_mount,
-            "user": self.var_user,
-            "pass": self.var_pass,
-            "srv_name": self.var_srv_name,
-            "srv_genre": self.var_srv_genre,
-            "gain_in": self.var_gain_in,
-            "gain_out": self.var_gain_out,
-            "auto_dbus": self.var_auto_dbus,
-            "record": self.var_record,
-            "rec_path": self.var_rec_path,
+    def _toggle_pad_loopback(self, active: bool):
+        rate_v = int(self.var_rate.get() or "48000")
+        ch_v = int(self.var_channels.get() or "2")
+        set_pad_loopback_state(
+            active,
+            pad_dev=self.var_pad_dev.get().strip() or "/dev/pad0",
+            sample_rate=rate_v,
+            channels=ch_v,
+        )
+        self._refresh_leds_and_ui()
+
+    def _use_pad_as_capture(self):
+        dev = self.var_pad_dev.get().strip() or "/dev/pad0"
+        self.var_dev.set(dev)
+        if not is_pad_loopback_active():
+            self._toggle_pad_loopback(True)
+        messagebox.showinfo("Sorgente Loopback", f"Sorgente di cattura impostata su {dev}.")
+
+    def _apply_kernel_now(self):
+        dev = self.var_dev.get().strip() or "/dev/audio"
+        rate = int(self.var_rate.get() or "48000")
+        ch = int(self.var_channels.get() or "2")
+        blk = int(self.var_kernel_blk_ms.get() or "20")
+        ok = configure_netbsd_audio(dev, rate, ch, blk_ms=blk)
+        self._set_tech_detail("kernel-clock")
+        if ok:
+            messagebox.showinfo("Kernel Audio", f"Parametri applicati su {dev} ({rate} Hz, {ch} ch, {blk} ms).")
+        else:
+            messagebox.showwarning("Avviso Kernel", f"Impossibile applicare via audioctl su {dev}.")
+
+    def _inspect_kernel_live(self):
+        dev = self.var_dev.get().strip() or "/dev/audio"
+        info = read_netbsd_audio_status(dev)
+        self._set_tech_detail("kernel-clock")
+        self.txt_exp.config(state="normal")
+        self.txt_exp.delete("1.0", tk.END)
+        self.txt_exp.insert("1.0", f"• Snapshot live kernel NetBSD (audioctl -d {dev} -a):\n{info}")
+        self.txt_exp.config(state="disabled")
+
+    def _build_server_config(self) -> ServerConfig:
+        codec = self.var_codec.get().lower()
+        if codec == "opus":
+            br = int(self.var_opus_bitrate.get() or "128")
+            use_vbr = self.var_opus_mode.get() != "cbr"
+            vbr_q = 5.0
+        elif codec == "vorbis":
+            br = int(self.var_vorbis_bitrate.get() or "160")
+            use_vbr = self.var_vorbis_mode.get() == "vbr"
+            vbr_q = float(self.var_vorbis_q.get() or "5.0")
+        elif codec == "mp3":
+            br = int(self.var_mp3_bitrate.get() or "192")
+            use_vbr = self.var_mp3_mode.get() == "vbr"
+            vbr_q = float(self.var_mp3_vbr_q.get() or "2")
+        else:
+            br = int(self.var_aac_bitrate.get() or "128")
+            use_vbr = self.var_aac_rate_mode.get() == "vbr"
+            vbr_q = float(self.var_aac_vbr_q.get() or "3")
+
+        q_cfg = ProtocolQualityConfig(
+            icecast_bitrate_kbps=br,
+            icecast_vbr_quality=vbr_q,
+            icecast_use_vbr=use_vbr,
+            shoutcast_bitrate_kbps=br,
+            shoutcast_vbr_quality=vbr_q,
+            shoutcast_use_vbr=use_vbr,
+        )
+        srv_name = self.var_srv_name.get().replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Radio"
+        srv_genre = self.var_srv_genre.get().replace("\r", "").replace("\n", "").strip() or "Live"
+        return ServerConfig(
+            name=srv_name,
+            genre=srv_genre,
+            proto=self.var_proto.get(),
+            host=self.var_host.get().strip() or "127.0.0.1",
+            port=int(self.var_port.get() or "8000"),
+            mount=self.var_mount.get().strip() or "/live.opus",
+            user=self.var_user.get().strip() or "source",
+            password=self.var_pass.get(),
+            quality=q_cfg,
+        )
+
+    def _build_broadcast_config(self) -> BroadcastConfig:
+        codec = self.var_codec.get().lower()
+        br_map = {
+            "opus": int(self.var_opus_bitrate.get() or "128"),
+            "vorbis": int(self.var_vorbis_bitrate.get() or "160"),
+            "aac": int(self.var_aac_bitrate.get() or "128"),
+            "mp3": int(self.var_mp3_bitrate.get() or "192"),
         }
+        try:
+            cut_val = float(str(self.var_res_cutoff.get()).replace(",", "."))
+        except ValueError:
+            cut_val = 0.0
+
+        return BroadcastConfig(
+            audio_dev=self.var_dev.get().strip() or "/dev/audio",
+            sample_rate=int(self.var_rate.get() or "48000"),
+            channels=int(self.var_channels.get() or "2"),
+            codec=codec,
+            bitrate_kbps=br_map.get(codec, 128),
+            opus_mode=self.var_opus_mode.get(),
+            opus_bitrate_kbps=int(self.var_opus_bitrate.get() or "128"),
+            opus_frame_ms=self.var_opus_frame.get(),
+            opus_complexity=int(self.var_opus_comp.get() or "10"),
+            opus_channels=int(self.var_opus_ch.get() or "2"),
+            vorbis_mode=self.var_vorbis_mode.get(),
+            vorbis_q=float(self.var_vorbis_q.get() or "5.0"),
+            vorbis_bitrate_kbps=int(self.var_vorbis_bitrate.get() or "160"),
+            vorbis_channels=int(self.var_vorbis_ch.get() or "2"),
+            aac_profile=self.var_aac_profile.get(),
+            aac_rate_mode=self.var_aac_rate_mode.get(),
+            aac_vbr_q=int(self.var_aac_vbr_q.get() or "3"),
+            aac_stereo_mode=self.var_aac_stereo.get(),
+            mp3_mode=self.var_mp3_mode.get(),
+            mp3_bitrate_kbps=int(self.var_mp3_bitrate.get() or "192"),
+            mp3_vbr_q=int(self.var_mp3_vbr_q.get() or "2"),
+            mp3_stereo_mode=self.var_mp3_stereo.get(),
+            mp3_enc_quality=self.var_mp3_enc_q.get(),
+            flac_level=int(self.var_flac_level.get() or "5"),
+            flac_rate=int(self.var_flac_rate.get() or "48000"),
+            flac_channels=int(self.var_flac_ch.get() or "2"),
+            wav_sample_fmt=self.var_wav_fmt.get(),
+            wav_rate=int(self.var_wav_rate.get() or "48000"),
+            wav_channels=int(self.var_wav_ch.get() or "2"),
+            resample_disable=bool(self.var_res_bypass.get()),
+            resample_precision=int(self.var_res_precision.get() or "20"),
+            resample_phase=self.var_res_phase.get(),
+            resample_cutoff=cut_val,
+            dither_method=self.var_dither_method.get(),
+            kernel_blk_ms=int(self.var_kernel_blk_ms.get() or "20"),
+            pad_device=self.var_pad_dev.get().strip() or "/dev/pad0",
+            active_tx_tier=self.var_active_tier.get(),
+            input_gain_db=self.live_gain_in,
+            output_gain_db=self.live_gain_out,
+            record_local=bool(self.var_record.get()),
+            record_path=self.var_rec_path.get().strip() or "broadcast_netbsd.opus",
+            song_title=self.var_title.get().strip() or "Artista - Titolo Brano",
+        )
+
+    def _apply_broadcast_config_to_vars(self, cfg: BroadcastConfig):
+        self.var_dev.set(cfg.audio_dev)
+        self.var_rate.set(str(cfg.sample_rate))
+        self.var_channels.set(str(cfg.channels))
+        self.var_codec.set(cfg.codec)
+        self.var_active_tier.set(cfg.active_tx_tier)
+        self.var_opus_mode.set(cfg.opus_mode)
+        self.var_opus_bitrate.set(str(cfg.opus_bitrate_kbps))
+        self.var_opus_frame.set(str(cfg.opus_frame_ms))
+        self.var_opus_comp.set(str(cfg.opus_complexity))
+        self.var_opus_ch.set(str(cfg.opus_channels))
+        self.var_vorbis_mode.set(cfg.vorbis_mode)
+        self.var_vorbis_q.set(f"{cfg.vorbis_q:.1f}")
+        self.var_vorbis_bitrate.set(str(cfg.vorbis_bitrate_kbps))
+        self.var_vorbis_ch.set(str(cfg.vorbis_channels))
+        self.var_aac_profile.set(cfg.aac_profile)
+        self.var_aac_rate_mode.set(cfg.aac_rate_mode)
+        self.var_aac_bitrate.set(str(cfg.bitrate_kbps))
+        self.var_aac_vbr_q.set(str(cfg.aac_vbr_q))
+        self.var_aac_stereo.set(cfg.aac_stereo_mode)
+        self.var_mp3_mode.set(cfg.mp3_mode)
+        self.var_mp3_bitrate.set(str(cfg.mp3_bitrate_kbps))
+        self.var_mp3_vbr_q.set(str(cfg.mp3_vbr_q))
+        self.var_mp3_stereo.set(cfg.mp3_stereo_mode)
+        self.var_mp3_enc_q.set(cfg.mp3_enc_quality)
+        self.var_flac_level.set(str(cfg.flac_level))
+        self.var_flac_rate.set(str(cfg.flac_rate))
+        self.var_flac_ch.set(str(cfg.flac_channels))
+        self.var_wav_fmt.set(cfg.wav_sample_fmt)
+        self.var_wav_rate.set(str(cfg.wav_rate))
+        self.var_wav_ch.set(str(cfg.wav_channels))
+        self.var_res_bypass.set(cfg.resample_disable)
+        self.var_res_precision.set(str(cfg.resample_precision))
+        self.var_res_phase.set(cfg.resample_phase)
+        self.var_res_cutoff.set(f"{cfg.resample_cutoff:.2f}")
+        self.var_dither_method.set(cfg.dither_method)
+        self.var_kernel_blk_ms.set(str(cfg.kernel_blk_ms))
+        self.var_pad_dev.set(cfg.pad_device)
+        self.var_gain_in.set(cfg.input_gain_db)
+        self.var_gain_out.set(cfg.output_gain_db)
+        self.var_record.set(cfg.record_local)
+        self.var_rec_path.set(cfg.record_path)
+        self.var_title.set(cfg.song_title)
+
+    def _apply_server_config_to_vars(self, srv: ServerConfig):
+        self.var_proto.set(srv.proto)
+        self.var_host.set(srv.host)
+        self.var_port.set(str(srv.port))
+        self.var_mount.set(srv.mount)
+        self.var_user.set(srv.user)
+        self.var_pass.set(srv.password)
+        self.var_srv_name.set(srv.name)
+        self.var_srv_genre.set(srv.genre)
+
+    def _load_saved_startup_config(self):
+        loaded = load_full_config(CONFIG_PATH)
+        if loaded is not None:
+            srv, cfg = loaded
+            self._apply_server_config_to_vars(srv)
+            self._apply_broadcast_config_to_vars(cfg)
+
+    def _save_all_config(self):
+        try:
+            srv = self._build_server_config()
+            cfg = self._build_broadcast_config()
+            save_full_config(srv, cfg, CONFIG_PATH)
+            self._refresh_leds_and_ui()
+            messagebox.showinfo("Salvataggio Completato", f"Configurazione sincronizzata in:\n{CONFIG_PATH}")
+        except Exception as exc:
+            messagebox.showerror("Errore Salvataggio", f"Impossibile salvare la configurazione:\n{exc}")
+
+    def _restore_backup(self):
+        try:
+            srv, cfg, found = restore_config_from_backup()
+            self._apply_server_config_to_vars(srv)
+            self._apply_broadcast_config_to_vars(cfg)
+            self._refresh_leds_and_ui()
+            if found:
+                messagebox.showinfo("Ripristino", "Configurazione ripristinata dal backup (.bak)!")
+            else:
+                messagebox.showwarning("Avviso", "Backup non trovato. Rigenerata configurazione pulita Opus 48 kHz.")
+        except Exception as exc:
+            messagebox.showerror("Errore Ripristino", f"Impossibile ripristinare:\n{exc}")
+
+    def _remove_active_config(self):
+        if not messagebox.askyesno("Conferma Rimozione", f"Vuoi eliminare {CONFIG_PATH}?"):
+            return
+        remove_if_exists(CONFIG_PATH)
+        self._refresh_leds_and_ui()
+        messagebox.showinfo("Rimozione", "File sonobeam.conf attivo rimosso.")
 
     def save_preset(self):
+        os.makedirs(PRESETS_DIR, exist_ok=True)
         path = filedialog.asksaveasfilename(
             title="Salva preset SonoBeam",
+            initialdir=PRESETS_DIR,
             defaultextension=".json",
             initialfile="sonobeam_preset.json",
             filetypes=[("JSON", "*.json"), ("Tutti i file", "*.*")],
         )
         if not path:
             return
-        data = {k: var.get() for k, var in self._preset_vars().items()}
         try:
-            with open(path, "w", encoding="utf-8") as fp:
-                json.dump(data, fp, indent=2, ensure_ascii=False)
+            save_full_config(self._build_server_config(), self._build_broadcast_config(), path)
             with self.state_lock:
                 self.status_text = f"Preset salvato: {os.path.basename(path)}"
         except OSError as exc:
@@ -1002,25 +1145,25 @@ class SonoBeamTkApp:
                 self.status_text = f"Errore salvataggio preset: {exc}"
 
     def load_preset(self):
+        os.makedirs(PRESETS_DIR, exist_ok=True)
         path = filedialog.askopenfilename(
             title="Carica preset SonoBeam",
+            initialdir=PRESETS_DIR,
             filetypes=[("JSON", "*.json"), ("Tutti i file", "*.*")],
         )
         if not path:
             return
-        try:
-            with open(path, "r", encoding="utf-8") as fp:
-                data = json.load(fp)
-            if not isinstance(data, dict):
-                raise ValueError("Formato preset non valido")
-            for k, var in self._preset_vars().items():
-                if k in data:
-                    var.set(data[k])
+        loaded = load_full_config(path)
+        if loaded is not None:
+            srv, cfg = loaded
+            self._apply_server_config_to_vars(srv)
+            self._apply_broadcast_config_to_vars(cfg)
+            self._refresh_leds_and_ui()
             with self.state_lock:
                 self.status_text = f"Preset caricato: {os.path.basename(path)}"
-        except (OSError, ValueError, TypeError, tk.TclError) as exc:
+        else:
             with self.state_lock:
-                self.status_text = f"Errore caricamento preset: {exc}"
+                self.status_text = "Errore caricamento preset"
 
     def send_title_now(self):
         new_title = self.var_title.get().strip()
@@ -1040,93 +1183,17 @@ class SonoBeamTkApp:
         if not self.streaming:
             self.stop_event.clear()
             self.streaming = True
-            self.btn_toggle.configure(text="FERMA STREAM", bg="#da3633")
+            self.btn_toggle.configure(text="FERMA STREAM", bg="#cc0000")
             self.worker_thread = threading.Thread(target=self._stream_loop, daemon=True)
             self.worker_thread.start()
         else:
             self.stop_event.set()
             self.streaming = False
-            self.btn_toggle.configure(text="AVVIA STREAM", bg="#f26711")
+            self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700")
 
     def _stream_loop(self):
-        codec = self.var_codec.get().lower()
-
-        if codec == "mp3":
-            br = int(self.var_mp3_bitrate.get() or "192")
-            use_vbr = self.var_mp3_mode.get() == "vbr"
-            vbr_q = float(self.var_mp3_vbr_q.get() or "2")
-        elif codec == "vorbis":
-            br = int(self.var_vorbis_bitrate.get() or "160")
-            use_vbr = self.var_vorbis_mode.get() == "vbr"
-            vbr_q = float(self.var_vorbis_q.get() or "5.0")
-        elif codec == "opus":
-            br = int(self.var_opus_bitrate.get() or "128")
-            use_vbr = self.var_opus_mode.get() != "cbr"
-            vbr_q = 5.0
-        else:
-            br = int(self.var_aac_bitrate.get() or "128")
-            use_vbr = self.var_aac_rate_mode.get() == "vbr"
-            vbr_q = float(self.var_aac_vbr_q.get() or "3")
-
-        q_cfg = ProtocolQualityConfig(
-            icecast_bitrate_kbps=br,
-            icecast_vbr_quality=vbr_q,
-            icecast_use_vbr=use_vbr,
-            shoutcast_bitrate_kbps=br,
-            shoutcast_vbr_quality=vbr_q,
-            shoutcast_use_vbr=use_vbr,
-        )
-
-        srv_name = self.var_srv_name.get().replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Radio"
-        srv_genre = self.var_srv_genre.get().replace("\r", "").replace("\n", "").strip() or "Live"
-        srv = ServerConfig(
-            name=srv_name,
-            genre=srv_genre,
-            proto=self.var_proto.get(),
-            host=self.var_host.get().strip() or "127.0.0.1",
-            port=int(self.var_port.get() or "8000"),
-            mount=self.var_mount.get().strip() or "/live.aac",
-            user=self.var_user.get().strip() or "source",
-            password=self.var_pass.get(),
-            quality=q_cfg,
-        )
-
-        cfg = BroadcastConfig(
-            audio_dev=self.var_dev.get().strip() or "/dev/audio",
-            sample_rate=int(self.var_rate.get() or "44100"),
-            channels=int(self.var_channels.get() or "2"),
-            codec=codec,
-            bitrate_kbps=br,
-            aac_profile=self.var_aac_profile.get(),
-            aac_rate_mode=self.var_aac_rate_mode.get(),
-            aac_vbr_q=int(self.var_aac_vbr_q.get() or "3"),
-            aac_stereo_mode=self.var_aac_stereo.get(),
-            mp3_mode=self.var_mp3_mode.get(),
-            mp3_bitrate_kbps=int(self.var_mp3_bitrate.get() or "192"),
-            mp3_vbr_q=int(self.var_mp3_vbr_q.get() or "2"),
-            mp3_stereo_mode=self.var_mp3_stereo.get(),
-            mp3_enc_quality=self.var_mp3_enc_q.get(),
-            vorbis_mode=self.var_vorbis_mode.get(),
-            vorbis_q=float(self.var_vorbis_q.get() or "5.0"),
-            vorbis_bitrate_kbps=int(self.var_vorbis_bitrate.get() or "160"),
-            vorbis_channels=int(self.var_vorbis_ch.get() or "2"),
-            opus_mode=self.var_opus_mode.get(),
-            opus_bitrate_kbps=int(self.var_opus_bitrate.get() or "128"),
-            opus_frame_ms=self.var_opus_frame.get(),
-            opus_complexity=int(self.var_opus_comp.get() or "10"),
-            opus_channels=int(self.var_opus_ch.get() or "2"),
-            flac_level=int(self.var_flac_level.get() or "5"),
-            flac_rate=int(self.var_flac_rate.get() or "44100"),
-            flac_channels=int(self.var_flac_ch.get() or "2"),
-            wav_sample_fmt=self.var_wav_fmt.get(),
-            wav_rate=int(self.var_wav_rate.get() or "44100"),
-            wav_channels=int(self.var_wav_ch.get() or "2"),
-            input_gain_db=self.live_gain_in,
-            output_gain_db=self.live_gain_out,
-            record_local=bool(self.var_record.get()),
-            record_path=self.var_rec_path.get().strip() or "broadcast_netbsd.aac",
-            song_title=self.var_title.get().strip() or "Artista - Titolo Brano",
-        )
+        srv = self._build_server_config()
+        cfg = self._build_broadcast_config()
 
         sender = BroadcastSender(srv, cfg)
         with self.state_lock:
@@ -1136,7 +1203,8 @@ class SonoBeamTkApp:
         rec_fp = open(cfg.record_path, "wb") if cfg.record_local else None
         enc_proc = build_ffmpeg_encoder(srv, cfg)
 
-        configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels)
+        configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
+
         audio_fd = None
         try:
             audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
@@ -1299,7 +1367,7 @@ class SonoBeamTkApp:
         self.vu_right.draw(rms_r, pk_r)
         self.lbl_status.configure(
             text=f"Stato: {st_txt}",
-            fg="#3fb950" if conn else "#d29922",
+            fg="#007700" if conn else "#885500",
         )
 
         self.root.after(40, self._poll_ui)
