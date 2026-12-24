@@ -103,48 +103,41 @@ class BroadcastConfig:
     opus_frame_ms: str = "20"         # "2.5" | "5" | "10" | "20" | "40" | "60"
     opus_complexity: int = 10         # 0 .. 10
     opus_channels: int = 2
-
     # 2. Vorbis opzioni dettagliate (Seconda Scelta Lossy)
     vorbis_mode: str = "vbr"          # "vbr" | "cbr" | "abr"
     vorbis_q: float = 5.0             # -1.0 .. 10.0
     vorbis_bitrate_kbps: int = 160
     vorbis_channels: int = 2
-
     # 3. AAC opzioni dettagliate (Terza Scelta Lossy)
     aac_profile: str = "aac_lc"       # "aac_lc" | "he_aac" | "he_aac_v2"
     aac_rate_mode: str = "cbr"        # "cbr" | "vbr" | "abr"
+    aac_bitrate_kbps: int = 128
     aac_vbr_q: int = 3                # 1 .. 5
     aac_stereo_mode: str = "stereo"   # "joint_stereo" | "stereo" | "mono"
-
     # 4. MP3 opzioni dettagliate (Quarta Scelta Lossy)
     mp3_mode: str = "cbr"             # "cbr" | "vbr" | "abr"
     mp3_bitrate_kbps: int = 192
     mp3_vbr_q: int = 2                # 0 .. 9
     mp3_stereo_mode: str = "joint_stereo"  # "joint_stereo" fino a 192k, "stereo" a 320k
     mp3_enc_quality: str = "standard" # "high" | "standard" | "fast"
-
     # 5. FLAC opzioni dettagliate (Quinto Livello Lossless)
     flac_level: int = 5               # 0 .. 8
     flac_rate: int = 48000
     flac_channels: int = 2
-
     # 6. WAV opzioni dettagliate (Sesto Livello PCM Non Compresso)
     wav_sample_fmt: str = "pcm_s16le" # "pcm_s16le" | "pcm_s24le" | "pcm_f32le"
     wav_rate: int = 48000
     wav_channels: int = 2
-
     # DSP, Resampler libsoxr & Dither (stile Aggro SPA)
     resample_disable: bool = True     # True = bit-perfect bypass se rate coincide
     resample_precision: int = 20      # 16 (veloce) .. 28 (VHQ master)
     resample_phase: str = "linear"    # "linear" | "minimum" (zero pre-ringing) | "intermediate"
     resample_cutoff: float = 0.0      # 0.00 = automatico, oppure 0.80 .. 0.99
     dither_method: str = "none"       # "none" | "rectangular" | "triangular" | "shibata" | "lipshitz"
-
     # Kernel NetBSD audioctl & Loopback pad(4)
     kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel NetBSD in ms
     pad_device: str = "/dev/pad0"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
-
     stereo_mode: str = "joint_stereo"
     input_gain_db: float = 0.0
     output_gain_db: float = 0.0
@@ -187,9 +180,10 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
     elif codec == "aac":
         if cfg.aac_stereo_mode == "mono":
             out_ch = 1
+
         elif cfg.aac_profile == "he_aac_v2" or cfg.aac_stereo_mode in ("stereo", "joint_stereo"):
             out_ch = 2
-        bitrate = int(cfg.bitrate_kbps)
+        bitrate = int(cfg.aac_bitrate_kbps)
     elif codec == "mp3":
         out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, int(cfg.channels))
         bitrate = int(cfg.mp3_bitrate_kbps)
@@ -250,12 +244,12 @@ def update_vu_meter(vu: VuMeterState, pcm_bytes: bytes, channels: int, fps: int 
         vu.rms_db[ch] = linear_to_db(rms_lin)
         vu.peak_db[ch] = linear_to_db(peak_lin)
 
+        decay_step = 12.0 / max(1, fps) if fps > 0 else 0.25
         if vu.peak_db[ch] >= vu.peak_hold_db[ch] or now >= vu.hold_until[ch]:
             vu.peak_hold_db[ch] = vu.peak_db[ch]
             vu.hold_until[ch] = now + 2.0
         else:
-            vu.peak_hold_db[ch] = max(vu.peak_db[ch], vu.peak_hold_db[ch] - 0.25)
-
+            vu.peak_hold_db[ch] = max(vu.peak_db[ch], vu.peak_hold_db[ch] - decay_step)
 
 def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
     width = 36
@@ -377,14 +371,15 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
     return available
 
 def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
-
     """Restituisce il riepilogo dettagliato della qualità per il codec attivo."""
     c = cfg.codec.lower()
     if c in ("aac", "aac+"):
         mode = cfg.aac_rate_mode.upper()
+
         if cfg.aac_rate_mode == "vbr":
             return f"AAC {cfg.aac_profile} {mode} q={cfg.aac_vbr_q} ({cfg.aac_stereo_mode})"
-        return f"AAC {cfg.aac_profile} {mode} {cfg.bitrate_kbps} kbps ({cfg.aac_stereo_mode})"
+        return f"AAC {cfg.aac_profile} {mode} {cfg.aac_bitrate_kbps} kbps ({cfg.aac_stereo_mode})"
+
     if c == "mp3":
         mode = cfg.mp3_mode.upper()
         if cfg.mp3_mode == "vbr":
@@ -438,7 +433,8 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
             if 0.50 <= float(cfg.resample_cutoff) <= 0.99:
                 aresample_opts.append(f"cutoff={float(cfg.resample_cutoff):.2f}")
         if has_dither:
-            aresample_opts.append("out_sample_fmt=s16")
+            target_fmt = "s32" if (codec == "wav" and cfg.wav_sample_fmt in ("pcm_s24le", "pcm_f32le")) else "s16"
+            aresample_opts.append(f"out_sample_fmt={target_fmt}")
             aresample_opts.append(f"dither_method={cfg.dither_method}")
         af_filters.append("aresample=" + ":".join(aresample_opts))
 
@@ -489,16 +485,19 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
             if cfg.aac_rate_mode == "vbr":
                 cmd += ["-vbr", str(cfg.aac_vbr_q)]
             else:
-                cmd += ["-b:a", f"{cfg.bitrate_kbps}k"]
+                cmd += ["-b:a", f"{cfg.aac_bitrate_kbps}k"]
         else:
             cmd += ["-c:a", "aac", "-profile:a", "aac_low"]
             if cfg.aac_stereo_mode == "stereo":
-                cmd += ["-aac_coder", "twoloop"]
+                cmd += ["-aac_ms", "0"]
+            elif cfg.aac_stereo_mode == "joint_stereo":
+                cmd += ["-aac_ms", "1"]
             if cfg.aac_rate_mode == "vbr":
                 q_map = {1: "0.4", 2: "0.8", 3: "1.2", 4: "1.6", 5: "2.0"}
                 cmd += ["-q:a", q_map.get(int(cfg.aac_vbr_q), "1.2")]
             else:
-                cmd += ["-b:a", f"{cfg.bitrate_kbps}k"]
+                cmd += ["-b:a", f"{cfg.aac_bitrate_kbps}k"]
+
         cmd += ["-f", "adts"]
 
     elif codec == "mp3":
@@ -591,6 +590,7 @@ class BroadcastSender:
         self._max_buffer_bytes: int = max(32768, max_buffer_bytes)
         self._backoff_sec: float = 1.0
         self._next_retry_at: float = 0.0
+        self._ever_connected: bool = False
         self.needs_encoder_restart: bool = False
 
     def consume_encoder_restart(self) -> bool:
@@ -700,10 +700,16 @@ class BroadcastSender:
                     return False
 
             if self._requires_stream_header():
+                if self.srv.proto.lower() == "shoutcast":
+
+                    s.close()
+                    return False
                 self._queue.clear()
                 self._buffered_bytes = 0
-                self.needs_encoder_restart = True
+                if self._ever_connected:
+                    self.needs_encoder_restart = True
 
+            self._ever_connected = True
             self.sock = s
             self.last_title = ""
             if self.cfg.song_title:
@@ -744,6 +750,9 @@ class BroadcastSender:
         Restituisce (connesso_ora, byte_in_coda).
         """
         with self._lock:
+            if self.needs_encoder_restart and self._requires_stream_header():
+                return self.sock is not None, self._buffered_bytes
+
             was_disconnected = self.sock is None
             if was_disconnected:
                 now = time.monotonic()
@@ -756,14 +765,15 @@ class BroadcastSender:
                         self._backoff_sec = min(8.0, self._backoff_sec * 1.5)
 
             if self.sock is not None:
-                if not (was_disconnected and self._requires_stream_header()):
-                    self._enqueue_locked(data)
+                if was_disconnected and self._requires_stream_header():
+                    self.needs_encoder_restart = True
+                    return True, self._buffered_bytes
+                self._enqueue_locked(data)
             elif not self._requires_stream_header():
                 self._enqueue_locked(data)
 
             connected_now = self._flush_queue_locked() if self.sock is not None else False
             return connected_now, self._buffered_bytes
-
 
     def update_song_title(self, title: str, force: bool = False) -> bool:
         """Invia il titolo del brano al server affinché appaia su player come Strawberry."""
@@ -824,8 +834,18 @@ class BroadcastSender:
         return ok
 
     def close(self):
+        sock_ref = self.sock
+        if sock_ref is not None:
+            try:
+                sock_ref.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock_ref.close()
+            except OSError:
+                pass
         with self._lock:
-            self._close_locked()
+            self.sock = None
             self._queue.clear()
             self._buffered_bytes = 0
 
@@ -869,6 +889,7 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
         elif c in ("aac", "aac+"):
             cfg.aac_profile = "aac_lc"
             cfg.aac_rate_mode = "cbr"
+            cfg.aac_bitrate_kbps = 96
             cfg.bitrate_kbps = 96
             cfg.aac_stereo_mode = "stereo"
         elif c == "mp3":
@@ -894,6 +915,7 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
         elif c in ("aac", "aac+"):
             cfg.aac_profile = "aac_lc"
             cfg.aac_rate_mode = "cbr"
+            cfg.aac_bitrate_kbps = 128
             cfg.bitrate_kbps = 128
             cfg.aac_stereo_mode = "stereo"
         elif c == "mp3":
@@ -919,6 +941,7 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
         elif c in ("aac", "aac+"):
             cfg.aac_profile = "aac_lc"
             cfg.aac_rate_mode = "cbr"
+            cfg.aac_bitrate_kbps = 192
             cfg.bitrate_kbps = 192
             cfg.aac_stereo_mode = "stereo"
         elif c == "mp3":
@@ -944,6 +967,7 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
         elif c in ("aac", "aac+"):
             cfg.aac_profile = "aac_lc"
             cfg.aac_rate_mode = "cbr"
+            cfg.aac_bitrate_kbps = 320
             cfg.bitrate_kbps = 320
             cfg.aac_stereo_mode = "stereo"
         elif c == "mp3":
@@ -1136,8 +1160,10 @@ def main():
         cfg.bitrate_kbps = args.bitrate
         cfg.opus_bitrate_kbps = args.bitrate
         cfg.vorbis_bitrate_kbps = args.bitrate
+        cfg.aac_bitrate_kbps = args.bitrate
         cfg.mp3_bitrate_kbps = args.bitrate
     _, _, sync_br = effective_output_params(cfg)
+    cfg.bitrate_kbps = sync_br
     srv.quality.icecast_bitrate_kbps = sync_br
     srv.quality.shoutcast_bitrate_kbps = sync_br
     if args.blk_ms is not None:
@@ -1164,12 +1190,14 @@ def main():
         cfg.song_title = args.title
 
     def _open_rec_segment(base_path: str, part_idx: int):
-        if not cfg.record_local:
+        if not cfg.record_local or not base_path:
             return None
-        if part_idx == 0:
-            return open(base_path, "wb")
-        stem, ext = os.path.splitext(base_path)
-        return open(f"{stem}_part{part_idx}{ext}", "wb")
+        target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
+        try:
+            return open(target, "wb")
+        except OSError as exc:
+            sys.stderr.write(f"[AVVISO] Impossibile aprire registrazione {target}: {exc}\n")
+            return None
 
     sender = BroadcastSender(srv, cfg)
     connected = sender.ensure_connected(force=True)
@@ -1215,9 +1243,12 @@ def main():
                     if enc_proc.stdin:
                         enc_proc.stdin.close()
                     enc_proc.terminate()
-                    enc_proc.wait(timeout=1)
+                    enc_proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    enc_proc.kill()
                 except OSError:
                     pass
+
                 enc_proc = None
                 if rec_fp is not None:
                     try:
@@ -1272,24 +1303,25 @@ def main():
 
             if enc_proc and enc_proc.stdin and enc_proc.stdout:
                 try:
-                    for _pass in range(2):
-                        while True:
-                            rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                            if not rlist:
-                                break
-                            try:
-                                encoded = os.read(enc_proc.stdout.fileno(), 16384)
-                            except BlockingIOError:
-                                break
-                            if not encoded:
-                                break
-                            if rec_fp:
-                                rec_fp.write(encoded)
-                            connected, q_bytes = sender.send_buffered(encoded)
-                        if _pass == 0:
-                            enc_proc.stdin.write(pcm)
-                            enc_proc.stdin.flush()
+                    _, wlist, _ = select.select([], [enc_proc.stdin], [], 0.05)
+                    if wlist:
+                        enc_proc.stdin.write(pcm)
+                        enc_proc.stdin.flush()
+                    while True:
+                        rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
+                        if not rlist:
+                            break
+                        try:
+                            encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                        except BlockingIOError:
+                            break
+                        if not encoded:
+                            break
+                        if rec_fp:
+                            rec_fp.write(encoded)
+                        connected, q_bytes = sender.send_buffered(encoded)
                 except OSError:
+
                     try:
                         enc_proc.terminate()
                     except OSError:
@@ -1322,8 +1354,11 @@ def main():
                     enc_proc.stdin.close()
                 enc_proc.terminate()
                 enc_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                enc_proc.kill()
             except OSError:
                 pass
+
         if rec_fp:
             try:
                 rec_fp.close()

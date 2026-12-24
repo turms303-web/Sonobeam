@@ -43,6 +43,7 @@ from Sonobeam import (
     read_netbsd_audio_status,
     remove_if_exists,
     restore_config_from_backup,
+    poll_strawberry_dbus,
     save_full_config,
     set_pad_loopback_state,
     update_vu_meter,
@@ -126,58 +127,6 @@ def _safe_float(val: Any, default: float, min_val: float | None = None, max_val:
         num = min(max_val, num)
     return num
 
-
-class StrawberryDbusReader:
-
-    """Interroga Strawberry via D-Bus (MPRIS) per estrarre 'Artista - Titolo'."""
-
-    DEST = "org.mpris.MediaPlayer2.strawberry"
-    PATH = "/org/mpris/MediaPlayer2"
-    IFACE_PROP = "org.freedesktop.DBus.Properties"
-    IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
-
-    def __init__(self):
-        self._last_track = ""
-
-    def poll_track(self) -> str | None:
-        try:
-            out = subprocess.check_output(
-                [
-                    "dbus-send",
-                    "--session",
-                    "--print-reply",
-                    f"--dest={self.DEST}",
-                    self.PATH,
-                    f"{self.IFACE_PROP}.Get",
-                    f"string:{self.IFACE_PLAYER}",
-                    "string:Metadata",
-                ],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=1.5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-        title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out)
-        artist_m = re.search(
-            r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out
-        )
-
-        title = title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if title_m else ""
-        artist = artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if artist_m else ""
-
-        if artist and title:
-            track = f"{artist} - {title}"
-        else:
-            track = title or artist
-
-        if track and track != self._last_track:
-            self._last_track = track
-            return track
-        return None
-
-
 class VuMeterCanvas(tk.Canvas):
     """Barra VU meter orizzontale con livello RMS, saturazione e tacca di Peak Hold."""
 
@@ -259,7 +208,6 @@ class SonoBeamTkApp:
         self.connected_flag = False
         self.pending_title: str | None = None
         self.active_sender: BroadcastSender | None = None
-        self.dbus_reader = StrawberryDbusReader()
         self.live_gain_in: float = 0.0
         self.live_gain_out: float = 0.0
         self.live_auto_dbus: bool = True
@@ -546,7 +494,7 @@ class SonoBeamTkApp:
         ttk.Label(r1, text="Modo:").pack(side="left")
         ttk.Combobox(r1, textvariable=self.var_opus_mode, values=["vbr", "cbr", "constrained_vbr"], state="readonly", width=14).pack(side="left", padx=(3, 10))
         ttk.Label(r1, text="kbps:").pack(side="left")
-        ttk.Combobox(r1, textvariable=self.var_opus_bitrate, values=["32", "48", "64", "96", "128", "160", "192", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r1, textvariable=self.var_opus_bitrate, values=["32", "48", "64", "96", "128", "160", "192", "256", "320"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r1, text="Frame ms:").pack(side="left")
         ttk.Combobox(r1, textvariable=self.var_opus_frame, values=["2.5", "5", "10", "20", "40", "60"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r1, text="Complessità:").pack(side="left")
@@ -559,9 +507,9 @@ class SonoBeamTkApp:
         ttk.Label(r2, text="Modo:").pack(side="left")
         ttk.Combobox(r2, textvariable=self.var_vorbis_mode, values=["vbr", "cbr", "abr"], state="readonly", width=6).pack(side="left", padx=(3, 10))
         ttk.Label(r2, text="Qualità Q:").pack(side="left")
-        ttk.Combobox(r2, textvariable=self.var_vorbis_q, values=["0.0", "1.0", "2.0", "3.0", "4.0", "5.0", "6.0", "7.0", "8.0", "9.0", "10.0"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r2, textvariable=self.var_vorbis_q, values=["0.0", "1.0", "2.0", "3.0", "4.0", "5.0", "6.0", "7.0", "8.0", "9.0", "10.0"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r2, text="kbps:").pack(side="left")
-        ttk.Combobox(r2, textvariable=self.var_vorbis_bitrate, values=["64", "96", "128", "160", "192", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r2, textvariable=self.var_vorbis_bitrate, values=["64", "96", "128", "160", "192", "256", "320"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r2, text="Ch:").pack(side="left")
         ttk.Combobox(r2, textvariable=self.var_vorbis_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=3)
 
@@ -572,7 +520,7 @@ class SonoBeamTkApp:
         ttk.Label(r3, text="Modo:").pack(side="left")
         ttk.Combobox(r3, textvariable=self.var_aac_rate_mode, values=["cbr", "vbr", "abr"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="kbps:").pack(side="left")
-        ttk.Combobox(r3, textvariable=self.var_aac_bitrate, values=["48", "64", "96", "128", "160", "192", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r3, textvariable=self.var_aac_bitrate, values=["48", "64", "96", "128", "160", "192", "256", "320"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="VBR Q:").pack(side="left")
         ttk.Combobox(r3, textvariable=self.var_aac_vbr_q, values=["1", "2", "3", "4", "5"], state="readonly", width=3).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="Stereo:").pack(side="left")
@@ -583,7 +531,7 @@ class SonoBeamTkApp:
         ttk.Label(r4, text="Modo:").pack(side="left")
         ttk.Combobox(r4, textvariable=self.var_mp3_mode, values=["cbr", "vbr", "abr"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r4, text="kbps:").pack(side="left")
-        ttk.Combobox(r4, textvariable=self.var_mp3_bitrate, values=["64", "96", "128", "160", "192", "224", "256", "320"], width=5).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r4, textvariable=self.var_mp3_bitrate, values=["64", "96", "128", "160", "192", "224", "256", "320"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r4, text="VBR Q:").pack(side="left")
         ttk.Combobox(r4, textvariable=self.var_mp3_vbr_q, values=["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], state="readonly", width=3).pack(side="left", padx=(3, 10))
         ttk.Label(r4, text="Stereo:").pack(side="left")
@@ -977,7 +925,7 @@ class SonoBeamTkApp:
         try:
             self.var_active_tier.set(tier)
             self.var_rate.set(rate_hz)
-            self.var_res_bypass.set(False)
+            self.var_res_bypass.set(phase_mode == "linear" and prec_bits <= 20)
             self.var_res_precision.set(str(prec_bits))
             self.var_res_phase.set(phase_mode)
             self.var_res_cutoff.set("0.00")
@@ -1200,6 +1148,7 @@ class SonoBeamTkApp:
             vorbis_channels=_safe_int(self.var_vorbis_ch.get(), 2, 1, 2),
             aac_profile=self.var_aac_profile.get(),
             aac_rate_mode=self.var_aac_rate_mode.get(),
+            aac_bitrate_kbps=aac_br,
             aac_vbr_q=_safe_int(self.var_aac_vbr_q.get(), 3, 1, 5),
             aac_stereo_mode=self.var_aac_stereo.get(),
             mp3_mode=self.var_mp3_mode.get(),
@@ -1248,7 +1197,7 @@ class SonoBeamTkApp:
             self.var_vorbis_ch.set(str(cfg.vorbis_channels))
             self.var_aac_profile.set(cfg.aac_profile)
             self.var_aac_rate_mode.set(cfg.aac_rate_mode)
-            self.var_aac_bitrate.set(str(cfg.bitrate_kbps))
+            self.var_aac_bitrate.set(str(getattr(cfg, "aac_bitrate_kbps", cfg.bitrate_kbps)))
             self.var_aac_vbr_q.set(str(cfg.aac_vbr_q))
             self.var_aac_stereo.set(cfg.aac_stereo_mode)
             self.var_mp3_mode.set(cfg.mp3_mode)
@@ -1409,12 +1358,13 @@ class SonoBeamTkApp:
             self.active_sender = sender
 
         def _open_rec_segment(base_path: str, part_idx: int):
-            if not cfg.record_local:
+            if not cfg.record_local or not base_path:
                 return None
-            if part_idx == 0:
-                return open(base_path, "wb")
-            stem, ext = os.path.splitext(base_path)
-            return open(f"{stem}_part{part_idx}{ext}", "wb")
+            target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
+            try:
+                return open(target, "wb")
+            except OSError:
+                return None
 
         connected = sender.ensure_connected(force=True)
         rec_part = 0
@@ -1439,6 +1389,7 @@ class SonoBeamTkApp:
         q_bytes = 0
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
+        last_dbus_track = ""
         block_duration = frames_per_block / max(1, cfg.sample_rate)
         next_tone_tick = time.monotonic()
 
@@ -1450,10 +1401,13 @@ class SonoBeamTkApp:
                         if enc_proc.stdin:
                             enc_proc.stdin.close()
                         enc_proc.terminate()
-                        enc_proc.wait(timeout=1)
+                        enc_proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        enc_proc.kill()
                     except OSError:
                         pass
                     enc_proc = None
+
                     if rec_fp is not None:
                         try:
                             rec_fp.close()
@@ -1473,11 +1427,23 @@ class SonoBeamTkApp:
                 now = time.monotonic()
                 if auto_dbus and (now - last_dbus_poll >= 1.5):
                     last_dbus_poll = now
-                    dbus_song = self.dbus_reader.poll_track()
-                    if dbus_song:
-                        with self.state_lock:
-                            self.pending_title = dbus_song
-                        self.root.after(0, lambda t=dbus_song: self.var_title.set(t))
+                    def _bg_dbus(prev=last_dbus_track):
+                        song = poll_strawberry_dbus(prev)
+                        if song:
+                            with self.state_lock:
+                                self.pending_title = song
+                            try:
+                                self.root.after(0, lambda t=song: self.var_title.set(t))
+                            except RuntimeError:
+                                pass
+                    threading.Thread(target=_bg_dbus, daemon=True).start()
+
+                title_to_push = None
+                with self.state_lock:
+                    if self.pending_title:
+                        title_to_push = self.pending_title
+                        last_dbus_track = title_to_push
+                        self.pending_title = None
 
                 title_to_push = None
                 with self.state_lock:
@@ -1531,25 +1497,26 @@ class SonoBeamTkApp:
 
                 if enc_proc and enc_proc.stdin and enc_proc.stdout:
                     try:
-                        for _pass in range(2):
-                            while True:
-                                rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                                if not rlist:
-                                    break
-                                try:
-                                    encoded = os.read(enc_proc.stdout.fileno(), 16384)
-                                except BlockingIOError:
-                                    break
-                                if not encoded:
-                                    break
+                        _, wlist, _ = select.select([], [enc_proc.stdin], [], 0.05)
+                        if wlist:
+                            enc_proc.stdin.write(pcm)
+                            enc_proc.stdin.flush()
+                        while True:
+                            rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
+                            if not rlist:
+                                break
+                            try:
+                                encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                            except BlockingIOError:
+                                break
+                            if not encoded:
+                                break
 
-                                if rec_fp:
-                                    rec_fp.write(encoded)
-                                connected, q_bytes = sender.send_buffered(encoded)
-                            if _pass == 0:
-                                enc_proc.stdin.write(pcm)
-                                enc_proc.stdin.flush()
+                            if rec_fp:
+                                rec_fp.write(encoded)
+                            connected, q_bytes = sender.send_buffered(encoded)
                     except OSError:
+
                         try:
                             enc_proc.terminate()
                         except OSError:
@@ -1583,8 +1550,11 @@ class SonoBeamTkApp:
                         enc_proc.stdin.close()
                     enc_proc.terminate()
                     enc_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    enc_proc.kill()
                 except OSError:
                     pass
+
             if rec_fp:
                 try:
                     rec_fp.close()
@@ -1624,10 +1594,13 @@ class SonoBeamTkApp:
 
     def on_close(self):
         self.stop_event.set()
+        with self.state_lock:
+            sender = self.active_sender
+        if sender is not None:
+            sender.close()
         if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.8)
+            self.worker_thread.join(timeout=1.5)
         self.root.destroy()
-
 
 def main():
     root = tk.Tk()
