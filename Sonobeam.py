@@ -138,7 +138,6 @@ class BroadcastConfig:
     kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel NetBSD in ms
     pad_device: str = "/dev/pad0"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
-    stereo_mode: str = "joint_stereo"
     input_gain_db: float = 0.0
     output_gain_db: float = 0.0
     auto_dbus: bool = True
@@ -178,14 +177,16 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
         out_ch = int(cfg.vorbis_channels)
         bitrate = int(cfg.vorbis_bitrate_kbps)
     elif codec == "aac":
-        if cfg.aac_stereo_mode == "mono":
+        if cfg.aac_profile == "he_aac_v2":
+            out_ch = 2
+        elif cfg.aac_stereo_mode == "mono":
             out_ch = 1
-
-        elif cfg.aac_profile == "he_aac_v2" or cfg.aac_stereo_mode in ("stereo", "joint_stereo"):
+        elif cfg.aac_stereo_mode in ("stereo", "joint_stereo"):
             out_ch = 2
         bitrate = int(cfg.aac_bitrate_kbps)
+
     elif codec == "mp3":
-        out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, int(cfg.channels))
+        out_ch = 1 if cfg.mp3_stereo_mode == "mono" else 2
         bitrate = int(cfg.mp3_bitrate_kbps)
 
     elif codec == "flac":
@@ -276,16 +277,44 @@ def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
     return f"  {label} [{''.join(bar)}] RMS {rms_db:6.1f} dB | PEAK {peak_hold_db:6.1f} dB"
 
 
+def resolve_netbsd_ctl_device(audio_dev: str) -> str:
+    """Su NetBSD, se audio_dev è /dev/padN, risolve il /dev/audioN associato via audiocfg."""
+    base = os.path.basename(audio_dev.strip())
+    if not base.startswith("pad"):
+        return audio_dev
+    audiocfg_bin = shutil.which("audiocfg")
+    if audiocfg_bin:
+        try:
+            res = subprocess.run(
+                [audiocfg_bin, "list"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                m = re.match(r"^\s*(\d+):\s*\[[^\]]*\]\s*(\S+)", line)
+                if m and base in m.group(2):
+                    return f"/dev/audio{m.group(1)}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "/dev/audio"
+
+
 def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int, blk_ms: int = 20) -> bool:
     """Imposta formato record slinear_le 16-bit, rate e blk_ms su NetBSD se audioctl è disponibile."""
+    if os.path.basename(audio_dev.strip()).startswith("pad"):
+        # Il driver pad(4) su NetBSD usa formato fisso 44.1kHz slinear_le 16-bit stereo lato kernel
+        return os.path.exists(audio_dev)
     audioctl_bin = shutil.which("audioctl")
     if not audioctl_bin:
         return False
+    ctl_dev = resolve_netbsd_ctl_device(audio_dev)
     safe_blk = max(5, min(200, int(blk_ms)))
     cmd = [
         audioctl_bin,
         "-d",
-        audio_dev,
+        ctl_dev,
         "-w",
         f"record.rate={int(sample_rate)}",
         f"record.channels={int(channels)}",
@@ -321,9 +350,10 @@ def read_netbsd_audio_status(audio_dev: str = "/dev/audio") -> str:
     audioctl_bin = shutil.which("audioctl")
     if not audioctl_bin:
         return f"audioctl non trovato nel sistema (dispositivo configurato: {audio_dev})."
+    ctl_dev = resolve_netbsd_ctl_device(audio_dev)
     try:
         res = subprocess.run(
-            [audioctl_bin, "-d", audio_dev, "-a"],
+            [audioctl_bin, "-d", ctl_dev, "-a"],
             capture_output=True,
             text=True,
             timeout=2.5,
@@ -332,14 +362,21 @@ def read_netbsd_audio_status(audio_dev: str = "/dev/audio") -> str:
         lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         if not lines:
             err = res.stderr.strip()
-            return f"Nessun dato da audioctl su {audio_dev}" + (f": {err}" if err else ".")
-        return "\n".join(lines[:28])
+            return f"Nessun dato da audioctl su {ctl_dev}" + (f": {err}" if err else ".")
+        header = f"[Device interrogato: {ctl_dev}]\n" if ctl_dev != audio_dev else ""
+        return header + "\n".join(lines[:28])
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"Errore interrogazione audioctl ({audio_dev}): {exc}"
+        return f"Errore interrogazione audioctl ({ctl_dev}): {exc}"
+
+_FFMPEG_ENCODERS_CACHE: Optional[Dict[str, bool]] = None
 
 
 def detect_ffmpeg_encoders() -> Dict[str, bool]:
-    """Verifica quali encoder audio della gerarchia sono disponibili in ffmpeg."""
+    """Verifica quali encoder audio della gerarchia sono disponibili in ffmpeg (con cache)."""
+    global _FFMPEG_ENCODERS_CACHE
+    if _FFMPEG_ENCODERS_CACHE is not None:
+        return dict(_FFMPEG_ENCODERS_CACHE)
+
     available = {
         "opus": False,
         "vorbis": False,
@@ -347,6 +384,7 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
         "mp3": False,
         "flac": False,
         "wav": False,
+        "libfdk_aac": False,
     }
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -360,12 +398,14 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
             check=False,
         )
         out = res.stdout
-        available["opus"] = "libopus" in out
-        available["vorbis"] = "libvorbis" in out
-        available["aac"] = " aac " in out or "libfdk_aac" in out
-        available["mp3"] = "libmp3lame" in out
-        available["flac"] = " flac " in out
-        available["wav"] = "pcm_s16le" in out
+        available["opus"] = bool(re.search(r"\blibopus\b", out))
+        available["vorbis"] = bool(re.search(r"\blibvorbis\b", out))
+        available["libfdk_aac"] = bool(re.search(r"\blibfdk_aac\b", out))
+        available["aac"] = bool(re.search(r"\baac\b", out)) or available["libfdk_aac"]
+        available["mp3"] = bool(re.search(r"\blibmp3lame\b", out))
+        available["flac"] = bool(re.search(r"\bflac\b", out))
+        available["wav"] = bool(re.search(r"\bpcm_s16le\b", out))
+        _FFMPEG_ENCODERS_CACHE = dict(available)
     except (OSError, subprocess.SubprocessError):
         pass
     return available
@@ -402,15 +442,20 @@ def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
     return f"{cfg.bitrate_kbps} kbps"
 
 
-def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[subprocess.Popen]:
+def build_ffmpeg_encoder(
+    srv: ServerConfig,
+    cfg: BroadcastConfig,
+    sender: Optional["BroadcastSender"] = None,
+) -> Optional[subprocess.Popen]:
     """Avvia ffmpeg applicando pipeline DSP (soxr/dither) e opzioni specifiche del codec."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return None
 
     codec = cfg.codec.lower()
-    in_rate = cfg.sample_rate
-    in_ch = cfg.channels
+    is_pad = os.path.basename(cfg.audio_dev.strip()).startswith("pad")
+    in_rate = 44100 if is_pad else cfg.sample_rate
+    in_ch = 2 if is_pad else cfg.channels
     out_rate, out_ch, _ = effective_output_params(cfg)
 
     # Costruzione catena filtri DSP (equivalente stream.properties / SPA di Aggro)
@@ -454,6 +499,11 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
     ]
     if af_filters:
         cmd += ["-af", ",".join(af_filters)]
+    raw_title = sender.get_current_title() if sender is not None else cfg.song_title
+    clean_meta = (raw_title or "").replace("\r", "").replace("\n", "").strip()
+    if clean_meta and codec in ("opus", "vorbis", "flac"):
+        cmd += ["-metadata", f"title={clean_meta}"]
+
     cmd += [
         "-ar",
         str(out_rate),
@@ -462,17 +512,7 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
     ]
 
     if codec == "aac":
-        has_fdk = False
-        try:
-            enc_out = subprocess.check_output(
-                [ffmpeg_bin, "-hide_banner", "-encoders"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
-            )
-            has_fdk = "libfdk_aac" in enc_out
-        except (OSError, subprocess.SubprocessError):
-            has_fdk = False
+        has_fdk = detect_ffmpeg_encoders().get("libfdk_aac", False)
 
         if has_fdk:
             cmd += ["-c:a", "libfdk_aac"]
@@ -482,16 +522,23 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
                 cmd += ["-profile:a", "aac_he"]
             else:
                 cmd += ["-profile:a", "aac_low"]
+            if out_ch >= 2 and cfg.aac_stereo_mode == "stereo":
+                cmd += ["-signaling", "explicit_sbr"]
             if cfg.aac_rate_mode == "vbr":
                 cmd += ["-vbr", str(cfg.aac_vbr_q)]
             else:
                 cmd += ["-b:a", f"{cfg.aac_bitrate_kbps}k"]
         else:
-            cmd += ["-c:a", "aac", "-profile:a", "aac_low"]
-            if cfg.aac_stereo_mode == "stereo":
-                cmd += ["-aac_ms", "0"]
-            elif cfg.aac_stereo_mode == "joint_stereo":
-                cmd += ["-aac_ms", "1"]
+            cmd += ["-c:a", "aac"]
+            if cfg.aac_profile in ("he_aac", "he_aac_v2"):
+                cmd += ["-profile:a", "aac_low"]
+            else:
+                cmd += ["-profile:a", "aac_low"]
+            if out_ch >= 2:
+                if cfg.aac_stereo_mode == "stereo":
+                    cmd += ["-aac_ms", "0"]
+                elif cfg.aac_stereo_mode == "joint_stereo":
+                    cmd += ["-aac_ms", "1"]
             if cfg.aac_rate_mode == "vbr":
                 q_map = {1: "0.4", 2: "0.8", 3: "1.2", 4: "1.6", 5: "2.0"}
                 cmd += ["-q:a", q_map.get(int(cfg.aac_vbr_q), "1.2")]
@@ -566,6 +613,8 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
+        if proc.stdin is not None:
+            os.set_blocking(proc.stdin.fileno(), False)
         if proc.stdout is not None:
             os.set_blocking(proc.stdout.fileno(), False)
         return proc
@@ -573,7 +622,90 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
         return None
 
 
+def flush_and_stop_encoder(
+    proc: Optional[subprocess.Popen],
+    sender: Optional["BroadcastSender"] = None,
+    rec_fp: Any = None,
+) -> int:
+    """Chiude stdin per emettere l'EOS Ogg/FLAC, drena stdout e termina ffmpeg senza deadlock."""
+    if proc is None:
+        return 0
+    written = 0
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
+
+    if proc.stdout is not None:
+        deadline = time.monotonic() + 1.5
+        fd_out = proc.stdout.fileno()
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([proc.stdout], [], [], 0.05)
+            if not rlist:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd_out, 16384)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            if rec_fp is not None:
+                try:
+                    rec_fp.write(chunk)
+                    written += len(chunk)
+                except OSError:
+                    pass
+            if sender is not None:
+                sender.send_buffered(chunk)
+
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+
+            proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return written
+
+
+def feed_encoder_pcm(
+    proc: subprocess.Popen,
+    in_buf: bytearray,
+    pcm: bytes,
+    channels: int,
+    max_buf_bytes: int = 262144,
+) -> None:
+    """Accoda PCM frame-aligned e scrive su stdin non-bloccante senza scarti parziali."""
+    frame_bytes = max(2, int(channels) * 2)
+    if pcm:
+        in_buf.extend(pcm)
+    if len(in_buf) > max_buf_bytes:
+        excess = len(in_buf) - max_buf_bytes
+        drop = ((excess + frame_bytes - 1) // frame_bytes) * frame_bytes
+        del in_buf[:drop]
+    if not in_buf or proc.stdin is None:
+        return
+    _, wlist, _ = select.select([], [proc.stdin], [], 0.01)
+    if wlist:
+        try:
+            written = os.write(proc.stdin.fileno(), in_buf)
+            if written > 0:
+                del in_buf[:written]
+        except BlockingIOError:
+            pass
+
 class BroadcastSender:
+
     """
     Gestisce connessione Icecast/Shoutcast, backoff di riconnessione,
     buffer di invio limitato e aggiornamento titoli (ICY) in modo thread-safe.
@@ -592,6 +724,10 @@ class BroadcastSender:
         self._next_retry_at: float = 0.0
         self._ever_connected: bool = False
         self.needs_encoder_restart: bool = False
+
+    def get_current_title(self) -> str:
+        with self._lock:
+            return self.cfg.song_title
 
     def consume_encoder_restart(self) -> bool:
         with self._lock:
@@ -709,6 +845,7 @@ class BroadcastSender:
                 if self._ever_connected:
                     self.needs_encoder_restart = True
 
+            s.settimeout(0.05)
             self._ever_connected = True
             self.sock = s
             self.last_title = ""
@@ -720,21 +857,32 @@ class BroadcastSender:
             return False
 
     def _enqueue_locked(self, data: bytes):
-        if not data or len(data) > self._max_buffer_bytes:
+        if not data:
             return
-        while self._queue and (self._buffered_bytes + len(data) > self._max_buffer_bytes):
-            dropped = self._queue.popleft()
-            self._buffered_bytes -= len(dropped)
-        self._queue.append(data)
-        self._buffered_bytes += len(data)
+        step = min(16384, self._max_buffer_bytes)
+        for offset in range(0, len(data), step):
+            chunk = data[offset : offset + step]
+            while self._queue and (self._buffered_bytes + len(chunk) > self._max_buffer_bytes):
+                dropped = self._queue.popleft()
+                self._buffered_bytes -= len(dropped)
+            self._queue.append(chunk)
+            self._buffered_bytes += len(chunk)
 
     def _flush_queue_locked(self) -> bool:
         while self._queue and self.sock is not None:
             pkt = self._queue[0]
             try:
-                self.sock.sendall(pkt)
+                sent = self.sock.send(pkt)
+                if sent <= 0:
+                    raise OSError("socket closed")
+                if sent < len(pkt):
+                    self._queue[0] = pkt[sent:]
+                    self._buffered_bytes -= sent
+                    break
                 self._queue.popleft()
                 self._buffered_bytes -= len(pkt)
+            except (BlockingIOError, socket.timeout):
+                break
             except OSError:
                 self._close_locked()
                 if self._requires_stream_header():
@@ -784,11 +932,19 @@ class BroadcastSender:
         clean_title = title.replace("\r", "").replace("\n", "").strip()
         if not clean_title:
             return False
+        changed = clean_title != self.last_title
         self.cfg.song_title = clean_title
-        if not force and clean_title == self.last_title:
+        if not force and not changed:
+            return True
+
+        if self.cfg.codec.lower() in ("opus", "vorbis", "flac"):
+            self.last_title = clean_title
+            if not force and changed and self.sock is not None:
+                self.needs_encoder_restart = True
             return True
 
         proto = self.srv.proto.lower()
+
         q_song = urllib.parse.quote(clean_title)
 
         try:
@@ -834,18 +990,8 @@ class BroadcastSender:
         return ok
 
     def close(self):
-        sock_ref = self.sock
-        if sock_ref is not None:
-            try:
-                sock_ref.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock_ref.close()
-            except OSError:
-                pass
         with self._lock:
-            self.sock = None
+            self._close_locked()
             self._queue.clear()
             self._buffered_bytes = 0
 
@@ -1175,8 +1321,10 @@ def main():
     if args.codec is not None:
         ext_map = {"opus": ".opus", "vorbis": ".ogg", "aac": ".aac", "mp3": ".mp3", "flac": ".flac", "wav": ".wav"}
         ext = ext_map.get(cfg.codec.lower(), ".opus")
-        if args.mount is None and srv.mount.startswith("/live."):
-            srv.mount = f"/live{ext}"
+        if args.mount is None:
+            m_stem, m_ext = os.path.splitext(srv.mount)
+            if m_ext.lower() in ext_map.values() and m_stem:
+                srv.mount = f"{m_stem}{ext}"
         if args.record is None:
             stem, _ = os.path.splitext(cfg.record_path)
             if stem:
@@ -1189,10 +1337,18 @@ def main():
     if args.title is not None:
         cfg.song_title = args.title
 
+    rec_session_stamp = time.strftime("%Y%m%d_%H%M%S")
+
     def _open_rec_segment(base_path: str, part_idx: int):
         if not cfg.record_local or not base_path:
             return None
-        target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
+        stem, ext = os.path.splitext(base_path)
+        if part_idx == 0 and not os.path.exists(base_path):
+            target = base_path
+        elif part_idx == 0:
+            target = f"{stem}_{rec_session_stamp}{ext}"
+        else:
+            target = f"{stem}_{rec_session_stamp}_part{part_idx}{ext}"
         try:
             return open(target, "wb")
         except OSError as exc:
@@ -1203,8 +1359,10 @@ def main():
     connected = sender.ensure_connected(force=True)
 
     rec_part = 0
+    rec_bytes_written = 0
     rec_fp = _open_rec_segment(cfg.record_path, rec_part)
-    enc_proc = build_ffmpeg_encoder(srv, cfg)
+    enc_proc = build_ffmpeg_encoder(srv, cfg, sender)
+    enc_in_buffer = bytearray()
 
     configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
     audio_fd = None
@@ -1217,55 +1375,74 @@ def main():
         )
         sys.stderr.flush()
 
+    is_pad = os.path.basename(cfg.audio_dev.strip()).startswith("pad")
+    cap_rate = 44100 if is_pad else cfg.sample_rate
+    cap_channels = 2 if is_pad else cfg.channels
+
     frames_per_block = 1024
-    block_bytes = frames_per_block * cfg.channels * 2
-    fps = max(1, cfg.sample_rate // frames_per_block)
+    block_bytes = frames_per_block * cap_channels * 2
+    fps = max(1, cap_rate // frames_per_block)
     vu = VuMeterState()
     phase = 0.0
     pcm_buffer = bytearray()
     q_bytes = 0
-    block_duration = frames_per_block / max(1, cfg.sample_rate)
+    block_duration = frames_per_block / max(1, cap_rate)
     next_tone_tick = time.monotonic()
     last_dbus_poll = 0.0
+    dbus_polling = threading.Event()
+    dbus_lock = threading.Lock()
+    pending_dbus_song: List[str] = []
 
     try:
         while RUNNING:
             now = time.monotonic()
-            if cfg.auto_dbus and (now - last_dbus_poll >= 1.5):
+            if cfg.auto_dbus and (now - last_dbus_poll >= 1.5) and not dbus_polling.is_set():
                 last_dbus_poll = now
-                dbus_song = poll_strawberry_dbus(cfg.song_title)
-                if dbus_song and sender.is_connected():
-                    sender.update_song_title(dbus_song)
+                dbus_polling.set()
+
+                def _cli_bg_dbus(prev=cfg.song_title):
+                    try:
+                        song = poll_strawberry_dbus(prev)
+                        if song:
+                            with dbus_lock:
+                                pending_dbus_song.clear()
+                                pending_dbus_song.append(song)
+                    finally:
+                        dbus_polling.clear()
+
+                threading.Thread(target=_cli_bg_dbus, daemon=True).start()
+
+            new_song = None
+            with dbus_lock:
+                if pending_dbus_song:
+                    new_song = pending_dbus_song.pop(0)
+            if new_song and sender.is_connected():
+                sender.update_song_title(new_song)
 
             if sender.consume_encoder_restart() and enc_proc is not None:
-
-                try:
-                    if enc_proc.stdin:
-                        enc_proc.stdin.close()
-                    enc_proc.terminate()
-                    enc_proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    enc_proc.kill()
-                except OSError:
-                    pass
-
+                rec_bytes_written += flush_and_stop_encoder(enc_proc, sender, rec_fp)
                 enc_proc = None
-                if rec_fp is not None:
+                enc_in_buffer.clear()
+                if rec_fp is not None and rec_bytes_written > 0:
                     try:
                         rec_fp.close()
                     except OSError:
                         pass
                     rec_part += 1
+                    rec_bytes_written = 0
                     rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
             if enc_proc is None or enc_proc.poll() is not None:
-                enc_proc = build_ffmpeg_encoder(srv, cfg)
+                enc_in_buffer.clear()
+                enc_proc = build_ffmpeg_encoder(srv, cfg, sender)
 
             if audio_fd is not None:
                 try:
                     chunk = os.read(audio_fd, block_bytes)
                     if chunk:
                         pcm_buffer.extend(chunk)
+                    else:
+                        time.sleep(0.005)
                 except BlockingIOError:
                     pass
                 except OSError:
@@ -1283,14 +1460,17 @@ def main():
                 buf = []
                 for _ in range(frames_per_block):
                     val = int(round(0.063 * math.sin(phase) * 32767.0))
-                    phase += 2.0 * math.pi * 440.0 / cfg.sample_rate
+                    phase += 2.0 * math.pi * 440.0 / cap_rate
                     if phase >= 2.0 * math.pi:
                         phase -= 2.0 * math.pi
-                    for _ in range(cfg.channels):
+                    for _ in range(cap_channels):
                         buf.append(val)
                 pcm = struct.pack(f"<{len(buf)}h", *buf)
+                now_tick = time.monotonic()
+                if now_tick - next_tone_tick > 0.2:
+                    next_tone_tick = now_tick
                 next_tone_tick += block_duration
-                sleep_for = next_tone_tick - time.monotonic()
+                sleep_for = next_tone_tick - now_tick
                 if sleep_for > 0:
                     time.sleep(sleep_for)
             else:
@@ -1299,14 +1479,10 @@ def main():
 
             pcm = apply_gain_pcm16(pcm, cfg.input_gain_db)
             pcm = apply_gain_pcm16(pcm, cfg.output_gain_db)
-            update_vu_meter(vu, pcm, cfg.channels, fps)
+            update_vu_meter(vu, pcm, cap_channels, fps)
 
             if enc_proc and enc_proc.stdin and enc_proc.stdout:
                 try:
-                    _, wlist, _ = select.select([], [enc_proc.stdin], [], 0.05)
-                    if wlist:
-                        enc_proc.stdin.write(pcm)
-                        enc_proc.stdin.flush()
                     while True:
                         rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
                         if not rlist:
@@ -1319,9 +1495,27 @@ def main():
                             break
                         if rec_fp:
                             rec_fp.write(encoded)
+                            rec_bytes_written += len(encoded)
                         connected, q_bytes = sender.send_buffered(encoded)
-                except OSError:
 
+                    feed_encoder_pcm(enc_proc, enc_in_buffer, pcm, cap_channels)
+
+                    while True:
+                        rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
+                        if not rlist:
+                            break
+                        try:
+                            encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                        except BlockingIOError:
+                            break
+                        if not encoded:
+                            break
+                        if rec_fp:
+                            rec_fp.write(encoded)
+                            rec_bytes_written += len(encoded)
+                        connected, q_bytes = sender.send_buffered(encoded)
+
+                except OSError:
                     try:
                         enc_proc.terminate()
                     except OSError:
@@ -1338,9 +1532,10 @@ def main():
             sys.stdout.write(f"Gain   : IN {cfg.input_gain_db:+.1f} dB | OUT {cfg.output_gain_db:+.1f} dB\n")
             sys.stdout.write(f"Title  : {cfg.song_title}\n\n")
             sys.stdout.write(render_vu_bar("L", vu.rms_db[0], vu.peak_hold_db[0]) + "\n")
-            if cfg.channels >= 2:
+            if cap_channels >= 2:
                 sys.stdout.write(render_vu_bar("R", vu.rms_db[1], vu.peak_hold_db[1]) + "\n")
             sys.stdout.write("\nPremi Ctrl+C per fermare.\n")
+
             sys.stdout.flush()
     finally:
         if audio_fd is not None:
@@ -1348,24 +1543,14 @@ def main():
                 os.close(audio_fd)
             except OSError:
                 pass
-        if enc_proc:
-            try:
-                if enc_proc.stdin:
-                    enc_proc.stdin.close()
-                enc_proc.terminate()
-                enc_proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                enc_proc.kill()
-            except OSError:
-                pass
-
+        if enc_proc is not None:
+            flush_and_stop_encoder(enc_proc, sender if sender.is_connected() else None, rec_fp)
         if rec_fp:
             try:
                 rec_fp.close()
             except OSError:
                 pass
         sender.close()
-
 
 if __name__ == "__main__":
     main()
