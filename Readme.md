@@ -1,4 +1,4 @@
-<img width="1024" height="1024" alt="image_f4607a2d" src="https://github.com/user-attachments/assets/029accb1-3947-40ab-9737-1d1181d86b2e" />
+<img width="150" height="150" alt="SonoBeam" src="https://github.com/user-attachments/assets/69bebaca-1b35-48b4-8997-ee500a6b992c" />
 
 
 # SonoBeam (NetBSD 11.1)
