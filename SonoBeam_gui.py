@@ -17,6 +17,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 from Sonobeam import (
     BACKUP_PATH,
@@ -76,9 +77,10 @@ DETTAGLI_TECNICI = {
     ),
     "pad-loopback": (
         "• Dispositivo Virtuale Loopback NetBSD (pad(4) / 10-pad-loopback.conf):\n"
-        "- Equivale al Virtual Sink di Aggro: permette di catturare l'audio riprodotto da player come Strawberry su NetBSD senza scheda fisica.\n"
-        "- Attivo (.conf) / Disattivato (.disable): sincronizza i parametri di cattura su ~/.config/sonobeam/."
+        "- Permette di catturare l'audio riprodotto da player come Strawberry su NetBSD impostando /dev/pad0 come uscita nel player e sorgente in SonoBeam.\n"
+        "- Attivo (.conf) / Disattivato (.disable): gestisce il profilo interno di SonoBeam in ~/.config/sonobeam/."
     ),
+
     "preset-tx-96": (
         "• Preset 96 kbps TX (Bassa Banda — Opus / Vorbis Privilegiati):\n"
         "- Privilegia Opus 96 kbps VBR (48 kHz) con filtro SoXR anti-ringing a fase minima e dither disattivato.\n"
@@ -101,7 +103,32 @@ DETTAGLI_TECNICI = {
     ),
 }
 
+def _safe_int(val: Any, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
+    try:
+        num = int(str(val).strip())
+    except (ValueError, TypeError):
+        num = default
+    if min_val is not None:
+        num = max(min_val, num)
+    if max_val is not None:
+        num = min(max_val, num)
+    return num
+
+
+def _safe_float(val: Any, default: float, min_val: float | None = None, max_val: float | None = None) -> float:
+    try:
+        num = float(str(val).replace(",", ".").strip())
+    except (ValueError, TypeError):
+        num = default
+    if min_val is not None:
+        num = max(min_val, num)
+    if max_val is not None:
+        num = min(max_val, num)
+    return num
+
+
 class StrawberryDbusReader:
+
     """Interroga Strawberry via D-Bus (MPRIS) per estrarre 'Artista - Titolo'."""
 
     DEST = "org.mpris.MediaPlayer2.strawberry"
@@ -132,13 +159,13 @@ class StrawberryDbusReader:
         except (OSError, subprocess.SubprocessError):
             return None
 
-        title_m = re.search(r'string "xesam:title"\s+variant\s+string "([^"]*)"', out)
+        title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out)
         artist_m = re.search(
-            r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "([^"]*)"', out
+            r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out
         )
 
-        title = title_m.group(1).strip() if title_m else ""
-        artist = artist_m.group(1).strip() if artist_m else ""
+        title = title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if title_m else ""
+        artist = artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if artist_m else ""
 
         if artist and title:
             track = f"{artist} - {title}"
@@ -302,6 +329,7 @@ class SonoBeamTkApp:
         self.var_pass = tk.StringVar(value="hackme")
         self.var_srv_name = tk.StringVar(value="NetBSD Strawberry Radio")
         self.var_srv_genre = tk.StringVar(value="Live")
+        self.var_srv_url = tk.StringVar(value="https://netbsd.org")
 
         # Guadagni, Metadati e Registrazione
         self.var_gain_in = tk.DoubleVar(value=0.0)
@@ -312,8 +340,10 @@ class SonoBeamTkApp:
         self.var_rec_path = tk.StringVar(value="broadcast_netbsd.opus")
 
         self.codec_leds: dict[str, tuple[tk.Canvas, int]] = {}
+        self._suppress_manual_tier_reset = False
 
         self._build_ui()
+        self._bind_manual_codec_traces()
         self._load_saved_startup_config()
         self._refresh_leds_and_ui()
         self._poll_ui()
@@ -451,13 +481,15 @@ class SonoBeamTkApp:
         r1 = ttk.Frame(srv_frame)
         r1.pack(fill="x", padx=8, pady=(2, 6))
         ttk.Label(r1, text="Utente:", width=11).pack(side="left")
-        ttk.Entry(r1, textvariable=self.var_user, width=13).pack(side="left", padx=(0, 10))
+        ttk.Entry(r1, textvariable=self.var_user, width=11).pack(side="left", padx=(0, 8))
         ttk.Label(r1, text="Password:", width=9).pack(side="left")
-        ttk.Entry(r1, textvariable=self.var_pass, show="*", width=15).pack(side="left", padx=(0, 10))
+        ttk.Entry(r1, textvariable=self.var_pass, show="*", width=12).pack(side="left", padx=(0, 8))
         ttk.Label(r1, text="Nome Radio:", width=11).pack(side="left")
-        ttk.Entry(r1, textvariable=self.var_srv_name, width=26).pack(side="left", padx=(0, 10))
+        ttk.Entry(r1, textvariable=self.var_srv_name, width=20).pack(side="left", padx=(0, 8))
         ttk.Label(r1, text="Genere:", width=7).pack(side="left")
-        ttk.Entry(r1, textvariable=self.var_srv_genre, width=15).pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_srv_genre, width=10).pack(side="left", padx=(0, 8))
+        ttk.Label(r1, text="URL / OS:", width=8).pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_srv_url, width=18).pack(side="left")
 
         # --- TAB 2: CODEC IMPILATI IN ORDINE GERARCHICO ---
         tab_codecs = ttk.Frame(self.notebook)
@@ -699,10 +731,10 @@ class SonoBeamTkApp:
         f_dith.pack(fill="x", padx=10, pady=4)
         r_d1 = ttk.Frame(f_dith)
         r_d1.pack(fill="x", padx=10, pady=5)
-        ttk.Label(r_d1, text="Algoritmo Dithering (consigliato 'none' per codec lossy):", width=48).pack(side="left")
-        cb_dith = ttk.Combobox(r_d1, textvariable=self.var_dither_method, values=["none", "rectangular", "triangular", "shibata", "lipshitz"], state="readonly", width=16)
-        cb_dith.pack(side="left", padx=5)
-        cb_dith.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-dither"))
+        ttk.Label(r_d1, text="Algoritmo Dithering (attivo solo su FLAC / WAV lossless):", width=48).pack(side="left")
+        self.cb_dith = ttk.Combobox(r_d1, textvariable=self.var_dither_method, values=["none", "rectangular", "triangular", "shibata", "lipshitz"], state="readonly", width=16)
+        self.cb_dith.pack(side="left", padx=5)
+        self.cb_dith.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-dither"))
 
         # --- TAB 5: KERNEL AUDIO (AUDIOCTL), CLOCK & LOOPBACK PAD(4) ---
         tab_kern = ttk.Frame(self.notebook)
@@ -722,7 +754,7 @@ class SonoBeamTkApp:
         ttk.Label(r_k1, text="Sample Rate Kernel (/dev/audio):", width=34).pack(side="left")
         cb_rate = ttk.Combobox(r_k1, textvariable=self.var_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=10)
         cb_rate.pack(side="left", padx=5)
-        cb_rate.bind("<<ComboboxSelected>>", lambda e: [self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")])
+        cb_rate.bind("<<ComboboxSelected>>", lambda e: [self._sync_kernel_and_pad_silent(), self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")])
 
         ttk.Label(r_k1, text="Canali:", width=8).pack(side="left", padx=(15, 0))
         ttk.Combobox(r_k1, textvariable=self.var_channels, values=["1", "2"], state="readonly", width=5).pack(side="left", padx=5)
@@ -769,6 +801,7 @@ class SonoBeamTkApp:
         f_btns1.pack(anchor="center", pady=4)
 
         ttk.Button(f_btns1, text="Salva & Sincronizza Configurazione", command=self._save_all_config).pack(side="left", padx=6)
+        ttk.Button(f_btns1, text="Salva come Backup (.bak)", command=self._save_as_backup).pack(side="left", padx=6)
         ttk.Button(f_btns1, text="Ripristina da Backup (.bak)", command=self._restore_backup).pack(side="left", padx=6)
         ttk.Button(f_btns1, text="Rimuovi Configurazione Attiva", command=self._remove_active_config).pack(side="left", padx=6)
 
@@ -796,15 +829,111 @@ class SonoBeamTkApp:
         )
         self.txt_exp.config(state="disabled")
 
-    def _on_codec_changed(self, event=None):
+    def _expected_channels_for_codec(self, codec_name: str) -> str:
+        c = codec_name.lower()
+        if c == "opus":
+            return "1" if self.var_opus_ch.get() == "1" else "2"
+        if c == "vorbis":
+            return "1" if self.var_vorbis_ch.get() == "1" else "2"
+        if c == "aac":
+            return "1" if self.var_aac_stereo.get() == "mono" else "2"
+        if c == "mp3":
+            return "1" if self.var_mp3_stereo.get() == "mono" else "2"
+        if c == "flac":
+            return "1" if self.var_flac_ch.get() == "1" else "2"
+        if c == "wav":
+            return "1" if self.var_wav_ch.get() == "1" else "2"
+        return self.var_channels.get() or "2"
 
+    def _bind_manual_codec_traces(self):
+        manual_vars = [
+            self.var_opus_mode,
+            self.var_opus_bitrate,
+            self.var_opus_frame,
+            self.var_opus_comp,
+            self.var_vorbis_mode,
+            self.var_vorbis_q,
+            self.var_vorbis_bitrate,
+            self.var_aac_profile,
+            self.var_aac_bitrate,
+            self.var_aac_rate_mode,
+            self.var_aac_vbr_q,
+            self.var_mp3_mode,
+            self.var_mp3_bitrate,
+            self.var_mp3_vbr_q,
+            self.var_mp3_enc_q,
+            self.var_flac_level,
+            self.var_wav_fmt,
+        ]
+
+        def _on_manual_param(*_args):
+            if self._suppress_manual_tier_reset:
+                return
+            if self.var_active_tier.get() != "custom":
+                self.var_active_tier.set("custom")
+                self._refresh_leds_and_ui()
+
+        for v in manual_vars:
+            v.trace_add("write", _on_manual_param)
+
+        def _sync_codec_channels(target_codec: str):
+            def _cb(*_args):
+                if self._suppress_manual_tier_reset:
+                    return
+                if self.var_active_tier.get() != "custom":
+                    self.var_active_tier.set("custom")
+                if self.var_codec.get().lower() == target_codec:
+                    self.var_channels.set(self._expected_channels_for_codec(target_codec))
+                    self._sync_kernel_and_pad_silent()
+                self._refresh_leds_and_ui()
+
+            return _cb
+
+        self.var_opus_ch.trace_add("write", _sync_codec_channels("opus"))
+        self.var_vorbis_ch.trace_add("write", _sync_codec_channels("vorbis"))
+        self.var_aac_stereo.trace_add("write", _sync_codec_channels("aac"))
+        self.var_mp3_stereo.trace_add("write", _sync_codec_channels("mp3"))
+        self.var_flac_ch.trace_add("write", _sync_codec_channels("flac"))
+        self.var_wav_ch.trace_add("write", _sync_codec_channels("wav"))
+
+        def _sync_codec_rate(var_rate_codec: tk.StringVar, target_codec: str):
+            def _cb(*_args):
+                if self._suppress_manual_tier_reset:
+                    return
+                if self.var_active_tier.get() != "custom":
+                    self.var_active_tier.set("custom")
+                if self.var_codec.get().lower() == target_codec:
+                    self.var_rate.set(var_rate_codec.get())
+                    self._sync_kernel_and_pad_silent()
+                self._refresh_leds_and_ui()
+
+            return _cb
+
+        self.var_flac_rate.trace_add("write", _sync_codec_rate(self.var_flac_rate, "flac"))
+        self.var_wav_rate.trace_add("write", _sync_codec_rate(self.var_wav_rate, "wav"))
+
+    def _on_codec_changed(self, event=None):
         c = self.var_codec.get().lower()
         tier = self.var_active_tier.get()
-        if tier != "custom":
-            tmp_cfg = self._build_broadcast_config()
-            tmp_cfg.codec = c
-            adapt_codec_to_tier(tmp_cfg, tier)
-            self._apply_broadcast_config_to_vars(tmp_cfg)
+        self._suppress_manual_tier_reset = True
+        try:
+            if tier != "custom":
+                tmp_cfg = self._build_broadcast_config()
+                tmp_cfg.codec = c
+                adapt_codec_to_tier(tmp_cfg, tier)
+                self._apply_broadcast_config_to_vars(tmp_cfg)
+
+            if c == "opus":
+                self.var_rate.set("48000")
+            elif c == "flac":
+                self.var_rate.set(self.var_flac_rate.get())
+            elif c == "wav":
+                self.var_rate.set(self.var_wav_rate.get())
+            self.var_channels.set(self._expected_channels_for_codec(c))
+        finally:
+            self._suppress_manual_tier_reset = False
+
+        self._sync_kernel_and_pad_silent()
 
         ext_map = {
             "opus": ".opus",
@@ -818,27 +947,50 @@ class SonoBeamTkApp:
         mount = self.var_mount.get()
         if mount.startswith("/live."):
             self.var_mount.set(f"/live{ext}")
-        rec_p = self.var_rec_path.get()
-        base, _ = os.path.splitext(rec_p)
-        if base:
-            self.var_rec_path.set(f"{base}{ext}")
+        rec_p = self.var_rec_path.get().strip()
+        if rec_p:
+            folder, fname = os.path.split(rec_p)
+            stem, _ = os.path.splitext(fname)
+            if stem:
+                self.var_rec_path.set(os.path.join(folder, f"{stem}{ext}"))
 
         self._refresh_leds_and_ui()
         self._set_tech_detail("codec-hierarchy")
 
+    def _sync_kernel_and_pad_silent(self) -> bool:
+        dev = self.var_dev.get().strip() or "/dev/audio"
+        rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        ch = _safe_int(self.var_channels.get(), 2, 1, 2)
+        blk = _safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200)
+        ok = configure_netbsd_audio(dev, rate, ch, blk_ms=blk)
+        if is_pad_loopback_active():
+            set_pad_loopback_state(
+                True,
+                pad_dev=self.var_pad_dev.get().strip() or "/dev/pad0",
+                sample_rate=rate,
+                channels=ch,
+            )
+        return ok
+
     def _apply_tx_preset(self, tier: str, codec_name: str, rate_hz: str, prec_bits: int, phase_mode: str, tech_key: str, label: str):
-        self.var_active_tier.set(tier)
-        self.var_rate.set(rate_hz)
-        self.var_res_bypass.set(False)
-        self.var_res_precision.set(str(prec_bits))
-        self.var_res_phase.set(phase_mode)
-        self.var_res_cutoff.set("0.00")
-        self.var_dither_method.set("none")
-        self.var_codec.set(codec_name)
+        self._suppress_manual_tier_reset = True
+        try:
+            self.var_active_tier.set(tier)
+            self.var_rate.set(rate_hz)
+            self.var_res_bypass.set(False)
+            self.var_res_precision.set(str(prec_bits))
+            self.var_res_phase.set(phase_mode)
+            self.var_res_cutoff.set("0.00")
+            self.var_dither_method.set("none")
+            self.var_codec.set(codec_name)
+        finally:
+            self._suppress_manual_tier_reset = False
         self._on_codec_changed()
+        kern_ok = self._sync_kernel_and_pad_silent()
         if hasattr(self, "lbl_tx_status"):
+            kern_note = f" | Kernel audioctl: {rate_hz} Hz OK" if kern_ok else ""
             self.lbl_tx_status.config(
-                text=f"Profilo attivo: {label} (cambio codec adattivo attivo su {tier})",
+                text=f"Profilo attivo: {label} (adattivo su {tier}){kern_note}",
                 fg="#007700",
             )
         self._set_tech_detail(tech_key)
@@ -855,6 +1007,12 @@ class SonoBeamTkApp:
             self.cb_res_prec.config(state=st_dsp)
             self.cb_res_phase.config(state=st_dsp)
             self.ent_res_cut.config(state="disabled" if res_bypass else "normal")
+
+        if hasattr(self, "cb_dith"):
+            is_lossless = active_c in ("flac", "wav")
+            if not is_lossless and self.var_dither_method.get() != "none":
+                self.var_dither_method.set("none")
+            self.cb_dith.config(state="readonly" if is_lossless else "disabled")
 
         if hasattr(self, "cv_dbus"):
             self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
@@ -873,6 +1031,17 @@ class SonoBeamTkApp:
         tier = self.var_active_tier.get()
         if hasattr(self, "lbl_tier_badge"):
             self.lbl_tier_badge.config(text=f"Profilo TX: {tier.upper() if tier != 'custom' else 'Personalizzato'}")
+        if hasattr(self, "lbl_tx_status"):
+            if tier == "custom":
+                self.lbl_tx_status.config(
+                    text="Profilo attivo: Personalizzato (seleziona un preset TX per l'adattamento automatico tra codec).",
+                    fg="#444444",
+                )
+            else:
+                self.lbl_tx_status.config(
+                    text=f"Profilo attivo: {tier.upper()} — codec corrente: {active_c.upper()} (adattivo al cambio codec)",
+                    fg="#007700",
+                )
 
         if hasattr(self, "lbl_files_info"):
             s_cfg = "ATTIVO" if os.path.exists(CONFIG_PATH) else "ASSENTE"
@@ -897,8 +1066,8 @@ class SonoBeamTkApp:
             self.var_rec_path.set(path)
 
     def _toggle_pad_loopback(self, active: bool):
-        rate_v = int(self.var_rate.get() or "48000")
-        ch_v = int(self.var_channels.get() or "2")
+        rate_v = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        ch_v = _safe_int(self.var_channels.get(), 2, 1, 2)
         set_pad_loopback_state(
             active,
             pad_dev=self.var_pad_dev.get().strip() or "/dev/pad0",
@@ -916,10 +1085,11 @@ class SonoBeamTkApp:
 
     def _apply_kernel_now(self):
         dev = self.var_dev.get().strip() or "/dev/audio"
-        rate = int(self.var_rate.get() or "48000")
-        ch = int(self.var_channels.get() or "2")
-        blk = int(self.var_kernel_blk_ms.get() or "20")
+        rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        ch = _safe_int(self.var_channels.get(), 2, 1, 2)
+        blk = _safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200)
         ok = configure_netbsd_audio(dev, rate, ch, blk_ms=blk)
+
         self._set_tech_detail("kernel-clock")
         if ok:
             messagebox.showinfo("Kernel Audio", f"Parametri applicati su {dev} ({rate} Hz, {ch} ch, {blk} ms).")
@@ -938,21 +1108,35 @@ class SonoBeamTkApp:
     def _build_server_config(self) -> ServerConfig:
         codec = self.var_codec.get().lower()
         if codec == "opus":
-            br = int(self.var_opus_bitrate.get() or "128")
+            br = _safe_int(self.var_opus_bitrate.get(), 128, 16, 510)
             use_vbr = self.var_opus_mode.get() != "cbr"
             vbr_q = 5.0
         elif codec == "vorbis":
-            br = int(self.var_vorbis_bitrate.get() or "160")
+            br = _safe_int(self.var_vorbis_bitrate.get(), 160, 32, 500)
             use_vbr = self.var_vorbis_mode.get() == "vbr"
-            vbr_q = float(self.var_vorbis_q.get() or "5.0")
+            vbr_q = _safe_float(self.var_vorbis_q.get(), 5.0, -1.0, 10.0)
         elif codec == "mp3":
-            br = int(self.var_mp3_bitrate.get() or "192")
+            br = _safe_int(self.var_mp3_bitrate.get(), 192, 32, 320)
             use_vbr = self.var_mp3_mode.get() == "vbr"
-            vbr_q = float(self.var_mp3_vbr_q.get() or "2")
+            vbr_q = _safe_float(self.var_mp3_vbr_q.get(), 2.0, 0.0, 9.0)
+        elif codec == "flac":
+            f_rate = _safe_int(self.var_flac_rate.get(), 48000, 8000, 192000)
+            f_ch = _safe_int(self.var_flac_ch.get(), 2, 1, 2)
+            br = max(1, (f_rate * f_ch * 16) // 2000)
+            use_vbr = True
+            vbr_q = float(_safe_int(self.var_flac_level.get(), 5, 0, 8))
+        elif codec == "wav":
+            w_rate = _safe_int(self.var_wav_rate.get(), 48000, 8000, 192000)
+            w_ch = _safe_int(self.var_wav_ch.get(), 2, 1, 2)
+            w_fmt = self.var_wav_fmt.get()
+            bits = 32 if w_fmt == "pcm_f32le" else (24 if w_fmt == "pcm_s24le" else 16)
+            br = max(1, (w_rate * w_ch * bits) // 1000)
+            use_vbr = False
+            vbr_q = 0.0
         else:
-            br = int(self.var_aac_bitrate.get() or "128")
+            br = _safe_int(self.var_aac_bitrate.get(), 128, 32, 512)
             use_vbr = self.var_aac_rate_mode.get() == "vbr"
-            vbr_q = float(self.var_aac_vbr_q.get() or "3")
+            vbr_q = _safe_float(self.var_aac_vbr_q.get(), 3.0, 1.0, 5.0)
 
         q_cfg = ProtocolQualityConfig(
             icecast_bitrate_kbps=br,
@@ -964,12 +1148,14 @@ class SonoBeamTkApp:
         )
         srv_name = self.var_srv_name.get().replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Radio"
         srv_genre = self.var_srv_genre.get().replace("\r", "").replace("\n", "").strip() or "Live"
+        srv_url = self.var_srv_url.get().replace("\r", "").replace("\n", "").strip() or "https://netbsd.org"
         return ServerConfig(
             name=srv_name,
             genre=srv_genre,
+            url=srv_url,
             proto=self.var_proto.get(),
             host=self.var_host.get().strip() or "127.0.0.1",
-            port=int(self.var_port.get() or "8000"),
+            port=_safe_int(self.var_port.get(), 8000, 1, 65535),
             mount=self.var_mount.get().strip() or "/live.opus",
             user=self.var_user.get().strip() or "source",
             password=self.var_pass.get(),
@@ -978,105 +1164,120 @@ class SonoBeamTkApp:
 
     def _build_broadcast_config(self) -> BroadcastConfig:
         codec = self.var_codec.get().lower()
+        opus_br = _safe_int(self.var_opus_bitrate.get(), 128, 16, 510)
+        vorbis_br = _safe_int(self.var_vorbis_bitrate.get(), 160, 32, 500)
+        aac_br = _safe_int(self.var_aac_bitrate.get(), 128, 32, 512)
+        mp3_br = _safe_int(self.var_mp3_bitrate.get(), 192, 32, 320)
         br_map = {
-            "opus": int(self.var_opus_bitrate.get() or "128"),
-            "vorbis": int(self.var_vorbis_bitrate.get() or "160"),
-            "aac": int(self.var_aac_bitrate.get() or "128"),
-            "mp3": int(self.var_mp3_bitrate.get() or "192"),
+            "opus": opus_br,
+            "vorbis": vorbis_br,
+            "aac": aac_br,
+            "mp3": mp3_br,
         }
-        try:
-            cut_val = float(str(self.var_res_cutoff.get()).replace(",", "."))
-        except ValueError:
-            cut_val = 0.0
+        cut_val = _safe_float(self.var_res_cutoff.get(), 0.0, 0.0, 0.99)
+        g_in = _safe_float(self.var_gain_in.get(), 0.0, -24.0, 24.0)
+        g_out = _safe_float(self.var_gain_out.get(), 0.0, -24.0, 24.0)
+        auto_dbus = bool(self.var_auto_dbus.get())
+        with self.state_lock:
+            self.live_gain_in = g_in
+            self.live_gain_out = g_out
+            self.live_auto_dbus = auto_dbus
 
         return BroadcastConfig(
             audio_dev=self.var_dev.get().strip() or "/dev/audio",
-            sample_rate=int(self.var_rate.get() or "48000"),
-            channels=int(self.var_channels.get() or "2"),
+            sample_rate=_safe_int(self.var_rate.get(), 48000, 8000, 192000),
+            channels=_safe_int(self.var_channels.get(), 2, 1, 2),
             codec=codec,
             bitrate_kbps=br_map.get(codec, 128),
             opus_mode=self.var_opus_mode.get(),
-            opus_bitrate_kbps=int(self.var_opus_bitrate.get() or "128"),
+            opus_bitrate_kbps=opus_br,
             opus_frame_ms=self.var_opus_frame.get(),
-            opus_complexity=int(self.var_opus_comp.get() or "10"),
-            opus_channels=int(self.var_opus_ch.get() or "2"),
+            opus_complexity=_safe_int(self.var_opus_comp.get(), 10, 0, 10),
+            opus_channels=_safe_int(self.var_opus_ch.get(), 2, 1, 2),
             vorbis_mode=self.var_vorbis_mode.get(),
-            vorbis_q=float(self.var_vorbis_q.get() or "5.0"),
-            vorbis_bitrate_kbps=int(self.var_vorbis_bitrate.get() or "160"),
-            vorbis_channels=int(self.var_vorbis_ch.get() or "2"),
+            vorbis_q=_safe_float(self.var_vorbis_q.get(), 5.0, -1.0, 10.0),
+            vorbis_bitrate_kbps=vorbis_br,
+            vorbis_channels=_safe_int(self.var_vorbis_ch.get(), 2, 1, 2),
             aac_profile=self.var_aac_profile.get(),
             aac_rate_mode=self.var_aac_rate_mode.get(),
-            aac_vbr_q=int(self.var_aac_vbr_q.get() or "3"),
+            aac_vbr_q=_safe_int(self.var_aac_vbr_q.get(), 3, 1, 5),
             aac_stereo_mode=self.var_aac_stereo.get(),
             mp3_mode=self.var_mp3_mode.get(),
-            mp3_bitrate_kbps=int(self.var_mp3_bitrate.get() or "192"),
-            mp3_vbr_q=int(self.var_mp3_vbr_q.get() or "2"),
+            mp3_bitrate_kbps=mp3_br,
+            mp3_vbr_q=_safe_int(self.var_mp3_vbr_q.get(), 2, 0, 9),
             mp3_stereo_mode=self.var_mp3_stereo.get(),
             mp3_enc_quality=self.var_mp3_enc_q.get(),
-            flac_level=int(self.var_flac_level.get() or "5"),
-            flac_rate=int(self.var_flac_rate.get() or "48000"),
-            flac_channels=int(self.var_flac_ch.get() or "2"),
+            flac_level=_safe_int(self.var_flac_level.get(), 5, 0, 8),
+            flac_rate=_safe_int(self.var_flac_rate.get(), 48000, 8000, 192000),
+            flac_channels=_safe_int(self.var_flac_ch.get(), 2, 1, 2),
             wav_sample_fmt=self.var_wav_fmt.get(),
-            wav_rate=int(self.var_wav_rate.get() or "48000"),
-            wav_channels=int(self.var_wav_ch.get() or "2"),
+            wav_rate=_safe_int(self.var_wav_rate.get(), 48000, 8000, 192000),
+            wav_channels=_safe_int(self.var_wav_ch.get(), 2, 1, 2),
             resample_disable=bool(self.var_res_bypass.get()),
-            resample_precision=int(self.var_res_precision.get() or "20"),
+            resample_precision=_safe_int(self.var_res_precision.get(), 20, 16, 28),
             resample_phase=self.var_res_phase.get(),
             resample_cutoff=cut_val,
             dither_method=self.var_dither_method.get(),
-            kernel_blk_ms=int(self.var_kernel_blk_ms.get() or "20"),
+            kernel_blk_ms=_safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200),
             pad_device=self.var_pad_dev.get().strip() or "/dev/pad0",
             active_tx_tier=self.var_active_tier.get(),
-            input_gain_db=self.live_gain_in,
-            output_gain_db=self.live_gain_out,
+            input_gain_db=g_in,
+            output_gain_db=g_out,
+            auto_dbus=auto_dbus,
             record_local=bool(self.var_record.get()),
             record_path=self.var_rec_path.get().strip() or "broadcast_netbsd.opus",
             song_title=self.var_title.get().strip() or "Artista - Titolo Brano",
         )
 
     def _apply_broadcast_config_to_vars(self, cfg: BroadcastConfig):
-        self.var_dev.set(cfg.audio_dev)
-        self.var_rate.set(str(cfg.sample_rate))
-        self.var_channels.set(str(cfg.channels))
-        self.var_codec.set(cfg.codec)
-        self.var_active_tier.set(cfg.active_tx_tier)
-        self.var_opus_mode.set(cfg.opus_mode)
-        self.var_opus_bitrate.set(str(cfg.opus_bitrate_kbps))
-        self.var_opus_frame.set(str(cfg.opus_frame_ms))
-        self.var_opus_comp.set(str(cfg.opus_complexity))
-        self.var_opus_ch.set(str(cfg.opus_channels))
-        self.var_vorbis_mode.set(cfg.vorbis_mode)
-        self.var_vorbis_q.set(f"{cfg.vorbis_q:.1f}")
-        self.var_vorbis_bitrate.set(str(cfg.vorbis_bitrate_kbps))
-        self.var_vorbis_ch.set(str(cfg.vorbis_channels))
-        self.var_aac_profile.set(cfg.aac_profile)
-        self.var_aac_rate_mode.set(cfg.aac_rate_mode)
-        self.var_aac_bitrate.set(str(cfg.bitrate_kbps))
-        self.var_aac_vbr_q.set(str(cfg.aac_vbr_q))
-        self.var_aac_stereo.set(cfg.aac_stereo_mode)
-        self.var_mp3_mode.set(cfg.mp3_mode)
-        self.var_mp3_bitrate.set(str(cfg.mp3_bitrate_kbps))
-        self.var_mp3_vbr_q.set(str(cfg.mp3_vbr_q))
-        self.var_mp3_stereo.set(cfg.mp3_stereo_mode)
-        self.var_mp3_enc_q.set(cfg.mp3_enc_quality)
-        self.var_flac_level.set(str(cfg.flac_level))
-        self.var_flac_rate.set(str(cfg.flac_rate))
-        self.var_flac_ch.set(str(cfg.flac_channels))
-        self.var_wav_fmt.set(cfg.wav_sample_fmt)
-        self.var_wav_rate.set(str(cfg.wav_rate))
-        self.var_wav_ch.set(str(cfg.wav_channels))
-        self.var_res_bypass.set(cfg.resample_disable)
-        self.var_res_precision.set(str(cfg.resample_precision))
-        self.var_res_phase.set(cfg.resample_phase)
-        self.var_res_cutoff.set(f"{cfg.resample_cutoff:.2f}")
-        self.var_dither_method.set(cfg.dither_method)
-        self.var_kernel_blk_ms.set(str(cfg.kernel_blk_ms))
-        self.var_pad_dev.set(cfg.pad_device)
-        self.var_gain_in.set(cfg.input_gain_db)
-        self.var_gain_out.set(cfg.output_gain_db)
-        self.var_record.set(cfg.record_local)
-        self.var_rec_path.set(cfg.record_path)
-        self.var_title.set(cfg.song_title)
+        self._suppress_manual_tier_reset = True
+        try:
+            self.var_dev.set(cfg.audio_dev)
+            self.var_rate.set(str(cfg.sample_rate))
+            self.var_channels.set(str(cfg.channels))
+            self.var_codec.set(cfg.codec)
+            self.var_active_tier.set(cfg.active_tx_tier)
+            self.var_opus_mode.set(cfg.opus_mode)
+            self.var_opus_bitrate.set(str(cfg.opus_bitrate_kbps))
+            self.var_opus_frame.set(str(cfg.opus_frame_ms))
+            self.var_opus_comp.set(str(cfg.opus_complexity))
+            self.var_opus_ch.set(str(cfg.opus_channels))
+            self.var_vorbis_mode.set(cfg.vorbis_mode)
+            self.var_vorbis_q.set(f"{cfg.vorbis_q:.1f}")
+            self.var_vorbis_bitrate.set(str(cfg.vorbis_bitrate_kbps))
+            self.var_vorbis_ch.set(str(cfg.vorbis_channels))
+            self.var_aac_profile.set(cfg.aac_profile)
+            self.var_aac_rate_mode.set(cfg.aac_rate_mode)
+            self.var_aac_bitrate.set(str(cfg.bitrate_kbps))
+            self.var_aac_vbr_q.set(str(cfg.aac_vbr_q))
+            self.var_aac_stereo.set(cfg.aac_stereo_mode)
+            self.var_mp3_mode.set(cfg.mp3_mode)
+            self.var_mp3_bitrate.set(str(cfg.mp3_bitrate_kbps))
+            self.var_mp3_vbr_q.set(str(cfg.mp3_vbr_q))
+            self.var_mp3_stereo.set(cfg.mp3_stereo_mode)
+            self.var_mp3_enc_q.set(cfg.mp3_enc_quality)
+            self.var_flac_level.set(str(cfg.flac_level))
+            self.var_flac_rate.set(str(cfg.flac_rate))
+            self.var_flac_ch.set(str(cfg.flac_channels))
+            self.var_wav_fmt.set(cfg.wav_sample_fmt)
+            self.var_wav_rate.set(str(cfg.wav_rate))
+            self.var_wav_ch.set(str(cfg.wav_channels))
+            self.var_res_bypass.set(cfg.resample_disable)
+            self.var_res_precision.set(str(cfg.resample_precision))
+            self.var_res_phase.set(cfg.resample_phase)
+            self.var_res_cutoff.set(f"{cfg.resample_cutoff:.2f}")
+            self.var_dither_method.set(cfg.dither_method)
+            self.var_kernel_blk_ms.set(str(cfg.kernel_blk_ms))
+            self.var_pad_dev.set(cfg.pad_device)
+            self.var_gain_in.set(cfg.input_gain_db)
+            self.var_gain_out.set(cfg.output_gain_db)
+            self.var_auto_dbus.set(cfg.auto_dbus)
+            self.var_record.set(cfg.record_local)
+            self.var_rec_path.set(cfg.record_path)
+            self.var_title.set(cfg.song_title)
+        finally:
+
+            self._suppress_manual_tier_reset = False
 
     def _apply_server_config_to_vars(self, srv: ServerConfig):
         self.var_proto.set(srv.proto)
@@ -1087,6 +1288,7 @@ class SonoBeamTkApp:
         self.var_pass.set(srv.password)
         self.var_srv_name.set(srv.name)
         self.var_srv_genre.set(srv.genre)
+        self.var_srv_url.set(srv.url or "https://netbsd.org")
 
     def _load_saved_startup_config(self):
         loaded = load_full_config(CONFIG_PATH)
@@ -1104,6 +1306,16 @@ class SonoBeamTkApp:
             messagebox.showinfo("Salvataggio Completato", f"Configurazione sincronizzata in:\n{CONFIG_PATH}")
         except Exception as exc:
             messagebox.showerror("Errore Salvataggio", f"Impossibile salvare la configurazione:\n{exc}")
+
+    def _save_as_backup(self):
+        try:
+            srv = self._build_server_config()
+            cfg = self._build_broadcast_config()
+            save_full_config(srv, cfg, BACKUP_PATH)
+            self._refresh_leds_and_ui()
+            messagebox.showinfo("Backup Aggiornato", f"Configurazione salvata come backup in:\n{BACKUP_PATH}")
+        except Exception as exc:
+            messagebox.showerror("Errore Backup", f"Impossibile aggiornare il backup:\n{exc}")
 
     def _restore_backup(self):
         try:
@@ -1170,28 +1382,25 @@ class SonoBeamTkApp:
         if not new_title:
             return
         with self.state_lock:
-            self.pending_title = new_title
-            sender = self.active_sender
-        if sender is not None:
-            threading.Thread(
-                target=sender.update_song_title,
-                kwargs={"title": new_title, "force": True},
-                daemon=True,
-            ).start()
+            if self.active_sender is not None:
+                self.pending_title = new_title
 
     def toggle_stream(self):
         if not self.streaming:
-            self.stop_event.clear()
+            if self.worker_thread and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=2.5)
+            self.stop_event = threading.Event()
+            ev = self.stop_event
             self.streaming = True
             self.btn_toggle.configure(text="FERMA STREAM", bg="#cc0000")
-            self.worker_thread = threading.Thread(target=self._stream_loop, daemon=True)
+            self.worker_thread = threading.Thread(target=self._stream_loop, args=(ev,), daemon=True)
             self.worker_thread.start()
         else:
             self.stop_event.set()
             self.streaming = False
             self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700")
 
-    def _stream_loop(self):
+    def _stream_loop(self, stop_ev: threading.Event):
         srv = self._build_server_config()
         cfg = self._build_broadcast_config()
 
@@ -1199,8 +1408,17 @@ class SonoBeamTkApp:
         with self.state_lock:
             self.active_sender = sender
 
+        def _open_rec_segment(base_path: str, part_idx: int):
+            if not cfg.record_local:
+                return None
+            if part_idx == 0:
+                return open(base_path, "wb")
+            stem, ext = os.path.splitext(base_path)
+            return open(f"{stem}_part{part_idx}{ext}", "wb")
+
         connected = sender.ensure_connected(force=True)
-        rec_fp = open(cfg.record_path, "wb") if cfg.record_local else None
+        rec_part = 0
+        rec_fp = _open_rec_segment(cfg.record_path, rec_part)
         enc_proc = build_ffmpeg_encoder(srv, cfg)
 
         configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
@@ -1221,9 +1439,29 @@ class SonoBeamTkApp:
         q_bytes = 0
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
+        block_duration = frames_per_block / max(1, cfg.sample_rate)
+        next_tone_tick = time.monotonic()
 
         try:
-            while not self.stop_event.is_set():
+            while not stop_ev.is_set():
+
+                if sender.consume_encoder_restart() and enc_proc is not None:
+                    try:
+                        if enc_proc.stdin:
+                            enc_proc.stdin.close()
+                        enc_proc.terminate()
+                        enc_proc.wait(timeout=1)
+                    except OSError:
+                        pass
+                    enc_proc = None
+                    if rec_fp is not None:
+                        try:
+                            rec_fp.close()
+                        except OSError:
+                            pass
+                        rec_part += 1
+                        rec_fp = _open_rec_segment(cfg.record_path, rec_part)
+
                 if enc_proc is None or enc_proc.poll() is not None:
                     enc_proc = build_ffmpeg_encoder(srv, cfg)
 
@@ -1234,7 +1472,6 @@ class SonoBeamTkApp:
 
                 now = time.monotonic()
                 if auto_dbus and (now - last_dbus_poll >= 1.5):
-
                     last_dbus_poll = now
                     dbus_song = self.dbus_reader.poll_track()
                     if dbus_song:
@@ -1259,7 +1496,13 @@ class SonoBeamTkApp:
                     except BlockingIOError:
                         pass
                     except OSError:
+                        try:
+                            os.close(audio_fd)
+                        except OSError:
+                            pass
                         audio_fd = None
+                        src_tag = " [TEST 440Hz]"
+                        next_tone_tick = time.monotonic()
 
                 if len(pcm_buffer) >= block_bytes:
                     pcm = bytes(pcm_buffer[:block_bytes])
@@ -1274,7 +1517,10 @@ class SonoBeamTkApp:
                         for _ in range(cfg.channels):
                             buf.append(val)
                     pcm = struct.pack(f"<{len(buf)}h", *buf)
-                    time.sleep(frames_per_block / cfg.sample_rate)
+                    next_tone_tick += block_duration
+                    sleep_for = next_tone_tick - time.monotonic()
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
                 else:
                     time.sleep(0.005)
                     continue
@@ -1285,22 +1531,24 @@ class SonoBeamTkApp:
 
                 if enc_proc and enc_proc.stdin and enc_proc.stdout:
                     try:
-                        enc_proc.stdin.write(pcm)
-                        enc_proc.stdin.flush()
-                        while True:
-                            rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                            if not rlist:
-                                break
-                            try:
-                                encoded = os.read(enc_proc.stdout.fileno(), 16384)
-                            except BlockingIOError:
-                                break
-                            if not encoded:
-                                break
+                        for _pass in range(2):
+                            while True:
+                                rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
+                                if not rlist:
+                                    break
+                                try:
+                                    encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                                except BlockingIOError:
+                                    break
+                                if not encoded:
+                                    break
 
-                            if rec_fp:
-                                rec_fp.write(encoded)
-                            connected, q_bytes = sender.send_buffered(encoded)
+                                if rec_fp:
+                                    rec_fp.write(encoded)
+                                connected, q_bytes = sender.send_buffered(encoded)
+                            if _pass == 0:
+                                enc_proc.stdin.write(pcm)
+                                enc_proc.stdin.flush()
                     except OSError:
                         try:
                             enc_proc.terminate()
@@ -1313,13 +1561,14 @@ class SonoBeamTkApp:
                     self.vu.rms_db = list(local_vu.rms_db)
                     self.vu.peak_db = list(local_vu.peak_db)
                     self.vu.peak_hold_db = list(local_vu.peak_hold_db)
-                    self.vu.hold_frames = list(local_vu.hold_frames)
+                    self.vu.hold_until = list(local_vu.hold_until)
                     self.connected_flag = connected
                     buf_info = f" [Buf {q_bytes // 1024}KB]" if q_bytes > 0 else ""
+                    rec_info = f" [REC part {rec_part}]" if (rec_fp is not None and rec_part > 0) else ""
                     self.status_text = (
-                        f"ON AIR [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{buf_info}"
+                        f"ON AIR [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
                         if connected
-                        else f"RECONNECTING [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{buf_info}"
+                        else f"RECONNECTING [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
                     )
 
         finally:
@@ -1342,9 +1591,10 @@ class SonoBeamTkApp:
                 except OSError:
                     pass
             with self.state_lock:
-                self.active_sender = None
-                self.connected_flag = False
-                self.status_text = "Fermato (Standby)"
+                if self.active_sender is sender:
+                    self.active_sender = None
+                    self.connected_flag = False
+                    self.status_text = "Fermato (Standby)"
             sender.close()
 
     def _poll_ui(self):
@@ -1375,7 +1625,7 @@ class SonoBeamTkApp:
     def on_close(self):
         self.stop_event.set()
         if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=1.5)
+            self.worker_thread.join(timeout=2.8)
         self.root.destroy()
 
 

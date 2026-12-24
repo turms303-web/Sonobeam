@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 import os
+import re
 import select
 import shutil
 import signal
@@ -74,13 +75,13 @@ class ProtocolQualityConfig:
 
 @dataclass
 class ServerConfig:
-    name: str = "NetBSD Strawberry Stream"
+    name: str = "NetBSD Strawberry Radio"
     genre: str = "Live"
-    url: str = "http://localhost:8000"
+    url: str = "https://netbsd.org"
     proto: str = "icecast"  # "icecast" | "shoutcast"
     host: str = "127.0.0.1"
     port: int = 8000
-    mount: str = "/live.aac"
+    mount: str = "/live.opus"
     user: str = "source"
     password: str = "hackme"
     public: bool = False
@@ -138,7 +139,6 @@ class BroadcastConfig:
     resample_phase: str = "linear"    # "linear" | "minimum" (zero pre-ringing) | "intermediate"
     resample_cutoff: float = 0.0      # 0.00 = automatico, oppure 0.80 .. 0.99
     dither_method: str = "none"       # "none" | "rectangular" | "triangular" | "shibata" | "lipshitz"
-    channelmix_lock: bool = True      # Preserva bilanciamento L/R senza normalizzazioni
 
     # Kernel NetBSD audioctl & Loopback pad(4)
     kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel NetBSD in ms
@@ -148,8 +148,9 @@ class BroadcastConfig:
     stereo_mode: str = "joint_stereo"
     input_gain_db: float = 0.0
     output_gain_db: float = 0.0
+    auto_dbus: bool = True
     record_local: bool = False
-    record_path: str = "broadcast_python.opus"
+    record_path: str = "broadcast_netbsd.opus"
     song_title: str = "Artista - Titolo Brano"
 
 @dataclass
@@ -157,12 +158,10 @@ class VuMeterState:
     rms_db: List[float] = field(default_factory=lambda: [-96.0, -96.0])
     peak_db: List[float] = field(default_factory=lambda: [-96.0, -96.0])
     peak_hold_db: List[float] = field(default_factory=lambda: [-96.0, -96.0])
-    hold_frames: List[int] = field(default_factory=lambda: [0, 0])
-
+    hold_until: List[float] = field(default_factory=lambda: [0.0, 0.0])
 
 CONTENT_TYPES: Dict[str, str] = {
     "aac": "audio/aacp",
-    "aac+": "audio/aacp",
     "mp3": "audio/mpeg",
     "vorbis": "audio/ogg",
     "opus": "audio/ogg",
@@ -170,6 +169,42 @@ CONTENT_TYPES: Dict[str, str] = {
     "wav": "audio/x-wav",
 }
 
+
+def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
+    """Restituisce (out_rate, out_channels, effective_bitrate_kbps) effettivi dello stream codificato."""
+    codec = cfg.codec.lower()
+    out_rate = int(cfg.sample_rate)
+    out_ch = int(cfg.channels)
+    bitrate = int(cfg.bitrate_kbps)
+
+    if codec == "opus":
+        out_rate = 48000
+        out_ch = int(cfg.opus_channels)
+        bitrate = int(cfg.opus_bitrate_kbps)
+    elif codec == "vorbis":
+        out_ch = int(cfg.vorbis_channels)
+        bitrate = int(cfg.vorbis_bitrate_kbps)
+    elif codec == "aac":
+        if cfg.aac_stereo_mode == "mono":
+            out_ch = 1
+        elif cfg.aac_profile == "he_aac_v2" or cfg.aac_stereo_mode in ("stereo", "joint_stereo"):
+            out_ch = 2
+        bitrate = int(cfg.bitrate_kbps)
+    elif codec == "mp3":
+        out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, int(cfg.channels))
+        bitrate = int(cfg.mp3_bitrate_kbps)
+
+    elif codec == "flac":
+        out_rate = int(cfg.flac_rate)
+        out_ch = int(cfg.flac_channels)
+        bitrate = max(1, (out_rate * out_ch * 16) // 2000)
+    elif codec == "wav":
+        out_rate = int(cfg.wav_rate)
+        out_ch = int(cfg.wav_channels)
+        bits = 32 if cfg.wav_sample_fmt == "pcm_f32le" else (24 if cfg.wav_sample_fmt == "pcm_s24le" else 16)
+        bitrate = max(1, (out_rate * out_ch * bits) // 1000)
+
+    return out_rate, out_ch, bitrate
 
 def db_to_linear(db: float) -> float:
     return 10.0 ** (db / 20.0)
@@ -199,14 +234,14 @@ def apply_gain_pcm16(pcm_bytes: bytes, gain_db: float) -> bytes:
     return struct.pack(f"<{count}h", *out)
 
 
-def update_vu_meter(vu: VuMeterState, pcm_bytes: bytes, channels: int, fps: int):
+def update_vu_meter(vu: VuMeterState, pcm_bytes: bytes, channels: int, fps: int = 0):
     count = len(pcm_bytes) // 2
     frames = count // max(1, channels)
     if frames <= 0:
         return
     samples = struct.unpack(f"<{frames * channels}h", pcm_bytes[: frames * channels * 2])
 
-    hold_limit = max(1, fps * 2)
+    now = time.monotonic()
     for ch in range(min(channels, 2)):
         ch_samples = [samples[f * channels + ch] / 32768.0 for f in range(frames)]
         rms_lin = math.sqrt(sum(x * x for x in ch_samples) / frames)
@@ -215,12 +250,11 @@ def update_vu_meter(vu: VuMeterState, pcm_bytes: bytes, channels: int, fps: int)
         vu.rms_db[ch] = linear_to_db(rms_lin)
         vu.peak_db[ch] = linear_to_db(peak_lin)
 
-        if vu.peak_db[ch] >= vu.peak_hold_db[ch] or vu.hold_frames[ch] <= 0:
+        if vu.peak_db[ch] >= vu.peak_hold_db[ch] or now >= vu.hold_until[ch]:
             vu.peak_hold_db[ch] = vu.peak_db[ch]
-            vu.hold_frames[ch] = hold_limit
+            vu.hold_until[ch] = now + 2.0
         else:
-            vu.hold_frames[ch] -= 1
-            vu.peak_hold_db[ch] -= 0.25
+            vu.peak_hold_db[ch] = max(vu.peak_db[ch], vu.peak_hold_db[ch] - 0.25)
 
 
 def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
@@ -380,42 +414,20 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
         return None
 
     codec = cfg.codec.lower()
-
     in_rate = cfg.sample_rate
     in_ch = cfg.channels
-    out_rate = cfg.sample_rate
-    out_ch = cfg.channels
-
-    if codec == "opus":
-        # Opus lavora nativamente a 48 kHz
-        out_rate = 48000
-        out_ch = cfg.opus_channels
-    elif codec == "vorbis":
-        out_ch = cfg.vorbis_channels
-    elif codec in ("aac", "aac+"):
-        if cfg.aac_stereo_mode == "mono":
-            out_ch = 1
-        elif cfg.aac_profile == "he_aac_v2":
-            out_ch = 2
-    elif codec == "mp3":
-        out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, cfg.channels)
-    elif codec == "flac":
-        out_rate = cfg.flac_rate
-        out_ch = cfg.flac_channels
-    elif codec == "wav":
-        out_rate = cfg.wav_rate
-        out_ch = cfg.wav_channels
+    out_rate, out_ch, _ = effective_output_params(cfg)
 
     # Costruzione catena filtri DSP (equivalente stream.properties / SPA di Aggro)
     af_filters: List[str] = []
     needs_resample = (in_rate != out_rate) or (not cfg.resample_disable)
-    has_dither = cfg.dither_method != "none"
+    is_lossless = codec in ("flac", "wav")
+    has_dither = (cfg.dither_method != "none") and is_lossless
 
     if needs_resample or has_dither:
-        aresample_opts = [f"out_sample_rate={out_rate}"]
+        aresample_opts = [f"out_sample_rate={out_rate}", "resampler=soxr"]
         if needs_resample:
             prec = max(16, min(28, int(cfg.resample_precision)))
-            aresample_opts.append("resampler=soxr")
             aresample_opts.append(f"precision={prec}")
             if cfg.resample_phase == "minimum":
                 aresample_opts.append("phase_shift=0")
@@ -426,6 +438,7 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
             if 0.50 <= float(cfg.resample_cutoff) <= 0.99:
                 aresample_opts.append(f"cutoff={float(cfg.resample_cutoff):.2f}")
         if has_dither:
+            aresample_opts.append("out_sample_fmt=s16")
             aresample_opts.append(f"dither_method={cfg.dither_method}")
         af_filters.append("aresample=" + ":".join(aresample_opts))
 
@@ -452,19 +465,40 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig) -> Optional[su
         str(out_ch),
     ]
 
-    if codec in ("aac", "aac+"):
-        cmd += ["-c:a", "aac"]
-        if cfg.aac_profile == "he_aac_v2":
-            cmd += ["-profile:a", "aac_he_v2"]
-        elif cfg.aac_profile == "he_aac":
-            cmd += ["-profile:a", "aac_he"]
-        else:
-            cmd += ["-profile:a", "aac_low"]
+    if codec == "aac":
+        has_fdk = False
+        try:
+            enc_out = subprocess.check_output(
+                [ffmpeg_bin, "-hide_banner", "-encoders"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2.0,
+            )
+            has_fdk = "libfdk_aac" in enc_out
+        except (OSError, subprocess.SubprocessError):
+            has_fdk = False
 
-        if cfg.aac_rate_mode == "vbr":
-            cmd += ["-vbr", str(cfg.aac_vbr_q)]
+        if has_fdk:
+            cmd += ["-c:a", "libfdk_aac"]
+            if cfg.aac_profile == "he_aac_v2":
+                cmd += ["-profile:a", "aac_he_v2"]
+            elif cfg.aac_profile == "he_aac":
+                cmd += ["-profile:a", "aac_he"]
+            else:
+                cmd += ["-profile:a", "aac_low"]
+            if cfg.aac_rate_mode == "vbr":
+                cmd += ["-vbr", str(cfg.aac_vbr_q)]
+            else:
+                cmd += ["-b:a", f"{cfg.bitrate_kbps}k"]
         else:
-            cmd += ["-b:a", f"{cfg.bitrate_kbps}k"]
+            cmd += ["-c:a", "aac", "-profile:a", "aac_low"]
+            if cfg.aac_stereo_mode == "stereo":
+                cmd += ["-aac_coder", "twoloop"]
+            if cfg.aac_rate_mode == "vbr":
+                q_map = {1: "0.4", 2: "0.8", 3: "1.2", 4: "1.6", 5: "2.0"}
+                cmd += ["-q:a", q_map.get(int(cfg.aac_vbr_q), "1.2")]
+            else:
+                cmd += ["-b:a", f"{cfg.bitrate_kbps}k"]
         cmd += ["-f", "adts"]
 
     elif codec == "mp3":
@@ -557,8 +591,21 @@ class BroadcastSender:
         self._max_buffer_bytes: int = max(32768, max_buffer_bytes)
         self._backoff_sec: float = 1.0
         self._next_retry_at: float = 0.0
+        self.needs_encoder_restart: bool = False
+
+    def consume_encoder_restart(self) -> bool:
+        with self._lock:
+            flag = self.needs_encoder_restart
+            self.needs_encoder_restart = False
+            return flag
+
+    def _requires_stream_header(self) -> bool:
+        return self.cfg.codec.lower() in ("opus", "vorbis", "flac", "wav")
 
     def _bitrate_for_header(self) -> int:
+        _, _, eff_br = effective_output_params(self.cfg)
+        if eff_br > 0:
+            return eff_br
         proto = self.srv.proto.lower()
         return self.srv.quality.icecast_bitrate_kbps if proto == "icecast" else self.srv.quality.shoutcast_bitrate_kbps
 
@@ -607,9 +654,9 @@ class BroadcastSender:
                 return False
 
             ctype = CONTENT_TYPES.get(self.cfg.codec.lower(), "audio/mpeg")
+            out_rate, out_ch, _ = effective_output_params(self.cfg)
             br = self._bitrate_for_header()
             pub_flag = "1" if self.srv.public else "0"
-
 
             if self.srv.proto.lower() == "icecast":
                 auth = base64.b64encode(f"{self.srv.user}:{self.srv.password}".encode("utf-8")).decode("ascii")
@@ -623,12 +670,12 @@ class BroadcastSender:
                     f"ice-url: {self.srv.url}\r\n"
                     f"ice-public: {pub_flag}\r\n"
                     f"ice-bitrate: {br}\r\n"
-                    f"ice-audio-info: bitrate={br};samplerate={self.cfg.sample_rate};channels={self.cfg.channels}\r\n"
+                    f"ice-audio-info: bitrate={br};samplerate={out_rate};channels={out_ch}\r\n"
                     f"icy-metadata: 1\r\n"
                     f"icy-name: {self.srv.name}\r\n"
                     f"\r\n"
-
                 )
+
             else:
                 req = (
                     f"{self.srv.password}\r\n"
@@ -651,6 +698,11 @@ class BroadcastSender:
                 if "OK" not in resp and "200" not in resp:
                     s.close()
                     return False
+
+            if self._requires_stream_header():
+                self._queue.clear()
+                self._buffered_bytes = 0
+                self.needs_encoder_restart = True
 
             self.sock = s
             self.last_title = ""
@@ -679,6 +731,10 @@ class BroadcastSender:
                 self._buffered_bytes -= len(pkt)
             except OSError:
                 self._close_locked()
+                if self._requires_stream_header():
+                    self._queue.clear()
+                    self._buffered_bytes = 0
+                    self.needs_encoder_restart = True
                 return False
         return self.sock is not None
 
@@ -688,8 +744,8 @@ class BroadcastSender:
         Restituisce (connesso_ora, byte_in_coda).
         """
         with self._lock:
-            self._enqueue_locked(data)
-            if self.sock is None:
+            was_disconnected = self.sock is None
+            if was_disconnected:
                 now = time.monotonic()
                 if now >= self._next_retry_at:
                     if self._connect_locked():
@@ -699,8 +755,15 @@ class BroadcastSender:
                         self._next_retry_at = now + self._backoff_sec
                         self._backoff_sec = min(8.0, self._backoff_sec * 1.5)
 
+            if self.sock is not None:
+                if not (was_disconnected and self._requires_stream_header()):
+                    self._enqueue_locked(data)
+            elif not self._requires_stream_header():
+                self._enqueue_locked(data)
+
             connected_now = self._flush_queue_locked() if self.sock is not None else False
             return connected_now, self._buffered_bytes
+
 
     def update_song_title(self, title: str, force: bool = False) -> bool:
         """Invia il titolo del brano al server affinché appaia su player come Strawberry."""
@@ -715,11 +778,13 @@ class BroadcastSender:
         if not force and clean_title == self.last_title:
             return True
 
+        proto = self.srv.proto.lower()
         q_song = urllib.parse.quote(clean_title)
+
         try:
             with socket.create_connection((self.srv.host, self.srv.port), timeout=3.0) as ms:
                 ms.settimeout(3.0)
-                if self.srv.proto.lower() == "icecast":
+                if proto == "icecast":
                     q_mount = urllib.parse.quote(self.srv.mount)
                     auth = base64.b64encode(f"{self.srv.user}:{self.srv.password}".encode("utf-8")).decode("ascii")
                     req = (
@@ -730,15 +795,27 @@ class BroadcastSender:
                     )
                 else:
                     q_pass = urllib.parse.quote(self.srv.password)
+
                     req = (
-                        f"GET /admin.cgi?pass={q_pass}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                        f"GET /admin.cgi?pass={q_pass}&sid=1&mode=updinfo&song={q_song} HTTP/1.0\r\n"
                         f"User-Agent: Sonobeam/1.1 (NetBSD 11.1)\r\n"
                         f"\r\n"
                     )
                 ms.sendall(req.encode("latin-1", errors="replace"))
-                _ = ms.recv(1024)
+                resp_meta = ms.recv(1024).decode("latin-1", errors="ignore")
+                if proto != "icecast" and "200" not in resp_meta:
+                    with socket.create_connection((self.srv.host, self.srv.port), timeout=3.0) as ms_v1:
+                        ms_v1.settimeout(3.0)
+                        req_v1 = (
+                            f"GET /admin.cgi?pass={q_pass}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                            f"User-Agent: Sonobeam/1.1 (NetBSD 11.1)\r\n"
+                            f"\r\n"
+                        )
+                        ms_v1.sendall(req_v1.encode("latin-1", errors="replace"))
+                        _ = ms_v1.recv(1024)
             self.last_title = clean_title
             return True
+
         except OSError:
             return False
 
@@ -786,7 +863,7 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
             cfg.opus_frame_ms = "20"
             cfg.opus_complexity = 10
         elif c == "vorbis":
-            cfg.vorbis_mode = "cbr"
+            cfg.vorbis_mode = "abr"
             cfg.vorbis_bitrate_kbps = 96
             cfg.vorbis_q = 2.0
         elif c in ("aac", "aac+"):
@@ -879,6 +956,8 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
         elif c == "wav":
             cfg.wav_rate = base_rate
 
+    _, _, eff_br = effective_output_params(cfg)
+    cfg.bitrate_kbps = eff_br
 
 def serialize_full_config(srv: ServerConfig, cfg: BroadcastConfig) -> str:
     payload = {
@@ -958,70 +1037,148 @@ def set_pad_loopback_state(active: bool, pad_dev: str = "/dev/pad0", sample_rate
     return PAD_DISABLED_PATH
 
 
+def poll_strawberry_dbus(last_track: str) -> Optional[str]:
+    try:
+        out = subprocess.check_output(
+            [
+                "dbus-send",
+                "--session",
+                "--print-reply",
+                "--dest=org.mpris.MediaPlayer2.strawberry",
+                "/org/mpris/MediaPlayer2",
+                "org.freedesktop.DBus.Properties.Get",
+                "string:org.mpris.MediaPlayer2.Player",
+                "string:Metadata",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out)
+    artist_m = re.search(r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out)
+    title = title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if title_m else ""
+    artist = artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if artist_m else ""
+    track = f"{artist} - {title}" if (artist and title) else (title or artist)
+    return track if (track and track != last_track) else None
+
+
 def main():
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
-
+    initialize_config_env()
+    loaded = load_full_config(CONFIG_PATH)
+    base_srv, base_cfg = loaded if loaded is not None else (ServerConfig(), BroadcastConfig())
     parser = argparse.ArgumentParser(description="Sonobeam.py - Broadcast encoder per NetBSD 11.1")
-    parser.add_argument("--proto", default="icecast", choices=["icecast", "shoutcast"])
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--mount", default="/live.opus")
-    parser.add_argument("--user", default="source")
-    parser.add_argument("--pass", dest="password", default="hackme")
-    parser.add_argument("--name", default="NetBSD Strawberry Stream")
-    parser.add_argument("--genre", default="Live")
-    parser.add_argument("--dev", default="/dev/audio")
-    parser.add_argument("--rate", type=int, default=48000)
-    parser.add_argument("--channels", type=int, default=2)
+    parser.add_argument("--config", default=CONFIG_PATH, help="Percorso file configurazione JSON")
+    parser.add_argument("--proto", default=None, choices=["icecast", "shoutcast"])
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--mount", default=None)
+    parser.add_argument("--user", default=None)
+    parser.add_argument("--pass", dest="password", default=None)
+    parser.add_argument("--name", default=None)
+    parser.add_argument("--genre", default=None)
+    parser.add_argument("--url", default=None)
+    parser.add_argument("--dev", default=None)
+    parser.add_argument("--rate", type=int, default=None)
+    parser.add_argument("--channels", type=int, default=None)
     parser.add_argument(
         "--codec",
-        default="opus",
+        default=None,
         choices=["opus", "vorbis", "aac", "mp3", "flac", "wav"],
     )
-    parser.add_argument("--bitrate", type=int, default=128)
-    parser.add_argument("--gain-in", type=float, default=0.0)
-    parser.add_argument("--gain-out", type=float, default=0.0)
-    parser.add_argument("--record", default="")
-    parser.add_argument("--title", default="Artista - Titolo Brano")
+    parser.add_argument("--bitrate", type=int, default=None)
+    parser.add_argument("--blk-ms", type=int, default=None)
+    parser.add_argument("--gain-in", type=float, default=None)
+    parser.add_argument("--gain-out", type=float, default=None)
+    parser.add_argument("--record", default=None)
+    parser.add_argument("--title", default=None)
     args = parser.parse_args()
 
-    srv_name = args.name.replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Stream"
-    srv_genre = args.genre.replace("\r", "").replace("\n", "").strip() or "Live"
-    srv = ServerConfig(
-        name=srv_name,
-        genre=srv_genre,
-        proto=args.proto,
-        host=args.host,
-        port=args.port,
-        mount=args.mount,
-        user=args.user,
-        password=args.password,
-        quality=ProtocolQualityConfig(
-            icecast_bitrate_kbps=args.bitrate,
-            shoutcast_bitrate_kbps=args.bitrate,
-        ),
-    )
+    if args.config and args.config != CONFIG_PATH:
+        custom_loaded = load_full_config(args.config)
+        if custom_loaded is not None:
+            base_srv, base_cfg = custom_loaded
 
-    cfg = BroadcastConfig(
-        audio_dev=args.dev,
-        sample_rate=args.rate,
-        channels=args.channels,
-        codec=args.codec,
-        bitrate_kbps=args.bitrate,
-        input_gain_db=args.gain_in,
-        output_gain_db=args.gain_out,
-        record_local=bool(args.record),
-        record_path=args.record if args.record else "broadcast_python.aac",
-        song_title=args.title,
-    )
+    srv = base_srv
+    cfg = base_cfg
+
+    if args.proto is not None:
+        srv.proto = args.proto
+    if args.host is not None:
+        srv.host = args.host
+    if args.port is not None:
+        srv.port = args.port
+    if args.mount is not None:
+        srv.mount = args.mount
+    if args.user is not None:
+        srv.user = args.user
+    if args.password is not None:
+        srv.password = args.password
+    if args.name is not None:
+        srv.name = args.name.replace("\r", "").replace("\n", "").strip() or srv.name
+    if args.genre is not None:
+        srv.genre = args.genre.replace("\r", "").replace("\n", "").strip() or srv.genre
+    if args.url is not None:
+        srv.url = args.url.strip() or srv.url
+
+    if args.dev is not None:
+        cfg.audio_dev = args.dev
+    if args.rate is not None:
+        cfg.sample_rate = args.rate
+    if args.channels is not None:
+        cfg.channels = args.channels
+    if args.codec is not None:
+        cfg.codec = args.codec
+    if args.bitrate is not None:
+        cfg.bitrate_kbps = args.bitrate
+        cfg.opus_bitrate_kbps = args.bitrate
+        cfg.vorbis_bitrate_kbps = args.bitrate
+        cfg.mp3_bitrate_kbps = args.bitrate
+    _, _, sync_br = effective_output_params(cfg)
+    srv.quality.icecast_bitrate_kbps = sync_br
+    srv.quality.shoutcast_bitrate_kbps = sync_br
+    if args.blk_ms is not None:
+        cfg.kernel_blk_ms = args.blk_ms
+    if args.gain_in is not None:
+        cfg.input_gain_db = args.gain_in
+    if args.gain_out is not None:
+        cfg.output_gain_db = args.gain_out
+    if args.codec is not None:
+        ext_map = {"opus": ".opus", "vorbis": ".ogg", "aac": ".aac", "mp3": ".mp3", "flac": ".flac", "wav": ".wav"}
+        ext = ext_map.get(cfg.codec.lower(), ".opus")
+        if args.mount is None and srv.mount.startswith("/live."):
+            srv.mount = f"/live{ext}"
+        if args.record is None:
+            stem, _ = os.path.splitext(cfg.record_path)
+            if stem:
+                cfg.record_path = f"{stem}{ext}"
+
+    if args.record is not None:
+        cfg.record_local = bool(args.record.strip())
+        if args.record.strip():
+            cfg.record_path = args.record.strip()
+    if args.title is not None:
+        cfg.song_title = args.title
+
+    def _open_rec_segment(base_path: str, part_idx: int):
+        if not cfg.record_local:
+            return None
+        if part_idx == 0:
+            return open(base_path, "wb")
+        stem, ext = os.path.splitext(base_path)
+        return open(f"{stem}_part{part_idx}{ext}", "wb")
 
     sender = BroadcastSender(srv, cfg)
     connected = sender.ensure_connected(force=True)
-    rec_fp = open(cfg.record_path, "wb") if cfg.record_local else None
+
+    rec_part = 0
+    rec_fp = _open_rec_segment(cfg.record_path, rec_part)
     enc_proc = build_ffmpeg_encoder(srv, cfg)
 
-    configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels)
+    configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
     audio_fd = None
     try:
         audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
@@ -1032,7 +1189,6 @@ def main():
         )
         sys.stderr.flush()
 
-
     frames_per_block = 1024
     block_bytes = frames_per_block * cfg.channels * 2
     fps = max(1, cfg.sample_rate // frames_per_block)
@@ -1040,9 +1196,37 @@ def main():
     phase = 0.0
     pcm_buffer = bytearray()
     q_bytes = 0
+    block_duration = frames_per_block / max(1, cfg.sample_rate)
+    next_tone_tick = time.monotonic()
+    last_dbus_poll = 0.0
 
     try:
         while RUNNING:
+            now = time.monotonic()
+            if cfg.auto_dbus and (now - last_dbus_poll >= 1.5):
+                last_dbus_poll = now
+                dbus_song = poll_strawberry_dbus(cfg.song_title)
+                if dbus_song and sender.is_connected():
+                    sender.update_song_title(dbus_song)
+
+            if sender.consume_encoder_restart() and enc_proc is not None:
+
+                try:
+                    if enc_proc.stdin:
+                        enc_proc.stdin.close()
+                    enc_proc.terminate()
+                    enc_proc.wait(timeout=1)
+                except OSError:
+                    pass
+                enc_proc = None
+                if rec_fp is not None:
+                    try:
+                        rec_fp.close()
+                    except OSError:
+                        pass
+                    rec_part += 1
+                    rec_fp = _open_rec_segment(cfg.record_path, rec_part)
+
             if enc_proc is None or enc_proc.poll() is not None:
                 enc_proc = build_ffmpeg_encoder(srv, cfg)
 
@@ -1054,7 +1238,12 @@ def main():
                 except BlockingIOError:
                     pass
                 except OSError:
+                    try:
+                        os.close(audio_fd)
+                    except OSError:
+                        pass
                     audio_fd = None
+                    next_tone_tick = time.monotonic()
 
             if len(pcm_buffer) >= block_bytes:
                 pcm = bytes(pcm_buffer[:block_bytes])
@@ -1069,7 +1258,10 @@ def main():
                     for _ in range(cfg.channels):
                         buf.append(val)
                 pcm = struct.pack(f"<{len(buf)}h", *buf)
-                time.sleep(frames_per_block / cfg.sample_rate)
+                next_tone_tick += block_duration
+                sleep_for = next_tone_tick - time.monotonic()
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
             else:
                 time.sleep(0.005)
                 continue
@@ -1080,22 +1272,23 @@ def main():
 
             if enc_proc and enc_proc.stdin and enc_proc.stdout:
                 try:
-                    enc_proc.stdin.write(pcm)
-                    enc_proc.stdin.flush()
-                    while True:
-                        rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                        if not rlist:
-                            break
-                        try:
-                            encoded = os.read(enc_proc.stdout.fileno(), 16384)
-                        except BlockingIOError:
-                            break
-                        if not encoded:
-                            break
-
-                        if rec_fp:
-                            rec_fp.write(encoded)
-                        connected, q_bytes = sender.send_buffered(encoded)
+                    for _pass in range(2):
+                        while True:
+                            rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
+                            if not rlist:
+                                break
+                            try:
+                                encoded = os.read(enc_proc.stdout.fileno(), 16384)
+                            except BlockingIOError:
+                                break
+                            if not encoded:
+                                break
+                            if rec_fp:
+                                rec_fp.write(encoded)
+                            connected, q_bytes = sender.send_buffered(encoded)
+                        if _pass == 0:
+                            enc_proc.stdin.write(pcm)
+                            enc_proc.stdin.flush()
                 except OSError:
                     try:
                         enc_proc.terminate()
@@ -1141,3 +1334,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
