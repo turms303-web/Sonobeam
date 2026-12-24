@@ -1,3 +1,6 @@
+<img width="150" height="150" alt="SonoBeam" src="https://github.com/user-attachments/assets/b1b556e0-c902-448e-a0a1-bfc2eab0f0ba" />
+
+
 # SonoBeam (NetBSD 11.1)
 
 **SonoBeam** è un encoder broadcast audio e Audio Control Center in Python progettato per **NetBSD 11.1**, composto da un motore a riga di comando (`Sonobeam.py`) e da un'interfaccia grafica Tkinter (`SonoBeam_gui.py`). Cattura audio PCM 16-bit signed little-endian (`s16le`) da `/dev/audio` o dal dispositivo virtuale loopback `pad(4)` (`/dev/pad0`), applica elaborazione DSP `libsoxr`/dithering tramite `ffmpeg` e trasmette verso server **Icecast** e **Shoutcast** con aggiornamento in tempo reale dei metadati brano.
