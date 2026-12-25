@@ -6,8 +6,10 @@ Estetica e architettura a schede stile Aggro Fortezza, con gerarchia codec
 controllo DSP libsoxr/dither e gestione kernel audio(4) / pad(4).
 """
 
+import json
 import math
 import os
+import re
 import select
 import struct
 import subprocess
@@ -35,8 +37,6 @@ from Sonobeam import (
     configure_netbsd_audio,
     detect_ffmpeg_encoders,
     effective_quality_summary,
-    feed_encoder_pcm,
-    flush_and_stop_encoder,
     initialize_config_env,
     is_pad_loopback_active,
     load_full_config,
@@ -697,31 +697,21 @@ class SonoBeamTkApp:
         f_clk = ttk.LabelFrame(tab_kern, text="Famiglie Frequenza & Quantum Kernel (record.rate / record.blk_ms)")
         f_clk.pack(fill="x", padx=10, pady=4)
 
-        def _on_kernel_rate_selected(_event=None):
-            new_rate = self.var_rate.get()
-            if new_rate in ("44100", "48000", "96000"):
-                self._suppress_manual_tier_reset = True
-                try:
-                    self.var_flac_rate.set(new_rate)
-                    self.var_wav_rate.set(new_rate)
-                finally:
-                    self._suppress_manual_tier_reset = False
-            self._sync_kernel_and_pad_silent()
-            self._refresh_leds_and_ui()
-            self._set_tech_detail("kernel-clock")
-
         r_k1 = ttk.Frame(f_clk)
         r_k1.pack(fill="x", padx=10, pady=4)
         ttk.Label(r_k1, text="Sample Rate Kernel (/dev/audio):", width=34).pack(side="left")
         cb_rate = ttk.Combobox(r_k1, textvariable=self.var_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=10)
         cb_rate.pack(side="left", padx=5)
-        cb_rate.bind("<<ComboboxSelected>>", _on_kernel_rate_selected)
+        cb_rate.bind("<<ComboboxSelected>>", lambda e: [self._sync_kernel_and_pad_silent(), self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")])
 
         ttk.Label(r_k1, text="Canali:", width=8).pack(side="left", padx=(15, 0))
-        ttk.Combobox(r_k1, textvariable=self.var_channels, values=["1", "2"], state="readonly", width=5).pack(side="left", padx=5)
+        cb_ch = ttk.Combobox(r_k1, textvariable=self.var_channels, values=["1", "2"], state="readonly", width=5)
+        cb_ch.pack(side="left", padx=5)
+        cb_ch.bind("<<ComboboxSelected>>", self._on_kernel_channels_changed)
 
         r_k2 = ttk.Frame(f_clk)
         r_k2.pack(fill="x", padx=10, pady=4)
+
         ttk.Label(r_k2, text="Blocco Buffer Kernel / Quantum (record.blk_ms):", width=34).pack(side="left")
         ent_blk = ttk.Entry(r_k2, textvariable=self.var_kernel_blk_ms, width=10)
         ent_blk.pack(side="left", padx=5)
@@ -797,8 +787,6 @@ class SonoBeamTkApp:
         if c == "vorbis":
             return "1" if self.var_vorbis_ch.get() == "1" else "2"
         if c == "aac":
-            if self.var_aac_profile.get() == "he_aac_v2":
-                return "2"
             return "1" if self.var_aac_stereo.get() == "mono" else "2"
         if c == "mp3":
             return "1" if self.var_mp3_stereo.get() == "mono" else "2"
@@ -852,9 +840,13 @@ class SonoBeamTkApp:
 
             return _cb
 
+        def _sync_aac_profile(*_args):
+            if self.var_aac_profile.get() == "he_aac_v2" and self.var_aac_stereo.get() == "mono":
+                self.var_aac_stereo.set("stereo")
+
+        self.var_aac_profile.trace_add("write", _sync_aac_profile)
         self.var_opus_ch.trace_add("write", _sync_codec_channels("opus"))
         self.var_vorbis_ch.trace_add("write", _sync_codec_channels("vorbis"))
-        self.var_aac_profile.trace_add("write", _sync_codec_channels("aac"))
         self.var_aac_stereo.trace_add("write", _sync_codec_channels("aac"))
         self.var_mp3_stereo.trace_add("write", _sync_codec_channels("mp3"))
         self.var_flac_ch.trace_add("write", _sync_codec_channels("flac"))
@@ -876,6 +868,38 @@ class SonoBeamTkApp:
         self.var_flac_rate.trace_add("write", _sync_codec_rate(self.var_flac_rate, "flac"))
         self.var_wav_rate.trace_add("write", _sync_codec_rate(self.var_wav_rate, "wav"))
 
+    def _on_kernel_channels_changed(self, event=None):
+        ch = "1" if self.var_channels.get() == "1" else "2"
+        c = self.var_codec.get().lower()
+        self._suppress_manual_tier_reset = True
+        try:
+            if c == "opus":
+                self.var_opus_ch.set(ch)
+            elif c == "vorbis":
+                self.var_vorbis_ch.set(ch)
+            elif c == "aac":
+                if ch == "1":
+                    if self.var_aac_profile.get() == "he_aac_v2":
+                        self.var_aac_profile.set("aac_lc")
+                    self.var_aac_stereo.set("mono")
+                elif self.var_aac_stereo.get() == "mono":
+                    self.var_aac_stereo.set("stereo")
+            elif c == "mp3":
+                if ch == "1":
+                    self.var_mp3_stereo.set("mono")
+                elif self.var_mp3_stereo.get() == "mono":
+                    self.var_mp3_stereo.set("joint_stereo")
+            elif c == "flac":
+                self.var_flac_ch.set(ch)
+            elif c == "wav":
+                self.var_wav_ch.set(ch)
+        finally:
+            self._suppress_manual_tier_reset = False
+
+        self._sync_kernel_and_pad_silent()
+        self._refresh_leds_and_ui()
+        self._set_tech_detail("kernel-clock")
+
     def _on_codec_changed(self, event=None):
         c = self.var_codec.get().lower()
         tier = self.var_active_tier.get()
@@ -887,13 +911,19 @@ class SonoBeamTkApp:
                 adapt_codec_to_tier(tmp_cfg, tier)
                 self._apply_broadcast_config_to_vars(tmp_cfg)
 
-            if c == "opus":
+            if c in ("opus", "vorbis", "aac"):
                 self.var_rate.set("48000")
+            elif c == "mp3" and tier == "custom":
+                self.var_rate.set("44100")
             elif c == "flac":
                 self.var_rate.set(self.var_flac_rate.get())
             elif c == "wav":
                 self.var_rate.set(self.var_wav_rate.get())
+
+            if c == "aac" and self.var_aac_profile.get() == "he_aac_v2":
+                self.var_aac_stereo.set("stereo")
             self.var_channels.set(self._expected_channels_for_codec(c))
+
         finally:
             self._suppress_manual_tier_reset = False
 
@@ -908,12 +938,10 @@ class SonoBeamTkApp:
             "wav": ".wav",
         }
         ext = ext_map.get(c, ".opus")
-        mount = self.var_mount.get().strip()
-        m_stem, m_ext = os.path.splitext(mount)
-        if m_ext.lower() in ext_map.values() and m_stem:
-            self.var_mount.set(f"{m_stem}{ext}")
+        mount = self.var_mount.get()
+        if mount.startswith("/live."):
+            self.var_mount.set(f"/live{ext}")
         rec_p = self.var_rec_path.get().strip()
-
         if rec_p:
             folder, fname = os.path.split(rec_p)
             stem, _ = os.path.splitext(fname)
@@ -940,6 +968,7 @@ class SonoBeamTkApp:
 
     def _apply_tx_preset(self, tier: str, codec_name: str, rate_hz: str, prec_bits: int, phase_mode: str, tech_key: str, label: str):
         self._suppress_manual_tier_reset = True
+
         try:
             self.var_active_tier.set(tier)
             self.var_rate.set(rate_hz)
@@ -951,7 +980,6 @@ class SonoBeamTkApp:
             self.var_codec.set(codec_name)
         finally:
             self._suppress_manual_tier_reset = False
-
         self._on_codec_changed()
         kern_ok = self._sync_kernel_and_pad_silent()
         if hasattr(self, "lbl_tx_status"):
@@ -1338,9 +1366,7 @@ class SonoBeamTkApp:
             srv, cfg = loaded
             self._apply_server_config_to_vars(srv)
             self._apply_broadcast_config_to_vars(cfg)
-            self._sync_kernel_and_pad_silent()
             self._refresh_leds_and_ui()
-            self._set_tech_detail("codec-hierarchy")
             with self.state_lock:
                 self.status_text = f"Preset caricato: {os.path.basename(path)}"
         else:
@@ -1357,32 +1383,18 @@ class SonoBeamTkApp:
 
     def toggle_stream(self):
         if not self.streaming:
-            old_thread = self.worker_thread
+            if self.worker_thread and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=2.5)
             self.stop_event = threading.Event()
             ev = self.stop_event
             self.streaming = True
-            self.btn_toggle.configure(text="FERMA STREAM", bg="#cc0000", state="normal")
-
-            def _runner():
-                if old_thread and old_thread.is_alive():
-                    old_thread.join(timeout=3.0)
-                if not ev.is_set():
-                    self._stream_loop(ev)
-
-            self.worker_thread = threading.Thread(target=_runner, daemon=True)
+            self.btn_toggle.configure(text="FERMA STREAM", bg="#cc0000")
+            self.worker_thread = threading.Thread(target=self._stream_loop, args=(ev,), daemon=True)
             self.worker_thread.start()
         else:
             self.stop_event.set()
             self.streaming = False
-            self.btn_toggle.configure(text="ARRESTO...", bg="#885500", state="disabled")
-            self._wait_worker_stopped()
-
-    def _wait_worker_stopped(self, attempt: int = 0):
-        if self.worker_thread and self.worker_thread.is_alive() and attempt < 60:
-            self.root.after(50, lambda: self._wait_worker_stopped(attempt + 1))
-            return
-        if not self.streaming:
-            self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700", state="normal")
+            self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700")
 
     def _stream_loop(self, stop_ev: threading.Event):
         srv = self._build_server_config()
@@ -1392,18 +1404,10 @@ class SonoBeamTkApp:
         with self.state_lock:
             self.active_sender = sender
 
-        rec_session_stamp = time.strftime("%Y%m%d_%H%M%S")
-
         def _open_rec_segment(base_path: str, part_idx: int):
             if not cfg.record_local or not base_path:
                 return None
-            stem, ext = os.path.splitext(base_path)
-            if part_idx == 0 and not os.path.exists(base_path):
-                target = base_path
-            elif part_idx == 0:
-                target = f"{stem}_{rec_session_stamp}{ext}"
-            else:
-                target = f"{stem}_{rec_session_stamp}_part{part_idx}{ext}"
+            target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
             try:
                 return open(target, "wb")
             except OSError:
@@ -1411,10 +1415,8 @@ class SonoBeamTkApp:
 
         connected = sender.ensure_connected(force=True)
         rec_part = 0
-        rec_bytes_written = 0
         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
-        enc_proc = build_ffmpeg_encoder(srv, cfg, sender)
-        enc_in_buffer = bytearray()
+        enc_proc = build_ffmpeg_encoder(srv, cfg)
 
         configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
 
@@ -1425,13 +1427,9 @@ class SonoBeamTkApp:
             audio_fd = None
         src_tag = " [TEST 440Hz]" if audio_fd is None else ""
 
-        is_pad = os.path.basename(cfg.audio_dev.strip()).startswith("pad")
-        cap_rate = 44100 if is_pad else cfg.sample_rate
-        cap_channels = 2 if is_pad else cfg.channels
-
         frames_per_block = 1024
-        block_bytes = frames_per_block * cap_channels * 2
-        fps = max(1, cap_rate // frames_per_block)
+        block_bytes = frames_per_block * cfg.channels * 2
+        fps = max(1, cfg.sample_rate // frames_per_block)
         local_vu = VuMeterState()
         phase = 0.0
         pcm_buffer = bytearray()
@@ -1439,29 +1437,34 @@ class SonoBeamTkApp:
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
         last_dbus_track = ""
-        dbus_polling = threading.Event()
-        block_duration = frames_per_block / max(1, cap_rate)
+        block_duration = frames_per_block / max(1, cfg.sample_rate)
         next_tone_tick = time.monotonic()
 
         try:
             while not stop_ev.is_set():
-                if sender.consume_encoder_restart() and enc_proc is not None:
-                    rec_bytes_written += flush_and_stop_encoder(enc_proc, sender, rec_fp)
-                    enc_proc = None
-                    enc_in_buffer.clear()
 
-                    if rec_fp is not None and rec_bytes_written > 0:
+                if sender.consume_encoder_restart() and enc_proc is not None:
+                    try:
+                        if enc_proc.stdin:
+                            enc_proc.stdin.close()
+                        enc_proc.terminate()
+                        enc_proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        enc_proc.kill()
+                    except OSError:
+                        pass
+                    enc_proc = None
+
+                    if rec_fp is not None:
                         try:
                             rec_fp.close()
                         except OSError:
                             pass
                         rec_part += 1
-                        rec_bytes_written = 0
                         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
                 if enc_proc is None or enc_proc.poll() is not None:
-                    enc_in_buffer.clear()
-                    enc_proc = build_ffmpeg_encoder(srv, cfg, sender)
+                    enc_proc = build_ffmpeg_encoder(srv, cfg)
 
                 with self.state_lock:
                     g_in = self.live_gain_in
@@ -1469,10 +1472,16 @@ class SonoBeamTkApp:
                     auto_dbus = self.live_auto_dbus
 
                 now = time.monotonic()
-                if auto_dbus and (now - last_dbus_poll >= 1.5) and not dbus_polling.is_set():
-                    last_dbus_poll = now
-                    dbus_polling.set()
-                    def _bg_dbus(prev=last_dbus_track):
+                can_poll_dbus = False
+                with self.state_lock:
+                    if auto_dbus and (now - last_dbus_poll >= 1.5) and not getattr(self, "_dbus_busy", False):
+                        last_dbus_poll = now
+                        self._dbus_busy = True
+                        can_poll_dbus = True
+                        prev_track_snapshot = last_dbus_track
+
+                if can_poll_dbus:
+                    def _bg_dbus(prev=prev_track_snapshot):
                         try:
                             song = poll_strawberry_dbus(prev)
                             if song:
@@ -1483,7 +1492,8 @@ class SonoBeamTkApp:
                                 except RuntimeError:
                                     pass
                         finally:
-                            dbus_polling.clear()
+                            with self.state_lock:
+                                self._dbus_busy = False
                     threading.Thread(target=_bg_dbus, daemon=True).start()
 
                 title_to_push = None
@@ -1501,12 +1511,9 @@ class SonoBeamTkApp:
                         chunk = os.read(audio_fd, block_bytes)
                         if chunk:
                             pcm_buffer.extend(chunk)
-                        else:
-                            time.sleep(0.005)
                     except BlockingIOError:
                         pass
                     except OSError:
-
                         try:
                             os.close(audio_fd)
                         except OSError:
@@ -1522,17 +1529,14 @@ class SonoBeamTkApp:
                     buf = []
                     for _ in range(frames_per_block):
                         val = int(round(0.063 * math.sin(phase) * 32767.0))
-                        phase += 2.0 * math.pi * 440.0 / cap_rate
+                        phase += 2.0 * math.pi * 440.0 / cfg.sample_rate
                         if phase >= 2.0 * math.pi:
                             phase -= 2.0 * math.pi
-                        for _ in range(cap_channels):
+                        for _ in range(cfg.channels):
                             buf.append(val)
                     pcm = struct.pack(f"<{len(buf)}h", *buf)
-                    now_tick = time.monotonic()
-                    if now_tick - next_tone_tick > 0.2:
-                        next_tone_tick = now_tick
                     next_tone_tick += block_duration
-                    sleep_for = next_tone_tick - now_tick
+                    sleep_for = next_tone_tick - time.monotonic()
                     if sleep_for > 0:
                         time.sleep(sleep_for)
                 else:
@@ -1541,11 +1545,17 @@ class SonoBeamTkApp:
 
                 pcm = apply_gain_pcm16(pcm, g_in)
                 pcm = apply_gain_pcm16(pcm, g_out)
-                update_vu_meter(local_vu, pcm, cap_channels, fps)
+                update_vu_meter(local_vu, pcm, cfg.channels, fps)
 
                 if enc_proc and enc_proc.stdin and enc_proc.stdout:
                     try:
+                        _, wlist, _ = select.select([], [enc_proc.stdin], [], 0.05)
+                        if wlist:
+                            enc_proc.stdin.write(pcm)
+                            enc_proc.stdin.flush()
                         while True:
+                            if sender.is_encoder_restart_pending():
+                                break
                             rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
                             if not rlist:
                                 break
@@ -1556,28 +1566,10 @@ class SonoBeamTkApp:
                             if not encoded:
                                 break
 
+                            if sender.is_encoder_restart_pending():
+                                break
                             if rec_fp:
                                 rec_fp.write(encoded)
-                                rec_bytes_written += len(encoded)
-                            connected, q_bytes = sender.send_buffered(encoded)
-
-                        feed_encoder_pcm(enc_proc, enc_in_buffer, pcm, cap_channels)
-
-                        while True:
-
-                            rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                            if not rlist:
-                                break
-                            try:
-                                encoded = os.read(enc_proc.stdout.fileno(), 16384)
-                            except BlockingIOError:
-                                break
-                            if not encoded:
-                                break
-
-                            if rec_fp:
-                                rec_fp.write(encoded)
-                                rec_bytes_written += len(encoded)
                             connected, q_bytes = sender.send_buffered(encoded)
 
                     except OSError:
@@ -1609,9 +1601,17 @@ class SonoBeamTkApp:
                     os.close(audio_fd)
                 except OSError:
                     pass
+            if enc_proc:
+                try:
+                    if enc_proc.stdin:
+                        enc_proc.stdin.close()
+                    enc_proc.terminate()
+                    enc_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    enc_proc.kill()
+                except OSError:
+                    pass
 
-            if enc_proc is not None:
-                flush_and_stop_encoder(enc_proc, sender if sender.is_connected() else None, rec_fp)
             if rec_fp:
                 try:
                     rec_fp.close()
@@ -1651,14 +1651,12 @@ class SonoBeamTkApp:
 
     def on_close(self):
         self.stop_event.set()
-        self.streaming = False
-        self.btn_toggle.configure(text="CHIUSURA...", bg="#885500", state="disabled")
-        self._wait_and_destroy()
-
-    def _wait_and_destroy(self, attempt: int = 0):
-        if self.worker_thread and self.worker_thread.is_alive() and attempt < 50:
-            self.root.after(50, lambda: self._wait_and_destroy(attempt + 1))
-            return
+        with self.state_lock:
+            sender = self.active_sender
+        if sender is not None:
+            sender.close()
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.worker_thread.join(timeout=1.5)
         self.root.destroy()
 
 def main():
