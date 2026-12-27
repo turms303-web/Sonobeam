@@ -222,6 +222,7 @@ class SonoBeamTkApp:
         self.connected_flag = False
         self.pending_title: str | None = None
         self.active_sender: BroadcastSender | None = None
+        self.active_enc_proc: subprocess.Popen | None = None
         self.live_auto_dbus: bool = True
 
         # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
@@ -1373,6 +1374,11 @@ class SonoBeamTkApp:
         srv_name = self.var_srv_name.get().replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Radio"
         srv_genre = self.var_srv_genre.get().replace("\r", "").replace("\n", "").strip() or "Live"
         srv_url = self.var_srv_url.get().replace("\r", "").replace("\n", "").strip() or "https://netbsd.org"
+        raw_mount = self.var_mount.get().strip() or "/live.opus"
+        norm_mount = raw_mount if raw_mount.startswith("/") else f"/{raw_mount}"
+        if norm_mount != self.var_mount.get():
+            self.var_mount.set(norm_mount)
+
         return ServerConfig(
             name=srv_name,
             genre=srv_genre,
@@ -1380,7 +1386,7 @@ class SonoBeamTkApp:
             proto=self.var_proto.get(),
             host=self.var_host.get().strip() or "127.0.0.1",
             port=_safe_int(self.var_port.get(), 8000, 1, 65535),
-            mount=self.var_mount.get().strip() or "/live.opus",
+            mount=norm_mount,
             user=self.var_user.get().strip() or "source",
             password=self.var_pass.get(),
             quality=q_cfg,
@@ -1620,10 +1626,22 @@ class SonoBeamTkApp:
             return
         with self.state_lock:
             if self.active_sender is not None:
+                self._manual_override_active = True
+                self._reset_dbus_baseline = True
                 self.pending_title = new_title
 
     def toggle_stream(self):
         if not self.streaming:
+            proto_sel = self.var_proto.get().strip().lower()
+            codec_sel = self.var_codec.get().strip().lower()
+            if proto_sel == "shoutcast" and codec_sel in ("opus", "vorbis", "flac", "wav"):
+                messagebox.showerror(
+                    "Combinazione Non Supportata",
+                    f"Il protocollo Shoutcast non supporta il codec {codec_sel.upper()}.\n\n"
+                    "Seleziona Icecast oppure imposta MP3 / AAC prima di avviare lo stream.",
+                )
+                return
+
             if self.worker_thread and self.worker_thread.is_alive():
                 self.worker_thread.join(timeout=2.5)
             self.stop_event = threading.Event()
@@ -1659,6 +1677,8 @@ class SonoBeamTkApp:
         rec_part = 0
         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
         enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
+        with self.state_lock:
+            self.active_enc_proc = enc_proc
         if use_jack and enc_proc is not None:
             time.sleep(0.15)
             sync_jack_routing(cfg)
@@ -1674,6 +1694,7 @@ class SonoBeamTkApp:
         last_dbus_poll = 0.0
         last_strawberry_song = ""
         self._latest_dbus_song = ""
+        self._manual_override_active = False
         last_jack_route = time.monotonic()
 
         try:
@@ -1712,6 +1733,8 @@ class SonoBeamTkApp:
 
                 if enc_proc is None and now >= next_enc_retry:
                     enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
+                    with self.state_lock:
+                        self.active_enc_proc = enc_proc
                     stderr_buf = ""
                     enc_produced_data = False
                     if enc_proc is None:
@@ -1724,6 +1747,9 @@ class SonoBeamTkApp:
 
                 with self.state_lock:
                     auto_dbus = self.live_auto_dbus
+                    if getattr(self, "_reset_dbus_baseline", False):
+                        last_strawberry_song = ""
+                        self._reset_dbus_baseline = False
 
                 can_poll_dbus = False
                 with self.state_lock:
@@ -1740,11 +1766,16 @@ class SonoBeamTkApp:
                             if song:
                                 with self.state_lock:
                                     self._latest_dbus_song = song
-                                    self.pending_title = song
-                                try:
-                                    self.root.after(0, lambda t=song: self.var_title.set(t))
-                                except RuntimeError:
-                                    pass
+                                    if self._manual_override_active and not prev:
+                                        # Registra la traccia corrente di Strawberry senza sovrascrivere il titolo manuale
+                                        self._sync_baseline_only = song
+                                    else:
+                                        self._manual_override_active = False
+                                        self.pending_title = song
+                                        try:
+                                            self.root.after(0, lambda t=song: self.var_title.set(t))
+                                        except RuntimeError:
+                                            pass
                         finally:
                             with self.state_lock:
                                 self._dbus_busy = False
@@ -1752,6 +1783,10 @@ class SonoBeamTkApp:
 
                 title_to_push = None
                 with self.state_lock:
+                    baseline = getattr(self, "_sync_baseline_only", "")
+                    if baseline:
+                        last_strawberry_song = baseline
+                        self._sync_baseline_only = ""
                     if self.pending_title:
                         title_to_push = self.pending_title
                         if getattr(self, "_latest_dbus_song", "") == title_to_push:
@@ -1852,6 +1887,7 @@ class SonoBeamTkApp:
                 except OSError:
                     pass
             with self.state_lock:
+                self.active_enc_proc = None
                 if self.active_sender is sender:
                     self.active_sender = None
                     self.connected_flag = False
@@ -1887,10 +1923,23 @@ class SonoBeamTkApp:
         self.stop_event.set()
         with self.state_lock:
             sender = self.active_sender
+            enc = self.active_enc_proc
         if sender is not None:
             sender.close()
+        if enc is not None and enc.poll() is None:
+            try:
+                enc.terminate()
+            except OSError:
+                pass
         if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=1.5)
+            self.worker_thread.join(timeout=2.5)
+        with self.state_lock:
+            enc_left = self.active_enc_proc
+        if enc_left is not None and enc_left.poll() is None:
+            try:
+                enc_left.kill()
+            except OSError:
+                pass
         if self.jack_server_proc is not None:
             stop_jack_server(self.jack_server_proc)
             self.jack_server_proc = None

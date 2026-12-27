@@ -922,6 +922,7 @@ class BroadcastSender:
         self._backoff_sec: float = 1.0
         self._next_retry_at: float = 0.0
         self._ever_connected: bool = False
+        self._dropped_header_data: bool = False
         self.needs_encoder_restart: bool = False
         self.last_conn_error: str = ""
 
@@ -935,6 +936,7 @@ class BroadcastSender:
             self.needs_encoder_restart = False
             if flag:
                 self._ever_connected = False
+                self._dropped_header_data = False
             self._queue.clear()
             self._buffered_bytes = 0
             return flag
@@ -1004,9 +1006,13 @@ class BroadcastSender:
             pub_flag = "1" if self.srv.public else "0"
 
             if self.srv.proto.lower() == "icecast":
+                mount_path = self.srv.mount.strip() or "/live.opus"
+                if not mount_path.startswith("/"):
+                    mount_path = "/" + mount_path
+                self.srv.mount = mount_path
                 auth = base64.b64encode(f"{self.srv.user}:{self.srv.password}".encode("utf-8")).decode("ascii")
                 req = (
-                    f"SOURCE {self.srv.mount} HTTP/1.0\r\n"
+                    f"SOURCE {mount_path} HTTP/1.0\r\n"
                     f"Authorization: Basic {auth}\r\n"
                     f"Content-Type: {ctype}\r\n"
                     f"User-Agent: Sonobeam/1.1 (NetBSD 11.1)\r\n"
@@ -1109,9 +1115,15 @@ class BroadcastSender:
                         self._backoff_sec = min(8.0, self._backoff_sec * 1.5)
 
             if self.sock is not None:
+                if self._requires_stream_header() and self._dropped_header_data:
+                    self._dropped_header_data = False
+                    self.needs_encoder_restart = True
+                    return False, 0
                 self._enqueue_locked(data)
             elif not self._requires_stream_header():
                 self._enqueue_locked(data)
+            else:
+                self._dropped_header_data = True
 
             connected_now = self._flush_queue_locked() if self.sock is not None else False
             return connected_now, self._buffered_bytes
@@ -1493,7 +1505,8 @@ def main():
     if args.port is not None:
         srv.port = args.port
     if args.mount is not None:
-        srv.mount = args.mount
+        m_clean = args.mount.strip() or "/live.opus"
+        srv.mount = m_clean if m_clean.startswith("/") else f"/{m_clean}"
     if args.user is not None:
         srv.user = args.user
     if args.password is not None:
@@ -1573,6 +1586,13 @@ def main():
         except OSError as exc:
             sys.stderr.write(f"[AVVISO] Impossibile aprire registrazione {target}: {exc}\n")
             return None
+
+    if srv.proto.lower() == "shoutcast" and cfg.codec.lower() in ("opus", "vorbis", "flac", "wav"):
+        sys.stderr.write(
+            f"[ERRORE FATALE] Shoutcast non supporta il codec {cfg.codec.upper()} "
+            "(usa --proto icecast oppure --codec mp3 / aac).\n"
+        )
+        sys.exit(1)
 
     sender = BroadcastSender(srv, cfg)
     connected = sender.ensure_connected(force=True)
