@@ -164,7 +164,10 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
                 links.add((cur, st))
                 links.add((st, cur))
 
-    bus_prefix = f"{cfg.jack_bus_name.strip()}:"
+    bus_base = cfg.jack_bus_name.strip() or "SonoBeam_VoiceBus"
+    bus_prefix = f"{bus_base}:"
+    bus_in_prefix = f"{bus_base}_In:"
+    bus_out_prefix = f"{bus_base}_Out:"
     cap_prefix = f"{cfg.capture_target_prefix.strip()}:"
     mon_prefix = f"{cfg.monitor_target_prefix.strip()}:"
 
@@ -175,29 +178,29 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
 
     matched_music = [
         p for p in out_ports
-        if not p.startswith(bus_prefix) and not p.startswith(cap_prefix) and src_rx.search(p)
+        if not p.startswith((bus_prefix, bus_in_prefix, bus_out_prefix, cap_prefix)) and src_rx.search(p)
     ]
     music_sources: List[str] = []
     if matched_music:
         first_client = matched_music[0].split(":", 1)[0] + ":"
         music_sources = sorted([p for p in matched_music if p.startswith(first_client)], key=_port_sort_key)
 
-    bus_inputs = sorted([p for p in in_ports if p.startswith(bus_prefix)], key=_port_sort_key)
-    bus_outputs = sorted([p for p in out_ports if p.startswith(bus_prefix)], key=_port_sort_key)
+    bus_inputs = sorted([p for p in in_ports if p.startswith(bus_in_prefix)], key=_port_sort_key)
+    bus_outputs = sorted([p for p in out_ports if p.startswith(bus_out_prefix)], key=_port_sort_key)
     cap_inputs = sorted([p for p in in_ports if p.startswith(cap_prefix)], key=_port_sort_key)
-    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=_port_sort_key) if (input_ports := in_ports) else []
+    mon_inputs = sorted([p for p in in_ports if p.startswith(mon_prefix)], key=_port_sort_key)
 
     in_links = 0
     out_links = 0
 
     if active:
-        # 1. Scollega eventuale cavo diretto Musica -> SonoBeam_Capture per evitare doppio audio
+        # 1. Scollega cavi diretti Musica -> SonoBeam_Capture e Musica -> system:playback per evitare doppio audio
         for m_src in music_sources:
-            for c_dst in cap_inputs:
-                if (m_src, c_dst) in links:
-                    subprocess.run([disc_bin, m_src, c_dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+            for dst_port in cap_inputs + mon_inputs:
+                if (m_src, dst_port) in links:
+                    subprocess.run([disc_bin, m_src, dst_port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
 
-        # 2. Collega Musica -> SonoBeam_VoiceBus:input
+        # 2. Collega Musica -> SonoBeam_VoiceBus_In
         if music_sources and bus_inputs:
             for idx, dst in enumerate(bus_inputs):
                 src = music_sources[idx % len(music_sources)]
@@ -208,7 +211,7 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
                 else:
                     in_links += 1
 
-        # 3. Collega SonoBeam_VoiceBus:output -> SonoBeam_Capture:input
+        # 3. Collega SonoBeam_VoiceBus_Out -> SonoBeam_Capture
         if bus_outputs and cap_inputs:
             for idx, dst in enumerate(cap_inputs):
                 src = bus_outputs[idx % len(bus_outputs)]
@@ -219,21 +222,27 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
                 else:
                     out_links += 1
 
-        # 4. Mantiene ascolto locale Musica -> system:playback
-        if cfg.local_monitor and music_sources and mon_inputs:
+        # 4. Invia il mix finale SonoBeam_VoiceBus_Out -> system:playback per monitoraggio singolo
+        if cfg.local_monitor and bus_outputs and mon_inputs:
             for idx, dst in enumerate(mon_inputs):
-                src = music_sources[idx % len(music_sources)]
+                src = bus_outputs[idx % len(bus_outputs)]
                 if (src, dst) not in links:
                     subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
     else:
-        # Ripristina collegamento diretto Musica -> SonoBeam_Capture
+        # Ripristina collegamenti diretti Musica -> SonoBeam_Capture e Musica -> system:playback
         if music_sources and cap_inputs:
             for idx, dst in enumerate(cap_inputs):
                 src = music_sources[idx % len(music_sources)]
                 if (src, dst) not in links:
                     subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+        if cfg.local_monitor and music_sources and mon_inputs:
+            for idx, dst in enumerate(mon_inputs):
+                src = music_sources[idx % len(music_sources)]
+                if (src, dst) not in links:
+                    subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
 
     return in_links, out_links
+
 def _configure_mic_dev(dev_path: str, rate: int, channels: int) -> None:
     audioctl_bin = shutil.which("audioctl")
     if not audioctl_bin:
@@ -271,20 +280,22 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
         return None, "Server JACK non attivo: avvia prima JACK in SonoBeam."
 
     rate = max(8000, min(192000, int(cfg.sample_rate)))
-    bus_name = (cfg.jack_bus_name or "SonoBeam_VoiceBus").strip() or "SonoBeam_VoiceBus"
+    bus_base = (cfg.jack_bus_name or "SonoBeam_VoiceBus").strip() or "SonoBeam_VoiceBus"
+    bus_in_name = f"{bus_base}_In"
+    bus_out_name = f"{bus_base}_Out"
 
     cmd: List[str] = [
         ffmpeg_bin,
         "-hide_banner",
         "-nostats",
         "-loglevel",
-        "warning",
+        "info",
         "-f",
         "jack",
         "-ac",
         "2",
         "-i",
-        bus_name,
+        bus_in_name,
     ]
 
     active_mics: List[Tuple[int, str, float]] = []
@@ -334,11 +345,15 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
             mic_nodes.append(node)
 
         if len(mic_nodes) == 1:
-            fc.append(f"{mic_nodes[0]}astats=metadata=1:reset=2:measure_overall=0:measure_perchannel=Peak_level[voice_bus]")
+            fc.append(
+                f"{mic_nodes[0]}astats=metadata=1:reset=2:measure_overall=1:measure_perchannel=0,"
+                f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
+            )
         else:
             fc.append(
                 f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0,"
-                f"astats=metadata=1:reset=2:measure_overall=0:measure_perchannel=Peak_level[voice_bus]"
+                f"astats=metadata=1:reset=2:measure_overall=1:measure_perchannel=0,"
+                f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
             )
 
         if cfg.duck_enable:
@@ -362,14 +377,13 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
         fc.append("[music_f]anull[out_bus]")
 
     cmd += [
-
         "-filter_complex",
         ";".join(fc),
         "-map",
         "[out_bus]",
         "-f",
         "jack",
-        bus_name,
+        bus_out_name,
     ]
 
     try:
@@ -746,9 +760,13 @@ class SonoBeamVoiceApp:
                         chunk = os.read(proc.stderr.fileno(), 4096)
                         if chunk:
                             txt_err = chunk.decode("utf-8", errors="ignore")
-                            peaks = re.findall(r"Peak level dB:\s*([+-]?\d+(?:\.\d+)?)", txt_err)
+                            peaks = re.findall(
+                                r"lavfi\.astats\.Overall\.Peak_level=([+-]?\d+(?:\.\d+)?|-inf)",
+                                txt_err,
+                            )
                             if peaks:
-                                pk_val = max(-60.0, min(0.0, float(peaks[-1])))
+                                last_tok = peaks[-1].lower()
+                                pk_val = -60.0 if last_tok == "-inf" else max(-60.0, min(0.0, float(last_tok)))
                                 with self.state_lock:
                                     self.voice_peak_db = pk_val
                     except (BlockingIOError, OSError, ValueError):

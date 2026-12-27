@@ -214,10 +214,9 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
 _EBUR128_LINE_RE = re.compile(
     r"M:\s*([+-]?\d+(?:\.\d+)?|-inf).*?"
     r"I:\s*([+-]?\d+(?:\.\d+)?|-inf)\s*LUFS.*?"
-    r"FTPK:\s*([+-]?\d+(?:\.\d+)?|-inf)(?:\s+([+-]?\d+(?:\.\d+)?|-inf))?",
+    r"F?TPK:\s*([+-]?\d+(?:\.\d+)?|-inf)(?:\s+([+-]?\d+(?:\.\d+)?|-inf))?",
     re.IGNORECASE,
 )
-
 
 def parse_ebur128_stderr_line(vu: VuMeterState, line: str) -> bool:
     """
@@ -600,7 +599,7 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
 
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     candidate_outputs = [p for p in output_ports if not p.startswith(own_prefix)]
-    voice_bus_ports = [p for p in candidate_outputs if p.startswith("SonoBeam_VoiceBus:")]
+    voice_bus_ports = [p for p in candidate_outputs if p.startswith(("SonoBeam_VoiceBus_Out:", "SonoBeam_VoiceBus:"))]
     if voice_bus_ports:
         matched_all = voice_bus_ports
     else:
@@ -710,7 +709,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         "-hide_banner",
         "-nostats",
         "-loglevel",
-        "warning",
+        "info",
     ]
 
     src_tag = ""
@@ -1552,11 +1551,19 @@ def main():
         cfg.codec = args.codec
 
     if args.bitrate is not None:
+        cfg.active_tx_tier = "custom"
         cfg.bitrate_kbps = args.bitrate
         cfg.opus_bitrate_kbps = args.bitrate
         cfg.vorbis_bitrate_kbps = args.bitrate
         cfg.aac_bitrate_kbps = args.bitrate
         cfg.mp3_bitrate_kbps = args.bitrate
+        if cfg.vorbis_mode == "vbr":
+            cfg.vorbis_mode = "abr"
+        if cfg.aac_rate_mode == "vbr":
+            cfg.aac_rate_mode = "cbr"
+        if cfg.mp3_mode == "vbr":
+            cfg.mp3_mode = "cbr"
+
     _, _, sync_br = effective_output_params(cfg)
     cfg.bitrate_kbps = sync_br
     srv.quality.icecast_bitrate_kbps = sync_br
