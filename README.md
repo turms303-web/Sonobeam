@@ -1,11 +1,9 @@
-<img width="150" height="150" alt="SonoBeam" src="https://github.com/user-attachments/assets/fbdae291-6fa6-4103-8922-43c204d576e3" />
-
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
-**SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`) e un'interfaccia grafica a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), con supporto completo per:
+**SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`) e un'interfaccia grafica a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), con architettura **Zero-PCM Bit-Transparent**:
 
-* **Catena Studio 32-bit Float (`f32le`) via JACK Audio Server** con elaborazione DSP interna a **64-bit IEEE 754** e **ascolto locale simultaneo** (casse/cuffie + streaming).
+* **Zero manipolazione audio in Python**: Python non apre file descriptor audio né tocca i campioni PCM. Un singolo processo `ffmpeg` in C cattura direttamente dalla sorgente, sdoppia il flusso internamente con `asplit` per mantenere il ramo broadcast **100% bit-transparent** e alimenta il misuratore **EBU R128** nativo su `stderr` per la GUI.
+* **Catena Studio 32-bit Float (`f32le`) via JACK Audio Server** con **ascolto locale simultaneo** (casse/cuffie + streaming) senza alcun troncamento a 16 bit.
 * **Backend nativo kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`)** con controllo diretto tramite `audioctl`.
 * **Gerarchia qualitativa codec** (`Opus -> Ogg Vorbis -> AAC -> MP3 -> FLAC -> WAV`), preset TX adattivi, resampler polifase `libsoxr`, dithering e sincronizzazione metadati in tempo reale con **Strawberry** (D-Bus MPRIS + ICY).
 
@@ -13,8 +11,8 @@
 
 ## Architettura dei File
 
-* **`Sonobeam.py`**: motore core, gestione connessione Icecast/Shoutcast con riconnessione automatica e buffer limitato, pipeline `ffmpeg`/SoXR, funzioni DSP a 16-bit (`s16le`) e 32/64-bit float (`f32le`), gestione server `jackd` e client CLI.
-* **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk organizzata in **7 schede** con VU Meter digitale RMS + Peak Hold in dBFS, LED di stato, preset TX adattivi e riquadro condiviso di diagnostica live.
+* **`Sonobeam.py`**: motore core, gestione connessione Icecast/Shoutcast con riconnessione automatica e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128`, gestione server `jackd` e client CLI.
+* **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk organizzata in **7 schede** con misuratore EBU R128 (Momentary LUFS, Integrated LUFS, True Peak), LED di stato, preset TX adattivi e riquadro condiviso di diagnostica live.
 * **`~/.config/sonobeam/`**: directory di configurazione persistente:
   * `sonobeam.conf`: configurazione attiva in formato JSON.
   * `sonobeam.conf.bak`: backup automatico di sicurezza.
@@ -27,7 +25,7 @@
 
 ### Dipendenze di base
 * **Python 3.10+** con supporto `tkinter` (`py311-Tk` o versione corrispondente)
-* **`ffmpeg`** compilato con `libopus`, `libvorbis`, `libmp3lame`, `aac` e `libsoxr`
+* **`ffmpeg`** compilato con `libopus`, `libvorbis`, `libmp3lame`, `aac`, `libsoxr` e filtro `ebur128`
 * **`dbus`** (per l'acquisizione automatica dei titoli da Strawberry)
 
 ### Dipendenze opzionali per la catena 32-bit Float & Ascolto Locale (JACK)
@@ -45,8 +43,7 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 ## Le 7 Schede dell'Interfaccia Grafica (`SonoBeam_gui.py`)
 
 1. **Broadcast & Server**:
-   * VU Meter stereo digitale (dBFS) con barre RMS e tacca di Peak Hold.
-   * Cursori **Gain Input** e **Gain Output** (`-24.0 dB` .. `+24.0 dB`) applicati in tempo reale.
+   * **Misuratore EBU R128 (LUFS / True Peak)** in sola lettura da `ffmpeg` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold).
    * Invio manuale e sincronizzazione automatica dei titoli da **Strawberry** via D-Bus MPRIS (`org.mpris.MediaPlayer2.strawberry`).
    * Registrazione locale simultanea su file (con rotazione automatica `_partN` in caso di riconnessione su flussi con header).
    * Configurazione completa server **Icecast** (`SOURCE` HTTP/1.0) e **Shoutcast**.
@@ -69,7 +66,7 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 6. **JACK & Ascolto Locale (32-bit Float)**:
    * Selettore backend tra **NetBSD Kernel `audio(4)`/`pad(4)` [16-bit `s16le`]** e **JACK Audio Server [32-bit Float `f32le`]**.
    * Avvio, arresto e ispezione (`jack_lsp -c`) del demone `jackd` con driver **`sun`** (scheda audio NetBSD per ascolto locale + broadcast) o **`dummy`** (regia silenziosa).
-   * **Router Audio automatico**: collega le porte di uscita di Strawberry/GStreamer contemporaneamente a `SonoBeam_Capture` (32-bit float -> DSP 64-bit) e a `system:playback` (casse/cuffie locali).
+   * **Router Audio automatico**: collega le porte di uscita di Strawberry/GStreamer contemporaneamente a `SonoBeam_Capture` (32-bit float -> `ffmpeg` bit-transparent) e a `system:playback` (casse/cuffie locali).
 7. **Salvataggio & Diagnostica**:
    * Salvataggio/ripristino di `sonobeam.conf` e `.bak`, gestione preset in `presets.d/` e snapshot live del kernel (`audioctl -a`).
 
@@ -80,9 +77,9 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 1. Apri la scheda **JACK & Ascolto Locale** in `SonoBeam_gui.py`.
 2. Seleziona il backend **JACK Audio Server [32-bit Float f32le]**.
 3. Lascia il driver su **`sun`** (con il tuo device audio, es. `/dev/audio`), spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**, e clicca su **Avvia Server JACK**.
-4. In **Strawberry**, vai su *Impostazioni → Backend → Dispositivo di uscita* e scegli **JACK Audio Connection Kit**.
+4. In **Strawberry**, vai su *Impostazioni → Backend → Dispositivo di uscita* e scegli **JACK Audio Connection Kit** (consigliato tenere attivo EBU R128 in Strawberry per livellare i volumi a monte).
 5. Avvia la riproduzione in Strawberry e clicca su **AVVIA STREAM** in SonoBeam:
-   * L'audio viaggia a **32-bit float** fino a SonoBeam, viene elaborato a **64-bit** e inviato all'encoder senza troncamenti a 16 bit.
+   * L'audio viaggia a **32-bit float** direttamente dentro `ffmpeg` senza passare per Python e senza troncamenti a 16 bit.
    * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali tramite `system:playback`.
 
 ---
@@ -114,8 +111,8 @@ python3 Sonobeam.py --backend netbsd --dev /dev/pad0 --rate 48000 --codec opus -
 | `--host <ip>` / `--port <n>` | Indirizzo e porta del server |
 | `--mount <path>` | Mountpoint Icecast (es. `/live.opus`) |
 | `--dev <device>` | Dispositivo audio NetBSD (es. `/dev/audio`, `/dev/pad0`) |
+| `--blk-ms <ms>` | Dimensione blocco buffer kernel NetBSD (`record.blk_ms`) in ms |
 | `--codec {opus,vorbis,aac,mp3,flac,wav}` | Codec audio in uscita |
 | `--bitrate <kbps>` | Bitrate target in kbps |
-| `--gain-in <dB>` / `--gain-out <dB>` | Guadagno digitale in ingresso e uscita |
 | `--record <file>` | Salva una copia locale dello stream codificato |
 | `--title "<Artista - Brano>"` | Imposta il titolo iniziale dello stream |

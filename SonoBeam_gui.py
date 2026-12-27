@@ -32,10 +32,7 @@ from Sonobeam import (
     ServerConfig,
     VuMeterState,
     adapt_codec_to_tier,
-    apply_gain_f32,
-    apply_gain_pcm16,
-    build_ffmpeg_encoder,
-    build_jack_capture,
+    build_ffmpeg_pipeline,
     configure_netbsd_audio,
     detect_ffmpeg_encoders,
     detect_ffmpeg_jack_input,
@@ -44,6 +41,7 @@ from Sonobeam import (
     is_jack_running,
     is_pad_loopback_active,
     load_full_config,
+    parse_ebur128_stderr_line,
     read_jack_status,
     read_netbsd_audio_status,
     remove_if_exists,
@@ -54,8 +52,6 @@ from Sonobeam import (
     start_jack_server,
     stop_jack_server,
     sync_jack_routing,
-    update_vu_meter,
-    update_vu_meter_f32,
 )
 
 DETTAGLI_TECNICI = {
@@ -188,7 +184,7 @@ class VuMeterCanvas(tk.Canvas):
             hold_x = int(round(hold_norm * (self.bar_w - 2)))
             self.create_line(hold_x, 1, hold_x, self.bar_h - 1, fill="#ffffff", width=2)
 
-        txt = f"{self.label}: RMS {rms_db:5.1f} dB | PK {peak_hold_db:5.1f} dB"
+        txt = f"{self.label}: M {rms_db:5.1f} LUFS | TPK {peak_hold_db:5.1f} dBTP"
         self.create_text(
             8,
             self.bar_h // 2,
@@ -225,8 +221,6 @@ class SonoBeamTkApp:
         self.connected_flag = False
         self.pending_title: str | None = None
         self.active_sender: BroadcastSender | None = None
-        self.live_gain_in: float = 0.0
-        self.live_gain_out: float = 0.0
         self.live_auto_dbus: bool = True
 
         # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
@@ -310,9 +304,7 @@ class SonoBeamTkApp:
         self.var_srv_genre = tk.StringVar(value="Live")
         self.var_srv_url = tk.StringVar(value="https://netbsd.org")
 
-        # Guadagni, Metadati e Registrazione
-        self.var_gain_in = tk.DoubleVar(value=0.0)
-        self.var_gain_out = tk.DoubleVar(value=0.0)
+        # Metadati e Registrazione (Zero-PCM Bit-Transparent)
         self.var_title = tk.StringVar(value="Artista - Titolo Brano")
         self.var_auto_dbus = tk.BooleanVar(value=True)
         self.var_record = tk.BooleanVar(value=False)
@@ -394,25 +386,23 @@ class SonoBeamTkApp:
         top_split = ttk.Frame(tab_main)
         top_split.pack(fill="x", padx=10, pady=5)
 
-        vu_frame = ttk.LabelFrame(top_split, text="VU Meter Digitale (dBFS) & Guadagni")
+        vu_frame = ttk.LabelFrame(top_split, text="Misuratore EBU R128 (LUFS / True Peak) — Percorso Bit-Transparent")
         vu_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
 
-        self.vu_left = VuMeterCanvas(vu_frame, "L", width=470, height=20)
-        self.vu_left.pack(padx=8, pady=(6, 3))
-        self.vu_right = VuMeterCanvas(vu_frame, "R", width=470, height=20)
+        self.vu_left = VuMeterCanvas(vu_frame, "L", width=470, height=22)
+        self.vu_left.pack(padx=8, pady=(8, 4))
+        self.vu_right = VuMeterCanvas(vu_frame, "R", width=470, height=22)
         self.vu_right.pack(padx=8, pady=(0, 6))
 
-        f_gains = ttk.Frame(vu_frame)
-        f_gains.pack(fill="x", padx=8, pady=(2, 6))
-        ttk.Label(f_gains, text="Gain Input (dB):", width=16).grid(row=0, column=0, sticky="w")
-        tk.Scale(f_gains, from_=-24.0, to=24.0, resolution=0.5, orient="horizontal", variable=self.var_gain_in, length=270).grid(row=0, column=1, padx=4)
-        self.lbl_gain_in = ttk.Label(f_gains, text="+0.0 dB", width=9)
-        self.lbl_gain_in.grid(row=0, column=2)
-
-        ttk.Label(f_gains, text="Gain Output (dB):", width=16).grid(row=1, column=0, sticky="w")
-        tk.Scale(f_gains, from_=-24.0, to=24.0, resolution=0.5, orient="horizontal", variable=self.var_gain_out, length=270).grid(row=1, column=1, padx=4)
-        self.lbl_gain_out = ttk.Label(f_gains, text="+0.0 dB", width=9)
-        self.lbl_gain_out.grid(row=1, column=2)
+        f_lufs = ttk.Frame(vu_frame)
+        f_lufs.pack(fill="x", padx=8, pady=(2, 8))
+        self.lbl_ebur128 = tk.Label(
+            f_lufs,
+            text="EBU R128 (ffmpeg): Momentary -70.0 LUFS | Integrated -70.0 LUFS | Zero-PCM Passthrough",
+            font=("Arial", 8, "bold"),
+            fg="#0055aa",
+        )
+        self.lbl_ebur128.pack(anchor="w")
 
         meta_frame = ttk.LabelFrame(top_split, text="Metadati Live (D-Bus Strawberry & ICY) & Registrazione")
         meta_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
@@ -1354,12 +1344,8 @@ class SonoBeamTkApp:
             "mp3": mp3_br,
         }
         cut_val = _safe_float(self.var_res_cutoff.get(), 0.0, 0.0, 0.99)
-        g_in = _safe_float(self.var_gain_in.get(), 0.0, -24.0, 24.0)
-        g_out = _safe_float(self.var_gain_out.get(), 0.0, -24.0, 24.0)
         auto_dbus = bool(self.var_auto_dbus.get())
         with self.state_lock:
-            self.live_gain_in = g_in
-            self.live_gain_out = g_out
             self.live_auto_dbus = auto_dbus
 
         return BroadcastConfig(
@@ -1411,8 +1397,6 @@ class SonoBeamTkApp:
             jack_local_monitor=bool(self.var_jack_local_mon.get()),
             jack_monitor_target=self.var_jack_mon_target.get().strip() or "system:playback",
             active_tx_tier=self.var_active_tier.get(),
-            input_gain_db=g_in,
-            output_gain_db=g_out,
             auto_dbus=auto_dbus,
             record_local=bool(self.var_record.get()),
             record_path=self.var_rec_path.get().strip() or "broadcast_netbsd.opus",
@@ -1469,8 +1453,6 @@ class SonoBeamTkApp:
             self.var_jack_src_pattern.set(cfg.jack_source_pattern)
             self.var_jack_local_mon.set(cfg.jack_local_monitor)
             self.var_jack_mon_target.set(cfg.jack_monitor_target)
-            self.var_gain_in.set(cfg.input_gain_db)
-            self.var_gain_out.set(cfg.output_gain_db)
             self.var_auto_dbus.set(cfg.auto_dbus)
             self.var_record.set(cfg.record_local)
             self.var_rec_path.set(cfg.record_path)
@@ -1618,69 +1600,31 @@ class SonoBeamTkApp:
                 return None
 
         use_jack = (cfg.capture_backend.lower() == "jack")
-        raw_fmt = "f32le" if use_jack else "s16le"
-        bytes_per_sample = 4 if use_jack else 2
-
         connected = sender.ensure_connected(force=True)
         rec_part = 0
         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
-        enc_proc = build_ffmpeg_encoder(srv, cfg, input_fmt=raw_fmt)
+        enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
+        if use_jack and enc_proc is not None:
+            time.sleep(0.15)
+            sync_jack_routing(cfg)
 
-        audio_fd = None
-        jack_cap_proc = None
-        jack_fd = None
-
-        if use_jack:
-            jack_cap_proc = build_jack_capture(cfg)
-            if jack_cap_proc is not None and jack_cap_proc.stdout is not None:
-                jack_fd = jack_cap_proc.stdout.fileno()
-                time.sleep(0.15)
-                sync_jack_routing(cfg)
-                src_tag = " [JACK 32-bit]"
-            else:
-                src_tag = " [TEST 440Hz f32]"
-        else:
-            configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
-            try:
-                audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
-            except OSError:
-                audio_fd = None
-            src_tag = " [TEST 440Hz]" if audio_fd is None else ""
-
-        frames_per_block = 1024
-        block_bytes = frames_per_block * cfg.channels * bytes_per_sample
-        fps = max(1, cfg.sample_rate // frames_per_block)
         local_vu = VuMeterState()
-        phase = 0.0
-        pcm_buffer = bytearray()
         q_bytes = 0
+        stderr_buf = ""
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
         last_dbus_track = ""
         last_jack_route = time.monotonic()
-        block_duration = frames_per_block / max(1, cfg.sample_rate)
-        next_tone_tick = time.monotonic()
 
         try:
             while not stop_ev.is_set():
                 now = time.monotonic()
                 if use_jack and (now - last_jack_route >= 2.0):
                     last_jack_route = now
-                    if jack_cap_proc is None or jack_cap_proc.poll() is not None:
-                        jack_cap_proc = build_jack_capture(cfg)
-                        if jack_cap_proc is not None and jack_cap_proc.stdout is not None:
-                            jack_fd = jack_cap_proc.stdout.fileno()
-                            src_tag = " [JACK 32-bit]"
-                        else:
-                            jack_fd = None
-                            src_tag = " [TEST 440Hz f32]"
-                    if jack_fd is not None:
-                        sync_jack_routing(cfg)
+                    sync_jack_routing(cfg)
 
                 if sender.consume_encoder_restart() and enc_proc is not None:
                     try:
-                        if enc_proc.stdin:
-                            enc_proc.stdin.close()
                         enc_proc.terminate()
                         enc_proc.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
@@ -1688,6 +1632,7 @@ class SonoBeamTkApp:
                     except OSError:
                         pass
                     enc_proc = None
+                    stderr_buf = ""
 
                     if rec_fp is not None:
                         try:
@@ -1698,11 +1643,13 @@ class SonoBeamTkApp:
                         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
                 if enc_proc is None or enc_proc.poll() is not None:
-                    enc_proc = build_ffmpeg_encoder(srv, cfg, input_fmt=raw_fmt)
+                    enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
+                    stderr_buf = ""
+                    if use_jack and enc_proc is not None:
+                        time.sleep(0.15)
+                        sync_jack_routing(cfg)
 
                 with self.state_lock:
-                    g_in = self.live_gain_in
-                    g_out = self.live_gain_out
                     auto_dbus = self.live_auto_dbus
 
                 can_poll_dbus = False
@@ -1739,94 +1686,46 @@ class SonoBeamTkApp:
                 if title_to_push and sender.is_connected():
                     sender.update_song_title(title_to_push)
 
-                active_fd = jack_fd if use_jack else audio_fd
-                if active_fd is not None:
-                    try:
-                        chunk = os.read(active_fd, block_bytes)
-                        if chunk:
-                            pcm_buffer.extend(chunk)
-                        elif use_jack:
-                            jack_fd = None
-                            src_tag = " [TEST 440Hz f32]"
-                    except BlockingIOError:
-                        pass
-                    except OSError:
-                        if use_jack:
-                            jack_fd = None
-                            src_tag = " [TEST 440Hz f32]"
-                        else:
-                            try:
-                                os.close(audio_fd)
-                            except OSError:
-                                pass
-                            audio_fd = None
-                            src_tag = " [TEST 440Hz]"
-                        next_tone_tick = time.monotonic()
+                watch_fds = []
+                if enc_proc is not None:
+                    if enc_proc.stdout is not None:
+                        watch_fds.append(enc_proc.stdout)
+                    if enc_proc.stderr is not None:
+                        watch_fds.append(enc_proc.stderr)
 
-                if len(pcm_buffer) >= block_bytes:
-                    pcm = bytes(pcm_buffer[:block_bytes])
-                    del pcm_buffer[:block_bytes]
-                elif active_fd is None:
-                    buf = []
-                    for _ in range(frames_per_block):
-                        s_val = 0.063 * math.sin(phase)
-                        val = s_val if use_jack else int(round(s_val * 32767.0))
-                        phase += 2.0 * math.pi * 440.0 / cfg.sample_rate
-                        if phase >= 2.0 * math.pi:
-                            phase -= 2.0 * math.pi
-                        for _ in range(cfg.channels):
-                            buf.append(val)
-                    pack_code = "f" if use_jack else "h"
-                    pcm = struct.pack(f"<{len(buf)}{pack_code}", *buf)
-                    next_tone_tick += block_duration
-                    sleep_for = next_tone_tick - time.monotonic()
-                    if sleep_for > 0:
-                        time.sleep(sleep_for)
-                else:
-                    time.sleep(0.005)
-                    continue
+                if watch_fds:
+                    rlist, _, _ = select.select(watch_fds, [], [], 0.05)
+                    if enc_proc.stderr in rlist:
+                        try:
+                            err_raw = os.read(enc_proc.stderr.fileno(), 8192)
+                            if err_raw:
+                                stderr_buf += err_raw.decode("utf-8", errors="ignore")
+                                lines = re.split(r"[\r\n]+", stderr_buf)
+                                stderr_buf = lines[-1]
+                                for ln in lines[:-1]:
+                                    parse_ebur128_stderr_line(local_vu, ln)
+                        except (BlockingIOError, OSError):
+                            pass
 
-                if use_jack:
-                    pcm = apply_gain_f32(pcm, g_in)
-                    pcm = apply_gain_f32(pcm, g_out)
-                    update_vu_meter_f32(local_vu, pcm, cfg.channels, fps)
-                else:
-                    pcm = apply_gain_pcm16(pcm, g_in)
-                    pcm = apply_gain_pcm16(pcm, g_out)
-                    update_vu_meter(local_vu, pcm, cfg.channels, fps)
-
-                if enc_proc and enc_proc.stdin and enc_proc.stdout:
-                    try:
-                        _, wlist, _ = select.select([], [enc_proc.stdin], [], 0.05)
-                        if wlist:
-                            enc_proc.stdin.write(pcm)
-                            enc_proc.stdin.flush()
+                    if enc_proc.stdout in rlist:
                         while True:
                             if sender.is_encoder_restart_pending():
-                                break
-                            rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                            if not rlist:
                                 break
                             try:
                                 encoded = os.read(enc_proc.stdout.fileno(), 16384)
                             except BlockingIOError:
                                 break
+                            except OSError:
+                                encoded = b""
                             if not encoded:
                                 break
-
                             if sender.is_encoder_restart_pending():
                                 break
                             if rec_fp:
                                 rec_fp.write(encoded)
                             connected, q_bytes = sender.send_buffered(encoded)
-
-                    except OSError:
-
-                        try:
-                            enc_proc.terminate()
-                        except OSError:
-                            pass
-                        enc_proc = None
+                else:
+                    time.sleep(0.05)
 
                 connected = sender.is_connected()
                 with self.state_lock:
@@ -1834,6 +1733,8 @@ class SonoBeamTkApp:
                     self.vu.peak_db = list(local_vu.peak_db)
                     self.vu.peak_hold_db = list(local_vu.peak_hold_db)
                     self.vu.hold_until = list(local_vu.hold_until)
+                    self.vu.momentary_lufs = local_vu.momentary_lufs
+                    self.vu.integrated_lufs = local_vu.integrated_lufs
                     self.connected_flag = connected
                     buf_info = f" [Buf {q_bytes // 1024}KB]" if q_bytes > 0 else ""
                     rec_info = f" [REC part {rec_part}]" if (rec_fp is not None and rec_part > 0) else ""
@@ -1844,24 +1745,8 @@ class SonoBeamTkApp:
                     )
 
         finally:
-            if jack_cap_proc is not None:
-                try:
-                    jack_cap_proc.terminate()
-                    jack_cap_proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    jack_cap_proc.kill()
-                except OSError:
-                    pass
-            if audio_fd is not None:
-                try:
-                    os.close(audio_fd)
-                except OSError:
-                    pass
-
             if enc_proc:
                 try:
-                    if enc_proc.stdin:
-                        enc_proc.stdin.close()
                     enc_proc.terminate()
                     enc_proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -1882,23 +1767,23 @@ class SonoBeamTkApp:
             sender.close()
 
     def _poll_ui(self):
-        g_in = float(self.var_gain_in.get())
-        g_out = float(self.var_gain_out.get())
         auto_dbus = bool(self.var_auto_dbus.get())
-        self.lbl_gain_in.configure(text=f"{g_in:+.1f} dB")
-        self.lbl_gain_out.configure(text=f"{g_out:+.1f} dB")
 
         with self.state_lock:
-            self.live_gain_in = g_in
-            self.live_gain_out = g_out
             self.live_auto_dbus = auto_dbus
             rms_l, rms_r = self.vu.rms_db[0], self.vu.rms_db[1]
             pk_l, pk_r = self.vu.peak_hold_db[0], self.vu.peak_hold_db[1]
+            m_lufs = self.vu.momentary_lufs
+            i_lufs = self.vu.integrated_lufs
             st_txt = self.status_text
             conn = self.connected_flag
 
         self.vu_left.draw(rms_l, pk_l)
         self.vu_right.draw(rms_r, pk_r)
+        if hasattr(self, "lbl_ebur128"):
+            self.lbl_ebur128.configure(
+                text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | Zero-PCM Passthrough"
+            )
         self.lbl_status.configure(
             text=f"Stato: {st_txt}",
             fg="#007700" if conn else "#885500",

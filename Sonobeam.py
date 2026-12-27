@@ -150,8 +150,6 @@ class BroadcastConfig:
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
     stereo_mode: str = "joint_stereo"
-    input_gain_db: float = 0.0
-    output_gain_db: float = 0.0
     auto_dbus: bool = True
     record_local: bool = False
     record_path: str = "broadcast_netbsd.opus"
@@ -163,6 +161,8 @@ class VuMeterState:
     peak_db: List[float] = field(default_factory=lambda: [-96.0, -96.0])
     peak_hold_db: List[float] = field(default_factory=lambda: [-96.0, -96.0])
     hold_until: List[float] = field(default_factory=lambda: [0.0, 0.0])
+    momentary_lufs: float = -70.0
+    integrated_lufs: float = -70.0
 
 CONTENT_TYPES: Dict[str, str] = {
     "aac": "audio/aacp",
@@ -211,102 +211,51 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
 
     return out_rate, out_ch, bitrate
 
-def db_to_linear(db: float) -> float:
-    return 10.0 ** (db / 20.0)
+_EBUR128_LINE_RE = re.compile(
+    r"M:\s*([+-]?\d+(?:\.\d+)?|-inf).*?"
+    r"I:\s*([+-]?\d+(?:\.\d+)?|-inf)\s*LUFS.*?"
+    r"FTPK:\s*([+-]?\d+(?:\.\d+)?|-inf)(?:\s+([+-]?\d+(?:\.\d+)?|-inf))?",
+    re.IGNORECASE,
+)
 
 
-def linear_to_db(amp: float) -> float:
-    if amp <= 1e-7:
-        return -96.0
-    val = 20.0 * math.log10(amp)
-    return max(-96.0, val)
+def parse_ebur128_stderr_line(vu: VuMeterState, line: str) -> bool:
+    """
+    Aggiorna VuMeterState leggendo il misuratore nativo ebur128=peak=true di ffmpeg
+    su stderr senza mai toccare i campioni del flusso audio.
+    """
+    m = _EBUR128_LINE_RE.search(line)
+    if not m:
+        return False
 
+    def _to_db(tok: str, floor: float) -> float:
+        if tok.lower() == "-inf":
+            return floor
+        try:
+            return max(floor, min(6.0, float(tok)))
+        except ValueError:
+            return floor
 
-def apply_gain_pcm16(pcm_bytes: bytes, gain_db: float) -> bytes:
-    if abs(gain_db) < 1e-6:
-        return pcm_bytes
-    gain = db_to_linear(gain_db)
-    count = len(pcm_bytes) // 2
-    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
-    out = []
-    for s in samples:
-        scaled = s * gain
-        if scaled > 32767.0:
-            scaled = 32767.0
-        elif scaled < -32768.0:
-            scaled = -32768.0
-        out.append(int(round(scaled)))
-    return struct.pack(f"<{count}h", *out)
-
-
-def update_vu_meter(vu: VuMeterState, pcm_bytes: bytes, channels: int, fps: int = 0):
-    count = len(pcm_bytes) // 2
-    frames = count // max(1, channels)
-    if frames <= 0:
-        return
-    samples = struct.unpack(f"<{frames * channels}h", pcm_bytes[: frames * channels * 2])
+    m_lufs = _to_db(m.group(1), -70.0)
+    i_lufs = _to_db(m.group(2), -70.0)
+    pk_l = _to_db(m.group(3), -96.0)
+    pk_r = _to_db(m.group(4), -96.0) if m.group(4) else pk_l
 
     now = time.monotonic()
-    for ch in range(min(channels, 2)):
-        ch_samples = [samples[f * channels + ch] / 32768.0 for f in range(frames)]
-        rms_lin = math.sqrt(sum(x * x for x in ch_samples) / frames)
-        peak_lin = max(abs(x) for x in ch_samples)
+    vu.momentary_lufs = m_lufs
+    vu.integrated_lufs = i_lufs
+    vu.rms_db[0] = m_lufs
+    vu.rms_db[1] = m_lufs
+    vu.peak_db[0] = pk_l
+    vu.peak_db[1] = pk_r
 
-        vu.rms_db[ch] = linear_to_db(rms_lin)
-        vu.peak_db[ch] = linear_to_db(peak_lin)
-
-        decay_step = 12.0 / max(1, fps) if fps > 0 else 0.25
-        if vu.peak_db[ch] >= vu.peak_hold_db[ch] or now >= vu.hold_until[ch]:
-            vu.peak_hold_db[ch] = vu.peak_db[ch]
+    for ch, pk in enumerate((pk_l, pk_r)):
+        if pk >= vu.peak_hold_db[ch] or now >= vu.hold_until[ch]:
+            vu.peak_hold_db[ch] = pk
             vu.hold_until[ch] = now + 2.0
         else:
-            vu.peak_hold_db[ch] = max(vu.peak_db[ch], vu.peak_hold_db[ch] - decay_step)
-
-
-def apply_gain_f32(pcm_bytes: bytes, gain_db: float) -> bytes:
-    """Applica il guadagno in virgola mobile a 64-bit su campioni 32-bit float (f32le)."""
-    if abs(gain_db) < 1e-6:
-        return pcm_bytes
-    gain = db_to_linear(gain_db)
-    count = len(pcm_bytes) // 4
-    if count <= 0:
-        return pcm_bytes
-    samples = struct.unpack(f"<{count}f", pcm_bytes[: count * 4])
-    out = []
-    for s in samples:
-        scaled = s * gain
-        if scaled > 1.0:
-            scaled = 1.0
-        elif scaled < -1.0:
-            scaled = -1.0
-        out.append(scaled)
-    return struct.pack(f"<{count}f", *out)
-
-
-def update_vu_meter_f32(vu: VuMeterState, pcm_bytes: bytes, channels: int, fps: int = 0):
-    """Calcola RMS e Peak Hold in virgola mobile a 64-bit su campioni 32-bit float (f32le)."""
-    count = len(pcm_bytes) // 4
-    frames = count // max(1, channels)
-    if frames <= 0:
-        return
-    samples = struct.unpack(f"<{frames * channels}f", pcm_bytes[: frames * channels * 4])
-
-    now = time.monotonic()
-    for ch in range(min(channels, 2)):
-        ch_samples = [float(samples[f * channels + ch]) for f in range(frames)]
-        rms_lin = math.sqrt(sum(x * x for x in ch_samples) / frames)
-        peak_lin = max(abs(x) for x in ch_samples)
-
-        vu.rms_db[ch] = linear_to_db(rms_lin)
-        vu.peak_db[ch] = linear_to_db(peak_lin)
-
-        decay_step = 12.0 / max(1, fps) if fps > 0 else 0.25
-        if vu.peak_db[ch] >= vu.peak_hold_db[ch] or now >= vu.hold_until[ch]:
-            vu.peak_hold_db[ch] = vu.peak_db[ch]
-            vu.hold_until[ch] = now + 2.0
-        else:
-            vu.peak_hold_db[ch] = max(vu.peak_db[ch], vu.peak_hold_db[ch] - decay_step)
-
+            vu.peak_hold_db[ch] = max(pk, vu.peak_hold_db[ch] - 0.35)
+    return True
 
 def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
 
@@ -628,48 +577,8 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
     return cap_links, mon_links
 
 
-def build_jack_capture(cfg: BroadcastConfig) -> Optional[subprocess.Popen]:
-    """Avvia un client JACK tramite ffmpeg che cattura PCM grezzo a 32-bit float (f32le)."""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin or not is_jack_running():
-        return None
-    client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
-    ch = max(1, min(2, int(cfg.channels)))
-    cmd = [
-        ffmpeg_bin,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "jack",
-        "-ac",
-        str(ch),
-        "-i",
-        client_name,
-        "-f",
-        "f32le",
-        "-acodec",
-        "pcm_f32le",
-        "-ac",
-        str(ch),
-        "pipe:1",
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
-        if proc.stdout is not None:
-            os.set_blocking(proc.stdout.fileno(), False)
-        return proc
-    except OSError:
-        return None
-
-
 def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
+
 
     """Restituisce il riepilogo dettagliato della qualità per il codec attivo."""
     c = cfg.codec.lower()
@@ -702,24 +611,75 @@ def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
     return f"{cfg.bitrate_kbps} kbps"
 
 
-def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig, input_fmt: str = "s16le") -> Optional[subprocess.Popen]:
-    """Avvia ffmpeg applicando pipeline DSP (soxr/dither) e opzioni specifiche del codec."""
+def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Optional[subprocess.Popen], str]:
+    """
+    Avvia un singolo processo ffmpeg che cattura direttamente dalla sorgente in C:
+    - Modalità JACK: ingresso nativo -f jack (32-bit float)
+    - Modalità NetBSD: ingresso diretto -f s16le dal device (/dev/audio o /dev/pad0),
+      con fallback automatico su sorgente sintetica lavfi sine=440Hz se il device non è apribile.
+    Sdoppia internamente con asplit: [out] va intatto all'encoder, [mon] alimenta ebur128=peak=true su stderr.
+    Restituisce (processo_ffmpeg, etichetta_sorgente).
+    """
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
-        return None
+        return None, " [FFMPEG ASSENTE]"
 
     codec = cfg.codec.lower()
-    in_rate = cfg.sample_rate
-    in_ch = cfg.channels
+    in_rate = int(cfg.sample_rate)
+    in_ch = max(1, min(2, int(cfg.channels)))
     out_rate, out_ch, _ = effective_output_params(cfg)
-    raw_in_fmt = "f32le" if input_fmt == "f32le" else "s16le"
+    use_jack = (cfg.capture_backend.lower() == "jack")
 
-    # Costruzione catena filtri DSP (equivalente stream.properties / SPA di Aggro)
-    af_filters: List[str] = []
+    cmd: List[str] = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "info",
+    ]
+
+    src_tag = ""
+    if use_jack:
+        if is_jack_running():
+            client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
+            cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
+            src_tag = " [JACK 32-bit]"
+        else:
+            cl_layout = "mono" if in_ch == 1 else "stereo"
+            cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
+            src_tag = " [TEST 440Hz f32]"
+    else:
+        configure_netbsd_audio(cfg.audio_dev, in_rate, in_ch, blk_ms=cfg.kernel_blk_ms)
+        can_open_dev = False
+        try:
+            test_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
+            os.close(test_fd)
+            can_open_dev = True
+        except OSError:
+            can_open_dev = False
+
+        if can_open_dev:
+            cmd += [
+                "-f",
+                "s16le",
+                "-ar",
+                str(in_rate),
+                "-ac",
+                str(in_ch),
+                "-i",
+                cfg.audio_dev,
+            ]
+        else:
+            cl_layout = "mono" if in_ch == 1 else "stereo"
+            cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
+            src_tag = " [TEST 440Hz]"
+
+    # Costruzione ramo di uscita bit-transparent + misuratore EBU R128 parallelo
     needs_resample = (in_rate != out_rate) or (not cfg.resample_disable)
     is_lossless = codec in ("flac", "wav")
     has_dither = (cfg.dither_method != "none") and is_lossless
 
+    out_chain: List[str] = []
     if needs_resample or has_dither:
         aresample_opts = [f"out_sample_rate={out_rate}", "resampler=soxr"]
         if needs_resample:
@@ -737,26 +697,20 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig, input_fmt: str
             target_fmt = "s32" if (codec == "wav" and cfg.wav_sample_fmt in ("pcm_s24le", "pcm_f32le")) else "s16"
             aresample_opts.append(f"out_sample_fmt={target_fmt}")
             aresample_opts.append(f"dither_method={cfg.dither_method}")
-        af_filters.append("aresample=" + ":".join(aresample_opts))
+        out_chain.append("aresample=" + ":".join(aresample_opts))
 
-    cmd = [
-        ffmpeg_bin,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        raw_in_fmt,
-        "-ar",
-        str(in_rate),
-        "-ac",
-        str(in_ch),
-        "-i",
-        "pipe:0",
-    ]
+        out_branch = f"[aout]{','.join(out_chain)}[enc]" if out_chain else "[aout]anull[enc]"
+    filter_complex = (
+        f"[0:a]asplit=2[aout][amon];"
+        f"{out_branch};"
+        f"[amon]ebur128=peak=true,anullsink"
+    )
 
-    if af_filters:
-        cmd += ["-af", ",".join(af_filters)]
     cmd += [
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[enc]",
         "-ar",
         str(out_rate),
         "-ac",
@@ -863,17 +817,18 @@ def build_ffmpeg_encoder(srv: ServerConfig, cfg: BroadcastConfig, input_fmt: str
     try:
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=0,
         )
         if proc.stdout is not None:
             os.set_blocking(proc.stdout.fileno(), False)
-        return proc
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+        return proc, src_tag
     except OSError:
-        return None
-
+        return None, src_tag
 
 class BroadcastSender:
     """
@@ -1440,10 +1395,9 @@ def main():
     )
     parser.add_argument("--bitrate", type=int, default=None)
     parser.add_argument("--blk-ms", type=int, default=None)
-    parser.add_argument("--gain-in", type=float, default=None)
-    parser.add_argument("--gain-out", type=float, default=None)
     parser.add_argument("--record", default=None)
     parser.add_argument("--title", default=None)
+
     args = parser.parse_args()
 
     if args.config and args.config != CONFIG_PATH:
@@ -1511,11 +1465,8 @@ def main():
     srv.quality.shoutcast_bitrate_kbps = sync_br
     if args.blk_ms is not None:
         cfg.kernel_blk_ms = args.blk_ms
-    if args.gain_in is not None:
-        cfg.input_gain_db = args.gain_in
-    if args.gain_out is not None:
-        cfg.output_gain_db = args.gain_out
     if args.codec is not None:
+
         ext_map = {"opus": ".opus", "vorbis": ".ogg", "aac": ".aac", "mp3": ".mp3", "flac": ".flac", "wav": ".wav"}
         ext = ext_map.get(cfg.codec.lower(), ".opus")
         if args.mount is None and srv.mount.startswith("/live."):
@@ -1546,49 +1497,19 @@ def main():
     connected = sender.ensure_connected(force=True)
 
     use_jack = (cfg.capture_backend.lower() == "jack")
-    raw_fmt = "f32le" if use_jack else "s16le"
-    bytes_per_sample = 4 if use_jack else 2
-
     rec_part = 0
     rec_fp = _open_rec_segment(cfg.record_path, rec_part)
-    enc_proc = build_ffmpeg_encoder(srv, cfg, input_fmt=raw_fmt)
+    enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
+    if use_jack and enc_proc is not None:
+        time.sleep(0.15)
+        sync_jack_routing(cfg)
 
-    audio_fd = None
-    jack_cap_proc = None
-    jack_fd = None
-    if use_jack:
-        jack_cap_proc = build_jack_capture(cfg)
-        if jack_cap_proc is not None and jack_cap_proc.stdout is not None:
-            jack_fd = jack_cap_proc.stdout.fileno()
-            time.sleep(0.15)
-            sync_jack_routing(cfg)
-        else:
-            sys.stderr.write(
-                "[AVVISO] Server JACK non raggiungibile o ffmpeg senza supporto jack: attivo tono 440 Hz (32-bit float).\n"
-            )
-            sys.stderr.flush()
-    else:
-        configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
-        try:
-            audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            audio_fd = None
-            sys.stderr.write(
-                f"[AVVISO] Impossibile aprire {cfg.audio_dev}: attivo tono di test 440 Hz.\n"
-            )
-            sys.stderr.flush()
-
-    frames_per_block = 1024
-    block_bytes = frames_per_block * cfg.channels * bytes_per_sample
-    fps = max(1, cfg.sample_rate // frames_per_block)
     vu = VuMeterState()
-    phase = 0.0
-    pcm_buffer = bytearray()
     q_bytes = 0
-    block_duration = frames_per_block / max(1, cfg.sample_rate)
-    next_tone_tick = time.monotonic()
+    stderr_buf = ""
     last_dbus_poll = 0.0
     last_jack_route = time.monotonic()
+    last_ui_draw = 0.0
 
     try:
         while RUNNING:
@@ -1601,24 +1522,18 @@ def main():
 
             if use_jack and (now - last_jack_route >= 2.0):
                 last_jack_route = now
-                if jack_cap_proc is None or jack_cap_proc.poll() is not None:
-                    jack_cap_proc = build_jack_capture(cfg)
-                    jack_fd = jack_cap_proc.stdout.fileno() if (jack_cap_proc and jack_cap_proc.stdout) else None
-                if jack_fd is not None:
-                    sync_jack_routing(cfg)
+                sync_jack_routing(cfg)
 
             if sender.consume_encoder_restart() and enc_proc is not None:
                 try:
-                    if enc_proc.stdin:
-                        enc_proc.stdin.close()
                     enc_proc.terminate()
                     enc_proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     enc_proc.kill()
                 except OSError:
                     pass
-
                 enc_proc = None
+                stderr_buf = ""
                 if rec_fp is not None:
                     try:
                         rec_fp.close()
@@ -1628,77 +1543,43 @@ def main():
                     rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
             if enc_proc is None or enc_proc.poll() is not None:
-                enc_proc = build_ffmpeg_encoder(srv, cfg, input_fmt=raw_fmt)
+                enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
+                stderr_buf = ""
+                if use_jack and enc_proc is not None:
+                    time.sleep(0.15)
+                    sync_jack_routing(cfg)
 
-            active_fd = jack_fd if use_jack else audio_fd
-            if active_fd is not None:
-                try:
-                    chunk = os.read(active_fd, block_bytes)
-                    if chunk:
-                        pcm_buffer.extend(chunk)
-                    elif use_jack:
-                        jack_fd = None
-                except BlockingIOError:
-                    pass
-                except OSError:
-                    if use_jack:
-                        jack_fd = None
-                    else:
-                        try:
-                            os.close(audio_fd)
-                        except OSError:
-                            pass
-                        audio_fd = None
-                    next_tone_tick = time.monotonic()
+            watch_fds = []
+            if enc_proc is not None:
+                if enc_proc.stdout is not None:
+                    watch_fds.append(enc_proc.stdout)
+                if enc_proc.stderr is not None:
+                    watch_fds.append(enc_proc.stderr)
 
-            if len(pcm_buffer) >= block_bytes:
-                pcm = bytes(pcm_buffer[:block_bytes])
-                del pcm_buffer[:block_bytes]
-            elif active_fd is None:
-                buf = []
-                for _ in range(frames_per_block):
-                    s_val = 0.063 * math.sin(phase)
-                    val = s_val if use_jack else int(round(s_val * 32767.0))
-                    phase += 2.0 * math.pi * 440.0 / cfg.sample_rate
-                    if phase >= 2.0 * math.pi:
-                        phase -= 2.0 * math.pi
-                    for _ in range(cfg.channels):
-                        buf.append(val)
-                pack_code = "f" if use_jack else "h"
-                pcm = struct.pack(f"<{len(buf)}{pack_code}", *buf)
-                next_tone_tick += block_duration
-                sleep_for = next_tone_tick - time.monotonic()
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-            else:
-                time.sleep(0.005)
-                continue
+            if watch_fds:
+                rlist, _, _ = select.select(watch_fds, [], [], 0.05)
+                if enc_proc.stderr in rlist:
+                    try:
+                        err_raw = os.read(enc_proc.stderr.fileno(), 8192)
+                        if err_raw:
+                            stderr_buf += err_raw.decode("utf-8", errors="ignore")
+                            lines = re.split(r"[\r\n]+", stderr_buf)
+                            stderr_buf = lines[-1]
+                            for ln in lines[:-1]:
+                                parse_ebur128_stderr_line(vu, ln)
+                    except (BlockingIOError, OSError):
+                        pass
 
-            if use_jack:
-                pcm = apply_gain_f32(pcm, cfg.input_gain_db)
-                pcm = apply_gain_f32(pcm, cfg.output_gain_db)
-                update_vu_meter_f32(vu, pcm, cfg.channels, fps)
-            else:
-                pcm = apply_gain_pcm16(pcm, cfg.input_gain_db)
-                pcm = apply_gain_pcm16(pcm, cfg.output_gain_db)
-                update_vu_meter(vu, pcm, cfg.channels, fps)
-
-            if enc_proc and enc_proc.stdin and enc_proc.stdout:
-                try:
-                    _, wlist, _ = select.select([], [enc_proc.stdin], [], 0.05)
-                    if wlist:
-                        enc_proc.stdin.write(pcm)
-                        enc_proc.stdin.flush()
+                if enc_proc.stdout in rlist:
                     while True:
                         if sender.is_encoder_restart_pending():
-                            break
-                        rlist, _, _ = select.select([enc_proc.stdout], [], [], 0.0)
-                        if not rlist:
                             break
                         try:
                             encoded = os.read(enc_proc.stdout.fileno(), 16384)
                         except BlockingIOError:
                             break
+                        except OSError:
+                            encoded = b""
                         if not encoded:
                             break
                         if sender.is_encoder_restart_pending():
@@ -1706,54 +1587,35 @@ def main():
                         if rec_fp:
                             rec_fp.write(encoded)
                         connected, q_bytes = sender.send_buffered(encoded)
+            else:
+                time.sleep(0.05)
 
-                except OSError:
-
-                    try:
-                        enc_proc.terminate()
-                    except OSError:
-                        pass
-                    enc_proc = None
-
-            sys.stdout.write("\033[H\033[J")
-            sys.stdout.write("=== SonoBeam PYTHON (NetBSD 11.1) ===\n")
-            sys.stdout.write(
-                f"Server : {srv.proto.upper()} {srv.name} — {srv.host}:{srv.port}{srv.mount} "
-                f"({'CONNECTED' if connected else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
-            )
-            sys.stdout.write(f"Detail : {effective_quality_summary(srv, cfg)}\n")
-            sys.stdout.write(f"Gain   : IN {cfg.input_gain_db:+.1f} dB | OUT {cfg.output_gain_db:+.1f} dB\n")
-            sys.stdout.write(f"Title  : {cfg.song_title}\n\n")
-            sys.stdout.write(render_vu_bar("L", vu.rms_db[0], vu.peak_hold_db[0]) + "\n")
-            if cfg.channels >= 2:
-                sys.stdout.write(render_vu_bar("R", vu.rms_db[1], vu.peak_hold_db[1]) + "\n")
-            sys.stdout.write("\nPremi Ctrl+C per fermare.\n")
-            sys.stdout.flush()
+            if now - last_ui_draw >= 0.15:
+                last_ui_draw = now
+                sys.stdout.write("\033[H\033[J")
+                sys.stdout.write("=== SonoBeam PYTHON (NetBSD 11.1 — Zero-PCM Bit-Transparent) ===\n")
+                sys.stdout.write(
+                    f"Server : {srv.proto.upper()} {srv.name} — {srv.host}:{srv.port}{srv.mount} "
+                    f"({'CONNECTED' if connected else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
+                )
+                sys.stdout.write(f"Detail : {effective_quality_summary(srv, cfg)}{src_tag}\n")
+                sys.stdout.write(f"Loudn. : M {vu.momentary_lufs:6.1f} LUFS | I {vu.integrated_lufs:6.1f} LUFS (EBU R128)\n")
+                sys.stdout.write(f"Title  : {cfg.song_title}\n\n")
+                sys.stdout.write(render_vu_bar("L", vu.rms_db[0], vu.peak_hold_db[0]) + "\n")
+                if cfg.channels >= 2:
+                    sys.stdout.write(render_vu_bar("R", vu.rms_db[1], vu.peak_hold_db[1]) + "\n")
+                sys.stdout.write("\nPremi Ctrl+C per fermare.\n")
+                sys.stdout.flush()
     finally:
-        if jack_cap_proc is not None:
-            try:
-                jack_cap_proc.terminate()
-                jack_cap_proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                jack_cap_proc.kill()
-            except OSError:
-                pass
-        if audio_fd is not None:
-            try:
-                os.close(audio_fd)
-            except OSError:
-                pass
-
         if enc_proc:
             try:
-                if enc_proc.stdin:
-                    enc_proc.stdin.close()
                 enc_proc.terminate()
                 enc_proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 enc_proc.kill()
             except OSError:
                 pass
+
 
         if rec_fp:
             try:
