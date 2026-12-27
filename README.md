@@ -1,6 +1,3 @@
-<img width="150" height="150" alt="SonoBeam" src="https://github.com/user-attachments/assets/af81cc5e-2acb-4af2-a070-c5beb0b06fc3" />
-
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
 **SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`) e un'interfaccia grafica a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`):
@@ -46,10 +43,10 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 ## Le 7 Schede dell'Interfaccia Grafica (`SonoBeam_gui.py`)
 
 1. **Broadcast & Server**:
-   * **Misuratore EBU R128 (LUFS / True Peak)** letto da `ffmpeg` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold).
-   * Invio manuale e sincronizzazione automatica dei titoli da **Strawberry** via D-Bus MPRIS (`org.mpris.MediaPlayer2.strawberry`).
+   * **Misuratore EBU R128 (LUFS / True Peak)** letto da `ffmpeg` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold) su ramo parallelo `asplit` senza alterare lo stream in uscita.
+   * Invio manuale (prioritario rispetto al polling D-Bus finché non cambia brano) e sincronizzazione automatica dei titoli da **Strawberry** via D-Bus MPRIS (`org.mpris.MediaPlayer2.strawberry`).
    * Registrazione locale simultanea su file (con rotazione automatica `_partN` in caso di riconnessione su flussi con header).
-   * Configurazione completa server **Icecast** (`SOURCE` HTTP/1.0) e **Shoutcast**.
+   * Configurazione completa server **Icecast** (`SOURCE` HTTP/1.0, tutti i codec) e **Shoutcast** (flussi raw **MP3** e **AAC ADTS**).
 2. **Codec (Ordine Gerarchico)**:
    * **1. Opus** (Priorità massima, nativo 48 kHz, VBR/CBR/Constrained VBR, frame `2.5`–`60` ms, complessità `0`–`10`).
    * **2. Ogg Vorbis** (VBR `Q0`–`Q10`, CBR, ABR).
@@ -58,11 +55,11 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
    * **5. FLAC** (Lossless compresso, livelli `0`–`8`, `44.1`/`48`/`96` kHz).
    * **6. WAV PCM** (`pcm_s16le`, `pcm_s24le`, `pcm_f32le`).
 3. **Preset Streaming (TX)**:
-   * Profili calibrati **96 kbps**, **128 kbps**, **192 kbps** e **320 kbps** dotati di LED di stato/attivazione dedicati e adattamento automatico dei parametri se cambi codec dopo aver selezionato un tier.
+   * Profili calibrati **96 kbps**, **128 kbps**, **192 kbps** e **320 kbps** (256 kbps VBR su Opus, 320 kbps su Vorbis/MP3/AAC) dotati di LED di stato/attivazione dedicati e adattamento automatico dei parametri se cambi codec dopo aver selezionato un tier.
 4. **DSP, Resampler & Dither**:
-   * **Bypass Bit-Perfect** (`resample.disable = true`) quando sample rate di ingresso e uscita coincidono.
-   * **Filtro polifase `libsoxr`**: precisione `16`–`28` bit, risposta di fase (`linear`, `intermediate`, `minimum` per zero pre-ringing) e cutoff roll-off configurabile.
-   * **Dithering** (`none`, `rectangular`, `triangular`, `shibata`, `lipshitz`) attivo sulle uscite lossless FLAC/WAV.
+   * **Bypass Bit-Perfect** (`resample.disable = true`): quando sample rate di ingresso e uscita coincidono, il segnale passa direttamente senza filtri (`anull`).
+   * **Filtro polifase `libsoxr`**: attivo in caso di cambio sample rate o bypass disabilitato; precisione `16`–`28` bit, risposta di fase (`linear`, `intermediate`, `minimum` per zero pre-ringing) e cutoff roll-off configurabile.
+   * **Dithering Bit-Perfect** (`none`, `rectangular`, `triangular`, `shibata`, `lipshitz`): applicato sulle uscite lossless FLAC/WAV interi solo quando avviene un resampling o una riduzione di profondità bit (es. da ingresso JACK 32-bit float a 16/24-bit), restando inattivo su sorgenti 16-bit già conformi.
 5. **Kernel Clock & Loopback (pad)**:
    * Configurazione diretta di `/dev/audio` tramite `audioctl` (`record.rate`, `record.channels`, `record.blk_ms`).
    * Attivazione/disattivazione rapida del profilo loopback virtuale **`pad(4)`** (`/dev/pad0`) per catturare player senza JACK.
@@ -80,7 +77,7 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 1. Apri la scheda **JACK & Ascolto Locale** in `SonoBeam_gui.py`.
 2. Seleziona il backend **JACK Audio Server [32-bit Float f32le]**.
 3. Lascia il driver su **`sun`** (con il tuo device audio, es. `/dev/audio`), spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**, e clicca su **Avvia Server JACK**.
-4. In **Strawberry**, vai su *Impostazioni → Backend → Dispositivo di uscita* e scegli **JACK Audio Connection Kit** (consigliato tenere attivo EBU R128 in Strawberry per livellare i volumi a monte).
+4. In **Strawberry**, vai su *Impostazioni → Backend → Dispositivo di uscita* e scegli **JACK Audio Connection Kit** (lascia disattivati ReplayGain/EBU R128 ed equalizzatore in Strawberry per un percorso **100% bit-transparent** fino all'encoder, oppure abilitali solo se desideri livellare il volume dei brani a monte).
 5. Avvia la riproduzione in Strawberry e clicca su **AVVIA STREAM** in SonoBeam:
    * L'audio viaggia a **32-bit float** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
    * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali tramite `system:playback`.

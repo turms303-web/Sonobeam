@@ -257,6 +257,25 @@ def parse_ebur128_stderr_line(vu: VuMeterState, line: str) -> bool:
             vu.peak_hold_db[ch] = max(pk, vu.peak_hold_db[ch] - 0.35)
     return True
 
+
+_FFMPEG_ERR_RE = re.compile(
+    r"(?:Error|Invalid|No such file|Permission denied|Conversion failed|"
+    r"Unable to|could not|failed|Unknown encoder|Decoder .* not found)",
+    re.IGNORECASE,
+)
+
+
+def extract_ffmpeg_error_line(line: str) -> Optional[str]:
+    """Restituisce la stringa pulita solo se la riga di stderr rappresenta un vero errore."""
+    clean = line.strip()
+    if not clean:
+        return None
+    if clean.startswith(("[Parsed_ebur128", "size=", "frame=", "Output #", "Input #", "Stream #")):
+        return None
+    if _FFMPEG_ERR_RE.search(clean):
+        return clean[:90]
+    return None
+
 def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
 
     width = 36
@@ -354,12 +373,16 @@ def find_ffmpeg_bin() -> Optional[str]:
     return None
 
 
+_ENCODERS_CACHE: Dict[str, Dict[str, bool]] = {}
+
+
 def detect_ffmpeg_encoders() -> Dict[str, bool]:
-    """Verifica quali encoder audio della gerarchia sono disponibili in ffmpeg."""
+    """Verifica quali encoder audio della gerarchia sono disponibili in ffmpeg (con cache)."""
     available = {
         "opus": False,
         "vorbis": False,
         "aac": False,
+        "fdk_aac": False,
         "mp3": False,
         "flac": False,
         "wav": False,
@@ -367,6 +390,10 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
     ffmpeg_bin = find_ffmpeg_bin()
     if not ffmpeg_bin:
         return available
+
+    cached = _ENCODERS_CACHE.get(ffmpeg_bin)
+    if cached is not None:
+        return dict(cached)
 
     try:
         res = subprocess.run(
@@ -379,14 +406,15 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
         out = res.stdout
         available["opus"] = "libopus" in out
         available["vorbis"] = "libvorbis" in out
-        available["aac"] = " aac " in out or "libfdk_aac" in out
+        available["fdk_aac"] = "libfdk_aac" in out
+        available["aac"] = (" aac " in out) or available["fdk_aac"]
         available["mp3"] = "libmp3lame" in out
         available["flac"] = " flac " in out
         available["wav"] = "pcm_s16le" in out
+        _ENCODERS_CACHE[ffmpeg_bin] = dict(available)
     except (OSError, subprocess.SubprocessError):
         pass
     return available
-
 
 def detect_ffmpeg_jack_input() -> bool:
     """Verifica se ffmpeg supporta il demuxer in ingresso -f jack."""
@@ -678,7 +706,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         "-hide_banner",
         "-nostats",
         "-loglevel",
-        "info",
+        "warning",
     ]
 
     src_tag = ""
@@ -720,12 +748,15 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     # Costruzione ramo di uscita bit-transparent + misuratore EBU R128 parallelo
     needs_resample = (in_rate != out_rate) or (not cfg.resample_disable)
     is_lossless = codec in ("flac", "wav")
-    has_dither = (cfg.dither_method != "none") and is_lossless
+    is_float_out = (codec == "wav" and cfg.wav_sample_fmt == "pcm_f32le")
+    reduces_bit_depth = use_jack and not is_float_out
+    has_dither = (cfg.dither_method != "none") and is_lossless and (needs_resample or reduces_bit_depth)
 
     out_chain: List[str] = []
     if needs_resample or has_dither:
-        aresample_opts = [f"out_sample_rate={out_rate}", "resampler=soxr"]
+        aresample_opts: List[str] = []
         if needs_resample:
+            aresample_opts.extend([f"out_sample_rate={out_rate}", "resampler=soxr"])
             prec = max(16, min(28, int(cfg.resample_precision)))
             aresample_opts.append(f"precision={prec}")
             if cfg.resample_phase == "minimum":
@@ -742,7 +773,8 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             aresample_opts.append(f"dither_method={cfg.dither_method}")
         out_chain.append("aresample=" + ":".join(aresample_opts))
 
-        out_branch = f"[aout]{','.join(out_chain)}[enc]" if out_chain else "[aout]anull[enc]"
+    out_branch = f"[aout]{','.join(out_chain)}[enc]" if out_chain else "[aout]anull[enc]"
+
     filter_complex = (
         f"[0:a]asplit=2[aout][amon];"
         f"{out_branch};"
@@ -761,19 +793,10 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     ]
 
     if codec == "aac":
-        has_fdk = False
-        try:
-            enc_out = subprocess.check_output(
-                [ffmpeg_bin, "-hide_banner", "-encoders"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
-            )
-            has_fdk = "libfdk_aac" in enc_out
-        except (OSError, subprocess.SubprocessError):
-            has_fdk = False
+        has_fdk = detect_ffmpeg_encoders().get("fdk_aac", False)
 
         if has_fdk:
+
             cmd += ["-c:a", "libfdk_aac"]
             if cfg.aac_profile == "he_aac_v2":
                 cmd += ["-profile:a", "aac_he_v2"]
@@ -892,6 +915,7 @@ class BroadcastSender:
         self._next_retry_at: float = 0.0
         self._ever_connected: bool = False
         self.needs_encoder_restart: bool = False
+        self.last_conn_error: str = ""
 
     def is_encoder_restart_pending(self) -> bool:
         with self._lock:
@@ -954,6 +978,11 @@ class BroadcastSender:
 
     def _connect_locked(self) -> bool:
         self._close_locked()
+        self.last_conn_error = ""
+        if self._requires_stream_header() and self.srv.proto.lower() == "shoutcast":
+            self.last_conn_error = f"Shoutcast non supporta {self.cfg.codec.upper()} (usa Icecast o MP3/AAC)"
+            return False
+
         try:
             s = self._open_socket()
             if s is None:
@@ -1006,9 +1035,6 @@ class BroadcastSender:
                     return False
 
             if self._requires_stream_header():
-                if self.srv.proto.lower() == "shoutcast":
-                    s.close()
-                    return False
                 self._queue.clear()
                 self._buffered_bytes = 0
 
@@ -1476,7 +1502,10 @@ def main():
     if args.dev is not None:
         cfg.audio_dev = args.dev
     if args.rate is not None:
-        cfg.sample_rate = args.rate
+        rate_arg = max(8000, min(192000, int(args.rate)))
+        cfg.sample_rate = rate_arg
+        cfg.flac_rate = rate_arg
+        cfg.wav_rate = rate_arg
     if args.channels is not None:
         ch_arg = max(1, min(2, int(args.channels)))
         cfg.channels = ch_arg
@@ -1626,9 +1655,10 @@ def main():
                             stderr_buf = lines[-1]
                             for ln in lines[:-1]:
                                 if not parse_ebur128_stderr_line(vu, ln):
-                                    clean_ln = ln.strip()
-                                    if clean_ln:
-                                        last_ffmpeg_err = clean_ln[:90]
+                                    err_msg = extract_ffmpeg_error_line(ln)
+                                    if err_msg:
+                                        last_ffmpeg_err = err_msg
+
                     except (BlockingIOError, OSError):
                         pass
 
@@ -1668,11 +1698,13 @@ def main():
                     f"Server : {srv.proto.upper()} {srv.name} — {srv.host}:{srv.port}{srv.mount} "
                     f"({'CONNECTED' if connected and not last_ffmpeg_err else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
                 )
-                detail_line = (
-                    f"ERRORE ENCODER: {last_ffmpeg_err}"
-                    if last_ffmpeg_err
-                    else f"{effective_quality_summary(srv, cfg)}{src_tag}"
-                )
+                if last_ffmpeg_err:
+                    detail_line = f"ERRORE ENCODER: {last_ffmpeg_err}"
+                elif sender.last_conn_error:
+                    detail_line = f"ERRORE SERVER: {sender.last_conn_error}"
+                else:
+                    detail_line = f"{effective_quality_summary(srv, cfg)}{src_tag}"
+
                 sys.stdout.write(f"Detail : {detail_line}\n")
                 sys.stdout.write(f"Loudn. : M {vu.momentary_lufs:6.1f} LUFS | I {vu.integrated_lufs:6.1f} LUFS (EBU R128)\n")
                 sys.stdout.write(f"Title  : {cfg.song_title}\n\n")

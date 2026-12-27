@@ -37,6 +37,7 @@ from Sonobeam import (
     detect_ffmpeg_encoders,
     detect_ffmpeg_jack_input,
     effective_quality_summary,
+    extract_ffmpeg_error_line,
     initialize_config_env,
     is_jack_running,
     is_pad_loopback_active,
@@ -1641,7 +1642,8 @@ class SonoBeamTkApp:
         enc_produced_data = False
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
-        last_dbus_track = ""
+        last_strawberry_song = ""
+        self._latest_dbus_song = ""
         last_jack_route = time.monotonic()
 
         try:
@@ -1699,7 +1701,7 @@ class SonoBeamTkApp:
                         last_dbus_poll = now
                         self._dbus_busy = True
                         can_poll_dbus = True
-                        prev_track_snapshot = last_dbus_track
+                        prev_track_snapshot = last_strawberry_song
 
                 if can_poll_dbus:
                     def _bg_dbus(prev=prev_track_snapshot):
@@ -1707,6 +1709,7 @@ class SonoBeamTkApp:
                             song = poll_strawberry_dbus(prev)
                             if song:
                                 with self.state_lock:
+                                    self._latest_dbus_song = song
                                     self.pending_title = song
                                 try:
                                     self.root.after(0, lambda t=song: self.var_title.set(t))
@@ -1721,7 +1724,8 @@ class SonoBeamTkApp:
                 with self.state_lock:
                     if self.pending_title:
                         title_to_push = self.pending_title
-                        last_dbus_track = title_to_push
+                        if getattr(self, "_latest_dbus_song", "") == title_to_push:
+                            last_strawberry_song = title_to_push
                         self.pending_title = None
 
                 if title_to_push and sender.is_connected():
@@ -1745,9 +1749,10 @@ class SonoBeamTkApp:
                                 stderr_buf = lines[-1]
                                 for ln in lines[:-1]:
                                     if not parse_ebur128_stderr_line(local_vu, ln):
-                                        clean_ln = ln.strip()
-                                        if clean_ln:
-                                            last_ffmpeg_err = clean_ln[:80]
+                                        err_msg = extract_ffmpeg_error_line(ln)
+                                        if err_msg:
+                                            last_ffmpeg_err = err_msg[:80]
+
                         except (BlockingIOError, OSError):
                             pass
 
@@ -1792,6 +1797,8 @@ class SonoBeamTkApp:
                     rec_info = f" [REC part {rec_part}]" if (rec_fp is not None and rec_part > 0) else ""
                     if last_ffmpeg_err:
                         self.status_text = f"ERRORE ENCODER: {last_ffmpeg_err}"
+                    elif sender.last_conn_error:
+                        self.status_text = f"ERRORE SERVER: {sender.last_conn_error}"
                     else:
                         self.status_text = (
                             f"ON AIR [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
