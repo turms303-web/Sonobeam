@@ -202,7 +202,7 @@ class SonoBeamTkApp:
 
         self.root = root
         self.root.title("SonoBeam Fortezza — Audio Control Center (NetBSD 11.1)")
-        self.root.geometry("1180x740")
+        self.root.geometry("1180x650")
         self.root.resizable(False, False)
 
         style = ttk.Style()
@@ -309,10 +309,10 @@ class SonoBeamTkApp:
         self.var_auto_dbus = tk.BooleanVar(value=True)
         self.var_record = tk.BooleanVar(value=False)
         self.var_rec_path = tk.StringVar(value="broadcast_netbsd.opus")
-
         self.codec_leds: dict[str, tuple[tk.Canvas, int]] = {}
+        self.tx_preset_leds: dict[str, tuple[tk.Canvas, int]] = {}
+        self.var_active_tx_preset_id = tk.StringVar(value="")
         self._suppress_manual_tier_reset = False
-
         self._build_ui()
         self._bind_manual_codec_traces()
         self._load_saved_startup_config()
@@ -591,59 +591,70 @@ class SonoBeamTkApp:
         tx_cols = ttk.Frame(tab_tx)
         tx_cols.pack(fill="x", padx=10, pady=4)
 
+        def _add_tx_preset_button(parent, preset_id: str, text: str, cmd):
+            row = ttk.Frame(parent)
+            row.pack(fill="x", padx=10, pady=4)
+            cv = tk.Canvas(row, width=14, height=14, highlightthickness=0)
+            cv.pack(side="left", padx=(0, 8))
+            led = cv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+            self.tx_preset_leds[preset_id] = (cv, led)
+            ttk.Button(row, text=text, command=cmd).pack(side="left", fill="x", expand=True)
+
         f_tx_opus = ttk.LabelFrame(tx_cols, text="Profili Primari — Opus (48.0 kHz Nativo)")
         f_tx_opus.pack(side="left", fill="both", expand=True, padx=(0, 5))
 
-        ttk.Button(
+        _add_tx_preset_button(
             f_tx_opus,
-            text="96 kbps TX — Opus VBR 96k (Bassa Banda / Anti-Ringing Minimum)",
-            command=lambda: self._apply_tx_preset("tx_96", "opus", "48000", 18, "minimum", "preset-tx-96", "96 kbps TX (Opus Primario)"),
-        ).pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(
+            "tx_96_opus",
+            "96 kbps TX — Opus VBR 96k (Bassa Banda / Anti-Ringing Minimum)",
+            lambda: self._apply_tx_preset("tx_96_opus", "tx_96", "opus", "48000", 18, "minimum", "preset-tx-96", "96 kbps TX (Opus Primario)"),
+        )
+        _add_tx_preset_button(
             f_tx_opus,
-            text="128 kbps TX — Opus VBR 128k (Standard Streaming Privilegiato)",
-            command=lambda: self._apply_tx_preset("tx_128", "opus", "48000", 20, "linear", "preset-tx-128", "128 kbps TX (Opus Primario)"),
-        ).pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(
+            "tx_128_opus",
+            "128 kbps TX — Opus VBR 128k (Standard Streaming Privilegiato)",
+            lambda: self._apply_tx_preset("tx_128_opus", "tx_128", "opus", "48000", 20, "linear", "preset-tx-128", "128 kbps TX (Opus Primario)"),
+        )
+        _add_tx_preset_button(
             f_tx_opus,
-            text="192 kbps TX — Opus VBR 192k (Alta Qualità Broadcast / 24-bit SoXR)",
-            command=lambda: self._apply_tx_preset("tx_192", "opus", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Opus Primario)"),
-        ).pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(
+            "tx_192_opus",
+            "192 kbps TX — Opus VBR 192k (Alta Qualità Broadcast / 24-bit SoXR)",
+            lambda: self._apply_tx_preset("tx_192_opus", "tx_192", "opus", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Opus Primario)"),
+        )
+        _add_tx_preset_button(
             f_tx_opus,
-            text="320 kbps TX — Opus VBR 256k Master (28-bit VHQ / Trasparenza Totale)",
-            command=lambda: self._apply_tx_preset("tx_320", "opus", "48000", 28, "linear", "preset-tx-320", "320 kbps TX (Opus Master)"),
-        ).pack(fill="x", padx=10, pady=5)
+            "tx_320_opus",
+            "320 kbps TX — Opus VBR 256k Master (28-bit VHQ / Trasparenza Totale)",
+            lambda: self._apply_tx_preset("tx_320_opus", "tx_320", "opus", "48000", 28, "linear", "preset-tx-320", "320 kbps TX (Opus Master)"),
+        )
 
         f_tx_alt = ttk.LabelFrame(tx_cols, text="Profili Alternativi — Ogg Vorbis & Retrocompatibilità")
         f_tx_alt.pack(side="right", fill="both", expand=True, padx=(5, 0))
 
-        ttk.Button(
+        _add_tx_preset_button(
             f_tx_alt,
-            text="96 kbps TX — Ogg Vorbis 96k (Alternativa < 128 kbps / 48 kHz)",
-            command=lambda: self._apply_tx_preset("tx_96", "vorbis", "48000", 18, "minimum", "preset-tx-96", "96 kbps TX (Vorbis Alternativo)"),
-        ).pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(
+            "tx_96_vorbis",
+            "96 kbps TX — Ogg Vorbis 96k (Alternativa < 128 kbps / 48 kHz)",
+            lambda: self._apply_tx_preset("tx_96_vorbis", "tx_96", "vorbis", "48000", 18, "minimum", "preset-tx-96", "96 kbps TX (Vorbis Alternativo)"),
+        )
+        _add_tx_preset_button(
             f_tx_alt,
-            text="192 kbps TX — Ogg Vorbis Q6.0 (Broadcast Open / 48 kHz)",
-            command=lambda: self._apply_tx_preset("tx_192", "vorbis", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Vorbis Q6.0)"),
-        ).pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(
+            "tx_192_vorbis",
+            "192 kbps TX — Ogg Vorbis Q6.0 (Broadcast Open / 48 kHz)",
+            lambda: self._apply_tx_preset("tx_192_vorbis", "tx_192", "vorbis", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Vorbis Q6.0)"),
+        )
+        _add_tx_preset_button(
             f_tx_alt,
-            text="192 kbps TX — MP3 Joint Stereo 44.1 kHz (Compatibilità Legacy)",
-            command=lambda: self._apply_tx_preset("tx_192", "mp3", "44100", 24, "linear", "preset-tx-192", "192 kbps TX (MP3 Joint Stereo)"),
-        ).pack(fill="x", padx=10, pady=5)
-
-        ttk.Button(
+            "tx_192_mp3",
+            "192 kbps TX — MP3 Joint Stereo 44.1 kHz (Compatibilità Legacy)",
+            lambda: self._apply_tx_preset("tx_192_mp3", "tx_192", "mp3", "44100", 24, "linear", "preset-tx-192", "192 kbps TX (MP3 Joint Stereo)"),
+        )
+        _add_tx_preset_button(
             f_tx_alt,
-            text="320 kbps TX — MP3 Stereo Puro 44.1 kHz (L/R Indipendenti VHQ)",
-            command=lambda: self._apply_tx_preset("tx_320", "mp3", "44100", 28, "linear", "preset-tx-320", "320 kbps TX (MP3 Stereo Puro)"),
-        ).pack(fill="x", padx=10, pady=5)
+            "tx_320_mp3",
+            "320 kbps TX — MP3 Stereo Puro 44.1 kHz (L/R Indipendenti VHQ)",
+            lambda: self._apply_tx_preset("tx_320_mp3", "tx_320", "mp3", "44100", 28, "linear", "preset-tx-320", "320 kbps TX (MP3 Stereo Puro)"),
+        )
 
         self.lbl_tx_status = tk.Label(
             tab_tx,
@@ -885,10 +896,10 @@ class SonoBeamTkApp:
 
         # --- RIQUADRO FISSO CONDIVISO IN STILE AGGRO FORTEZZA ---
         frame_exp = ttk.LabelFrame(self.root, text="Dettaglio Tecnico & Diagnostica Live (NetBSD / DSP / Codec)")
-        frame_exp.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        frame_exp.pack(fill="both", expand=True, padx=10, pady=(0, 6))
 
-        self.txt_exp = tk.Text(frame_exp, wrap="word", height=6, bg="#f4f4f4", font=("Arial", 9))
-        self.txt_exp.pack(fill="both", expand=True, padx=6, pady=6)
+        self.txt_exp = tk.Text(frame_exp, wrap="word", height=4, bg="#f4f4f4", font=("Arial", 9))
+        self.txt_exp.pack(fill="both", expand=True, padx=6, pady=4)
         self.txt_exp.insert(
             "1.0",
             "Benvenuto in SonoBeam Fortezza — Audio Control Center (NetBSD 11.1).\n"
@@ -1083,10 +1094,11 @@ class SonoBeamTkApp:
             )
         return ok
 
-    def _apply_tx_preset(self, tier: str, codec_name: str, rate_hz: str, prec_bits: int, phase_mode: str, tech_key: str, label: str):
+    def _apply_tx_preset(self, preset_id: str, tier: str, codec_name: str, rate_hz: str, prec_bits: int, phase_mode: str, tech_key: str, label: str):
         self._suppress_manual_tier_reset = True
 
         try:
+            self.var_active_tx_preset_id.set(preset_id)
             self.var_active_tier.set(tier)
             self.var_rate.set(rate_hz)
             self.var_res_bypass.set(phase_mode == "linear")
@@ -1157,8 +1169,20 @@ class SonoBeamTkApp:
             )
 
         tier = self.var_active_tier.get()
+        if tier == "custom":
+            self.var_active_tx_preset_id.set("")
+            active_preset_key = ""
+        else:
+            candidate_key = f"{tier}_{active_c}"
+            active_preset_key = candidate_key if candidate_key in self.tx_preset_leds else self.var_active_tx_preset_id.get()
+            self.var_active_tx_preset_id.set(active_preset_key)
+
+        for p_id, (cv, led) in self.tx_preset_leds.items():
+            cv.itemconfig(led, fill="#00FF00" if p_id == active_preset_key else "#555555")
+
         if hasattr(self, "lbl_tier_badge"):
             self.lbl_tier_badge.config(text=f"Profilo TX: {tier.upper() if tier != 'custom' else 'Personalizzato'}")
+
         if hasattr(self, "lbl_tx_status"):
             if tier == "custom":
                 self.lbl_tx_status.config(
@@ -1611,6 +1635,10 @@ class SonoBeamTkApp:
         local_vu = VuMeterState()
         q_bytes = 0
         stderr_buf = ""
+        last_ffmpeg_err = ""
+        enc_backoff_sec = 0.25
+        next_enc_retry = 0.0
+        enc_produced_data = False
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
         last_dbus_track = ""
@@ -1623,16 +1651,18 @@ class SonoBeamTkApp:
                     last_jack_route = now
                     sync_jack_routing(cfg)
 
-                if sender.consume_encoder_restart() and enc_proc is not None:
-                    try:
-                        enc_proc.terminate()
-                        enc_proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        enc_proc.kill()
-                    except OSError:
-                        pass
-                    enc_proc = None
+                if sender.consume_encoder_restart():
+                    if enc_proc is not None:
+                        try:
+                            enc_proc.terminate()
+                            enc_proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            enc_proc.kill()
+                        except OSError:
+                            pass
+                        enc_proc = None
                     stderr_buf = ""
+                    next_enc_retry = 0.0
 
                     if rec_fp is not None:
                         try:
@@ -1642,10 +1672,21 @@ class SonoBeamTkApp:
                         rec_part += 1
                         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
-                if enc_proc is None or enc_proc.poll() is not None:
+                if enc_proc is not None and enc_proc.poll() is not None:
+                    if not enc_produced_data:
+                        next_enc_retry = now + enc_backoff_sec
+                        enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                    enc_proc = None
+
+                if enc_proc is None and now >= next_enc_retry:
                     enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
                     stderr_buf = ""
-                    if use_jack and enc_proc is not None:
+                    enc_produced_data = False
+                    if enc_proc is None:
+                        last_ffmpeg_err = "Binario ffmpeg6/ffmpeg assente"
+                        next_enc_retry = now + enc_backoff_sec
+                        enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                    elif use_jack:
                         time.sleep(0.15)
                         sync_jack_routing(cfg)
 
@@ -1695,7 +1736,7 @@ class SonoBeamTkApp:
 
                 if watch_fds:
                     rlist, _, _ = select.select(watch_fds, [], [], 0.05)
-                    if enc_proc.stderr in rlist:
+                    if enc_proc is not None and enc_proc.stderr in rlist:
                         try:
                             err_raw = os.read(enc_proc.stderr.fileno(), 8192)
                             if err_raw:
@@ -1703,11 +1744,14 @@ class SonoBeamTkApp:
                                 lines = re.split(r"[\r\n]+", stderr_buf)
                                 stderr_buf = lines[-1]
                                 for ln in lines[:-1]:
-                                    parse_ebur128_stderr_line(local_vu, ln)
+                                    if not parse_ebur128_stderr_line(local_vu, ln):
+                                        clean_ln = ln.strip()
+                                        if clean_ln:
+                                            last_ffmpeg_err = clean_ln[:80]
                         except (BlockingIOError, OSError):
                             pass
 
-                    if enc_proc.stdout in rlist:
+                    if enc_proc is not None and enc_proc.stdout in rlist:
                         while True:
                             if sender.is_encoder_restart_pending():
                                 break
@@ -1718,7 +1762,15 @@ class SonoBeamTkApp:
                             except OSError:
                                 encoded = b""
                             if not encoded:
+                                if enc_proc.poll() is not None:
+                                    if not enc_produced_data:
+                                        next_enc_retry = time.monotonic() + enc_backoff_sec
+                                        enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                                    enc_proc = None
                                 break
+                            enc_produced_data = True
+                            enc_backoff_sec = 0.25
+                            last_ffmpeg_err = ""
                             if sender.is_encoder_restart_pending():
                                 break
                             if rec_fp:
@@ -1735,14 +1787,17 @@ class SonoBeamTkApp:
                     self.vu.hold_until = list(local_vu.hold_until)
                     self.vu.momentary_lufs = local_vu.momentary_lufs
                     self.vu.integrated_lufs = local_vu.integrated_lufs
-                    self.connected_flag = connected
+                    self.connected_flag = connected and not bool(last_ffmpeg_err)
                     buf_info = f" [Buf {q_bytes // 1024}KB]" if q_bytes > 0 else ""
                     rec_info = f" [REC part {rec_part}]" if (rec_fp is not None and rec_part > 0) else ""
-                    self.status_text = (
-                        f"ON AIR [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
-                        if connected
-                        else f"RECONNECTING [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
-                    )
+                    if last_ffmpeg_err:
+                        self.status_text = f"ERRORE ENCODER: {last_ffmpeg_err}"
+                    else:
+                        self.status_text = (
+                            f"ON AIR [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
+                            if connected
+                            else f"RECONNECTING [{srv.proto.upper()}] {srv.name} — {qual_desc}{src_tag}{rec_info}{buf_info}"
+                        )
 
         finally:
             if enc_proc:

@@ -345,6 +345,15 @@ def read_netbsd_audio_status(audio_dev: str = "/dev/audio") -> str:
         return f"Errore interrogazione audioctl ({audio_dev}): {exc}"
 
 
+def find_ffmpeg_bin() -> Optional[str]:
+    """Individua il binario ffmpeg disponibile su NetBSD (ffmpeg6, ffmpeg, ffmpeg4)."""
+    for candidate in ("ffmpeg6", "ffmpeg", "ffmpeg4"):
+        path = shutil.which(candidate)
+        if path:
+            return path
+    return None
+
+
 def detect_ffmpeg_encoders() -> Dict[str, bool]:
     """Verifica quali encoder audio della gerarchia sono disponibili in ffmpeg."""
     available = {
@@ -355,9 +364,10 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
         "flac": False,
         "wav": False,
     }
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = find_ffmpeg_bin()
     if not ffmpeg_bin:
         return available
+
     try:
         res = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-encoders"],
@@ -380,9 +390,10 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
 
 def detect_ffmpeg_jack_input() -> bool:
     """Verifica se ffmpeg supporta il demuxer in ingresso -f jack."""
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = find_ffmpeg_bin()
     if not ffmpeg_bin:
         return False
+
     try:
         res = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-demuxers"],
@@ -503,19 +514,32 @@ def stop_jack_server(proc: Optional[subprocess.Popen] = None) -> str:
     return "Nessun server JACK attivo da fermare."
 
 
+def _jack_port_sort_key(port_name: str) -> Tuple[int, str]:
+    """Ordina le porte JACK preservando L (1/FL) prima di R (2/FR)."""
+    low = port_name.lower()
+    m = re.search(r"(\d+)$", low)
+    if m:
+        return (int(m.group(1)), low)
+    if low.endswith(("_fl", ":fl", "_l", ":l", "left")):
+        return (1, low)
+    if low.endswith(("_fr", ":fr", "_r", ":r", "right")):
+        return (2, low)
+    return (99, low)
+
+
 def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
     """
-    Collega automaticamente le porte di uscita di Strawberry/GStreamer:
+    Collega automaticamente le porte di uscita del primo client sorgente compatibile:
     1) verso SonoBeam_Capture (cattura broadcast 32-bit float)
     2) verso system:playback (ascolto locale su casse/cuffie)
-    Restituisce (connessioni_cattura, connessioni_monitor_locale).
+    Evita riconnessioni ridondanti e preserva l'ordine dei canali L/R.
     """
     lsp_bin = shutil.which("jack_lsp")
     conn_bin = shutil.which("jack_connect")
     if not lsp_bin or not conn_bin:
         return 0, 0
     try:
-        res = subprocess.run([lsp_bin, "-p"], capture_output=True, text=True, timeout=1.5, check=False)
+        res = subprocess.run([lsp_bin, "-c", "-p"], capture_output=True, text=True, timeout=1.5, check=False)
         if res.returncode != 0:
             return 0, 0
     except (OSError, subprocess.SubprocessError):
@@ -523,16 +547,22 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
 
     output_ports: List[str] = []
     input_ports: List[str] = []
+    existing_links: set[Tuple[str, str]] = set()
     cur_port: Optional[str] = None
     for raw_line in res.stdout.splitlines():
         if not raw_line.startswith((" ", "\t")):
             cur_port = raw_line.strip()
-        elif cur_port and "properties:" in raw_line:
-            props = raw_line.split("properties:", 1)[1]
-            if "output" in props:
-                output_ports.append(cur_port)
-            if "input" in props:
-                input_ports.append(cur_port)
+        elif cur_port:
+            stripped = raw_line.strip()
+            if stripped.startswith("properties:"):
+                props = stripped.split(":", 1)[1]
+                if "output" in props:
+                    output_ports.append(cur_port)
+                if "input" in props:
+                    input_ports.append(cur_port)
+            elif ":" in stripped:
+                existing_links.add((cur_port, stripped))
+                existing_links.add((stripped, cur_port))
 
     pat_raw = (cfg.jack_source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
     try:
@@ -540,16 +570,24 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
     except re.error:
         src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
 
-    # Esclude le porte di cattura hardware (system:capture) a meno che l'utente non le richieda esplicitamente
-    matched_sources = [p for p in output_ports if src_rx.search(p)]
-    if not matched_sources and "system:capture" not in pat_raw.lower():
-        matched_sources = [p for p in output_ports if not p.startswith("system:")]
+    own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
+    candidate_outputs = [p for p in output_ports if not p.startswith(own_prefix)]
+    matched_all = [p for p in candidate_outputs if src_rx.search(p)]
+    if not matched_all and "system:capture" not in pat_raw.lower():
+        matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
 
-    cap_prefix = f"{cfg.jack_client_name}:"
-    cap_inputs = [p for p in input_ports if p.startswith(cap_prefix)]
+    # Isola solo le porte del primo client sorgente trovato per evitare mix involontari
+    matched_sources: List[str] = []
+    if matched_all:
+        first_client = matched_all[0].split(":", 1)[0] + ":"
+        matched_sources = sorted(
+            [p for p in matched_all if p.startswith(first_client)],
+            key=_jack_port_sort_key,
+        )
 
+    cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=_jack_port_sort_key)
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
-    mon_inputs = [p for p in input_ports if p.startswith(mon_prefix)]
+    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=_jack_port_sort_key)
 
     cap_links = 0
     mon_links = 0
@@ -557,6 +595,9 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
     if cfg.jack_auto_connect_source and matched_sources and cap_inputs:
         for idx, dst in enumerate(cap_inputs):
             src = matched_sources[idx % len(matched_sources)]
+            if (src, dst) in existing_links:
+                cap_links += 1
+                continue
             try:
                 r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
                 if r.returncode == 0:
@@ -567,6 +608,9 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
     if cfg.jack_local_monitor and matched_sources and mon_inputs:
         for idx, dst in enumerate(mon_inputs):
             src = matched_sources[idx % len(matched_sources)]
+            if (src, dst) in existing_links:
+                mon_links += 1
+                continue
             try:
                 r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
                 if r.returncode == 0:
@@ -575,7 +619,6 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
                 pass
 
     return cap_links, mon_links
-
 
 def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
 
@@ -620,7 +663,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     Sdoppia internamente con asplit: [out] va intatto all'encoder, [mon] alimenta ebur128=peak=true su stderr.
     Restituisce (processo_ffmpeg, etichetta_sorgente).
     """
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = find_ffmpeg_bin()
     if not ffmpeg_bin:
         return None, " [FFMPEG ASSENTE]"
 
@@ -964,13 +1007,10 @@ class BroadcastSender:
 
             if self._requires_stream_header():
                 if self.srv.proto.lower() == "shoutcast":
-
                     s.close()
                     return False
                 self._queue.clear()
                 self._buffered_bytes = 0
-                if self._ever_connected:
-                    self.needs_encoder_restart = True
 
             self._ever_connected = True
             self.sock = s
@@ -1010,14 +1050,19 @@ class BroadcastSender:
     def send_buffered(self, data: bytes) -> Tuple[bool, int]:
         """
         Accoda e tenta di inviare i dati mantenendo un buffer limitato in caso di calo di rete.
-        Restituisce (connesso_ora, byte_in_coda).
+        Per i codec con header (Ogg/FLAC/WAV), attende il riavvio pulito dell'encoder
+        prima di aprire la nuova connessione al server per non inviare stream tronchi o andare in timeout.
         """
         with self._lock:
+            if self.sock is None and self._requires_stream_header() and self._ever_connected:
+                if not self.needs_encoder_restart:
+                    self.needs_encoder_restart = True
+                return False, 0
+
             if self.needs_encoder_restart and self._requires_stream_header():
                 return self.sock is not None, self._buffered_bytes
 
-            was_disconnected = self.sock is None
-            if was_disconnected:
+            if self.sock is None:
                 now = time.monotonic()
                 if now >= self._next_retry_at:
                     if self._connect_locked():
@@ -1028,9 +1073,6 @@ class BroadcastSender:
                         self._backoff_sec = min(8.0, self._backoff_sec * 1.5)
 
             if self.sock is not None:
-                if was_disconnected and self._requires_stream_header():
-                    self.needs_encoder_restart = True
-                    return True, 0
                 self._enqueue_locked(data)
             elif not self._requires_stream_header():
                 self._enqueue_locked(data)
@@ -1112,7 +1154,11 @@ class BroadcastSender:
         return ok
 
     def close(self):
-        sock_ref = self.sock
+        with self._lock:
+            sock_ref = self.sock
+            self.sock = None
+            self._queue.clear()
+            self._buffered_bytes = 0
         if sock_ref is not None:
             try:
                 sock_ref.shutdown(socket.SHUT_RDWR)
@@ -1122,10 +1168,6 @@ class BroadcastSender:
                 sock_ref.close()
             except OSError:
                 pass
-        with self._lock:
-            self.sock = None
-            self._queue.clear()
-            self._buffered_bytes = 0
 
     def _close_locked(self):
         if self.sock:
@@ -1507,6 +1549,10 @@ def main():
     vu = VuMeterState()
     q_bytes = 0
     stderr_buf = ""
+    last_ffmpeg_err = ""
+    enc_backoff_sec = 0.25
+    next_enc_retry = 0.0
+    enc_produced_data = False
     last_dbus_poll = 0.0
     last_jack_route = time.monotonic()
     last_ui_draw = 0.0
@@ -1524,16 +1570,18 @@ def main():
                 last_jack_route = now
                 sync_jack_routing(cfg)
 
-            if sender.consume_encoder_restart() and enc_proc is not None:
-                try:
-                    enc_proc.terminate()
-                    enc_proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    enc_proc.kill()
-                except OSError:
-                    pass
-                enc_proc = None
+            if sender.consume_encoder_restart():
+                if enc_proc is not None:
+                    try:
+                        enc_proc.terminate()
+                        enc_proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        enc_proc.kill()
+                    except OSError:
+                        pass
+                    enc_proc = None
                 stderr_buf = ""
+                next_enc_retry = 0.0
                 if rec_fp is not None:
                     try:
                         rec_fp.close()
@@ -1542,10 +1590,21 @@ def main():
                     rec_part += 1
                     rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
-            if enc_proc is None or enc_proc.poll() is not None:
+            if enc_proc is not None and enc_proc.poll() is not None:
+                if not enc_produced_data:
+                    next_enc_retry = now + enc_backoff_sec
+                    enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                enc_proc = None
+
+            if enc_proc is None and now >= next_enc_retry:
                 enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
                 stderr_buf = ""
-                if use_jack and enc_proc is not None:
+                enc_produced_data = False
+                if enc_proc is None:
+                    last_ffmpeg_err = "Binario ffmpeg6/ffmpeg non trovato nel sistema"
+                    next_enc_retry = now + enc_backoff_sec
+                    enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                elif use_jack:
                     time.sleep(0.15)
                     sync_jack_routing(cfg)
 
@@ -1558,7 +1617,7 @@ def main():
 
             if watch_fds:
                 rlist, _, _ = select.select(watch_fds, [], [], 0.05)
-                if enc_proc.stderr in rlist:
+                if enc_proc is not None and enc_proc.stderr in rlist:
                     try:
                         err_raw = os.read(enc_proc.stderr.fileno(), 8192)
                         if err_raw:
@@ -1566,11 +1625,14 @@ def main():
                             lines = re.split(r"[\r\n]+", stderr_buf)
                             stderr_buf = lines[-1]
                             for ln in lines[:-1]:
-                                parse_ebur128_stderr_line(vu, ln)
+                                if not parse_ebur128_stderr_line(vu, ln):
+                                    clean_ln = ln.strip()
+                                    if clean_ln:
+                                        last_ffmpeg_err = clean_ln[:90]
                     except (BlockingIOError, OSError):
                         pass
 
-                if enc_proc.stdout in rlist:
+                if enc_proc is not None and enc_proc.stdout in rlist:
                     while True:
                         if sender.is_encoder_restart_pending():
                             break
@@ -1581,7 +1643,15 @@ def main():
                         except OSError:
                             encoded = b""
                         if not encoded:
+                            if enc_proc.poll() is not None:
+                                if not enc_produced_data:
+                                    next_enc_retry = time.monotonic() + enc_backoff_sec
+                                    enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                                enc_proc = None
                             break
+                        enc_produced_data = True
+                        enc_backoff_sec = 0.25
+                        last_ffmpeg_err = ""
                         if sender.is_encoder_restart_pending():
                             break
                         if rec_fp:
@@ -1596,9 +1666,14 @@ def main():
                 sys.stdout.write("=== SonoBeam PYTHON (NetBSD 11.1 — Zero-PCM Bit-Transparent) ===\n")
                 sys.stdout.write(
                     f"Server : {srv.proto.upper()} {srv.name} — {srv.host}:{srv.port}{srv.mount} "
-                    f"({'CONNECTED' if connected else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
+                    f"({'CONNECTED' if connected and not last_ffmpeg_err else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
                 )
-                sys.stdout.write(f"Detail : {effective_quality_summary(srv, cfg)}{src_tag}\n")
+                detail_line = (
+                    f"ERRORE ENCODER: {last_ffmpeg_err}"
+                    if last_ffmpeg_err
+                    else f"{effective_quality_summary(srv, cfg)}{src_tag}"
+                )
+                sys.stdout.write(f"Detail : {detail_line}\n")
                 sys.stdout.write(f"Loudn. : M {vu.momentary_lufs:6.1f} LUFS | I {vu.integrated_lufs:6.1f} LUFS (EBU R128)\n")
                 sys.stdout.write(f"Title  : {cfg.song_title}\n\n")
                 sys.stdout.write(render_vu_bar("L", vu.rms_db[0], vu.peak_hold_db[0]) + "\n")
