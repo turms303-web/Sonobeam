@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -222,13 +223,20 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
                 else:
                     out_links += 1
 
-        # 4. Invia il mix finale SonoBeam_VoiceBus_Out -> system:playback per monitoraggio singolo
-        if cfg.local_monitor and bus_outputs and mon_inputs:
-            for idx, dst in enumerate(mon_inputs):
-                src = bus_outputs[idx % len(bus_outputs)]
-                if (src, dst) not in links:
-                    subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+        # 4. Invia il mix finale SonoBeam_VoiceBus_Out -> system:playback (o scollega se Monitor disattivo)
+        if bus_outputs and mon_inputs:
+            if cfg.local_monitor:
+                for idx, dst in enumerate(mon_inputs):
+                    src = bus_outputs[idx % len(bus_outputs)]
+                    if (src, dst) not in links:
+                        subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+            else:
+                for src in bus_outputs:
+                    for dst in mon_inputs:
+                        if (src, dst) in links:
+                            subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
     else:
+
         # Ripristina collegamenti diretti Musica -> SonoBeam_Capture e Musica -> system:playback
         if music_sources and cap_inputs:
             for idx, dst in enumerate(cap_inputs):
@@ -369,9 +377,11 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
                 f"[music_f][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio=4.0:"
                 f"range={range_lin:.6f}:attack={att:.1f}:release={rel:.1f}:makeup=1[music_duck]"
             )
-            fc.append("[music_duck][v_mix]amix=inputs=2:duration=first:normalize=0[out_bus]")
+            fc.append("[music_duck][v_mix]amix=inputs=2:duration=first:normalize=0[pre_lim]")
         else:
-            fc.append("[music_f][voice_bus]amix=inputs=2:duration=first:normalize=0[out_bus]")
+            fc.append("[music_f][voice_bus]amix=inputs=2:duration=first:normalize=0[pre_lim]")
+
+        fc.append("[pre_lim]alimiter=limit=0.944:attack=5.0:release=50.0:level=false[out_bus]")
 
     else:
         fc.append("[music_f]anull[out_bus]")
@@ -491,13 +501,15 @@ class SonoBeamVoiceApp:
 
         r_rt1 = ttk.Frame(f_rt)
         r_rt1.pack(fill="x", padx=8, pady=4)
-        ttk.Label(r_rt1, text="Rate (Hz):").pack(side="left")
-        ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=7).pack(side="left", padx=(4, 8))
+        ttk.Label(r_rt1, text="Rate:").pack(side="left")
+        ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=6).pack(side="left", padx=(3, 6))
+        ttk.Label(r_rt1, text="Bus:").pack(side="left")
+        ttk.Entry(r_rt1, textvariable=self.var_bus_name, width=15).pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Musica:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=18).pack(side="left", padx=(4, 8))
+        ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=14).pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Dest:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=15).pack(side="left", padx=(4, 8))
-        ttk.Checkbutton(r_rt1, text="Monitor", variable=self.var_local_mon).pack(side="left", padx=(0, 6))
+        ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=14).pack(side="left", padx=(3, 6))
+        ttk.Checkbutton(r_rt1, text="Monitor", variable=self.var_local_mon).pack(side="left", padx=(0, 4))
         ttk.Button(r_rt1, text="Rileva USB", command=self._scan_usb_mics).pack(side="right")
 
         self.mics_row = ttk.Frame(self.root)
@@ -757,20 +769,28 @@ class SonoBeamVoiceApp:
 
                 if proc is not None and proc.stderr is not None:
                     try:
-                        chunk = os.read(proc.stderr.fileno(), 4096)
-                        if chunk:
-                            txt_err = chunk.decode("utf-8", errors="ignore")
-                            peaks = re.findall(
-                                r"lavfi\.astats\.Overall\.Peak_level=([+-]?\d+(?:\.\d+)?|-inf)",
-                                txt_err,
-                            )
-                            if peaks:
-                                last_tok = peaks[-1].lower()
-                                pk_val = -60.0 if last_tok == "-inf" else max(-60.0, min(0.0, float(last_tok)))
-                                with self.state_lock:
-                                    self.voice_peak_db = pk_val
+                        rlist, _, _ = select.select([proc.stderr], [], [], 0.05)
+
+                        if proc.stderr in rlist:
+                            chunk = os.read(proc.stderr.fileno(), 4096)
+                            if not chunk:
+                                if proc.poll() is not None:
+                                    proc = None
+                            else:
+                                txt_err = chunk.decode("utf-8", errors="ignore")
+                                peaks = re.findall(
+                                    r"lavfi\.astats\.Overall\.Peak_level=([+-]?\d+(?:\.\d+)?|-inf)",
+                                    txt_err,
+                                )
+                                if peaks:
+                                    last_tok = peaks[-1].lower()
+                                    pk_val = -60.0 if last_tok == "-inf" else max(-60.0, min(0.0, float(last_tok)))
+                                    with self.state_lock:
+                                        self.voice_peak_db = pk_val
                     except (BlockingIOError, OSError, ValueError):
                         pass
+                else:
+                    time.sleep(0.05)
 
                 now = time.monotonic()
                 if now - last_route >= 1.2:
@@ -778,7 +798,6 @@ class SonoBeamVoiceApp:
                     cfg = self._collect_cfg()
                     route_voice_bus_in_series(cfg, active=True)
 
-                time.sleep(0.05)
         finally:
             if proc is not None:
                 try:
@@ -829,13 +848,16 @@ class SonoBeamVoiceApp:
         if p is not None and p.poll() is None:
             try:
                 p.terminate()
+                p.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                p.kill()
             except OSError:
                 pass
         if self.worker_thread and self.worker_thread.is_alive():
             self.worker_thread.join(timeout=2.0)
+        time.sleep(0.10)
         route_voice_bus_in_series(self._collect_cfg(), active=False)
         self.root.destroy()
-
 
 def main():
     root = tk.Tk()

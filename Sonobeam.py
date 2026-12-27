@@ -636,7 +636,7 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
             except (OSError, subprocess.SubprocessError):
                 pass
 
-    if cfg.jack_local_monitor and matched_sources and mon_inputs:
+    if cfg.jack_local_monitor and matched_sources and mon_inputs and not voice_bus_ports:
         for idx, dst in enumerate(mon_inputs):
             src = matched_sources[idx % len(matched_sources)]
             if (src, dst) in existing_links:
@@ -815,6 +815,10 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
                 cmd += ["-profile:a", "aac_he"]
             else:
                 cmd += ["-profile:a", "aac_low"]
+            if cfg.aac_stereo_mode == "stereo":
+                cmd += ["-aac_ms", "0"]
+            elif cfg.aac_stereo_mode == "joint_stereo":
+                cmd += ["-aac_ms", "1"]
             if cfg.aac_rate_mode == "vbr":
                 cmd += ["-vbr", str(cfg.aac_vbr_q)]
             else:
