@@ -600,9 +600,13 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
 
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     candidate_outputs = [p for p in output_ports if not p.startswith(own_prefix)]
-    matched_all = [p for p in candidate_outputs if src_rx.search(p)]
-    if not matched_all and "system:capture" not in pat_raw.lower():
-        matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
+    voice_bus_ports = [p for p in candidate_outputs if p.startswith("SonoBeam_VoiceBus:")]
+    if voice_bus_ports:
+        matched_all = voice_bus_ports
+    else:
+        matched_all = [p for p in candidate_outputs if src_rx.search(p)]
+        if not matched_all and "system:capture" not in pat_raw.lower():
+            matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
 
     # Isola solo le porte del primo client sorgente trovato per evitare mix involontari
     matched_sources: List[str] = []
@@ -1574,10 +1578,12 @@ def main():
         cfg.record_local = bool(args.record.strip())
         if args.record.strip():
             cfg.record_path = args.record.strip()
-    if args.title is not None:
+    manual_cli_title = args.title is not None
+    if manual_cli_title:
         cfg.song_title = args.title
 
     def _open_rec_segment(base_path: str, part_idx: int):
+
         if not cfg.record_local or not base_path:
             return None
         target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
@@ -1613,6 +1619,7 @@ def main():
     next_enc_retry = 0.0
     enc_produced_data = False
     last_dbus_poll = 0.0
+    last_dbus_track = ""
     last_jack_route = time.monotonic()
     last_ui_draw = 0.0
 
@@ -1621,9 +1628,15 @@ def main():
             now = time.monotonic()
             if cfg.auto_dbus and (now - last_dbus_poll >= 1.5):
                 last_dbus_poll = now
-                dbus_song = poll_strawberry_dbus(cfg.song_title)
-                if dbus_song and sender.is_connected():
-                    sender.update_song_title(dbus_song)
+                dbus_song = poll_strawberry_dbus(last_dbus_track)
+                if dbus_song:
+                    if manual_cli_title and not last_dbus_track:
+                        last_dbus_track = dbus_song
+                    else:
+                        manual_cli_title = False
+                        last_dbus_track = dbus_song
+                        if sender.is_connected():
+                            sender.update_song_title(dbus_song)
 
             if use_jack and (now - last_jack_route >= 2.0):
                 last_jack_route = now

@@ -1045,7 +1045,9 @@ class SonoBeamTkApp:
                 adapt_codec_to_tier(tmp_cfg, tier)
                 self._apply_broadcast_config_to_vars(tmp_cfg)
 
-            if c in ("opus", "vorbis", "aac"):
+            if c == "opus":
+                self.var_rate.set("48000")
+            elif c in ("vorbis", "aac") and self.var_rate.get() not in ("22050", "44100", "48000", "96000"):
                 self.var_rate.set("48000")
             elif c == "mp3" and tier == "custom":
                 self.var_rate.set("44100")
@@ -1929,10 +1931,16 @@ class SonoBeamTkApp:
         self.vu_left.draw(rms_l, pk_l)
         self.vu_right.draw(rms_r, pk_r)
         if hasattr(self, "lbl_ebur128"):
+            c_act = self.var_codec.get().lower()
+            in_r = self.var_rate.get()
+            out_r = "48000" if c_act == "opus" else (self.var_flac_rate.get() if c_act == "flac" else (self.var_wav_rate.get() if c_act == "wav" else in_r))
+            is_bypass = self.var_res_bypass.get() and (in_r == out_r) and (self.var_dither_method.get() == "none" or c_act not in ("flac", "wav"))
+            path_tag = "Bit-Transparent Bypass" if is_bypass else "DSP SoXR / Dither Active"
             self.lbl_ebur128.configure(
-                text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | Zero-PCM Passthrough"
+                text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | {path_tag}"
             )
         self.lbl_status.configure(
+
             text=f"Stato: {st_txt}",
             fg="#007700" if conn else "#885500",
         )

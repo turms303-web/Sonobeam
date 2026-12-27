@@ -90,6 +90,29 @@ def is_jack_running() -> bool:
         return False
 
 
+def detect_usb_audio_devices() -> List[Tuple[str, str]]:
+    """Individua i dispositivi audio secondari/USB su NetBSD tramite audiocfg o /dev/audioN."""
+    found: List[Tuple[str, str]] = []
+    acfg_bin = shutil.which("audiocfg")
+    if acfg_bin:
+        try:
+            res = subprocess.run([acfg_bin, "list"], capture_output=True, text=True, timeout=2.0, check=False)
+            for line in res.stdout.splitlines():
+                m = re.match(r"^\s*([1-9]\d*):\s*\[.\]\s*(.+)$", line)
+                if m:
+                    idx = m.group(1)
+                    desc = m.group(2).strip()
+                    found.append((f"/dev/audio{idx}", desc))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not found:
+        for idx in range(1, 5):
+            dev = f"/dev/audio{idx}"
+            if os.path.exists(dev):
+                found.append((dev, f"Dispositivo Audio #{idx}"))
+    return found
+
+
 def _port_sort_key(port_name: str) -> Tuple[int, str]:
     low = port_name.lower()
     m = re.search(r"(\d+)$", low)
@@ -311,30 +334,35 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
             mic_nodes.append(node)
 
         if len(mic_nodes) == 1:
-            fc.append(f"{mic_nodes[0]}anull[voice_bus]")
+            fc.append(f"{mic_nodes[0]}astats=metadata=1:reset=2:measure_overall=0:measure_perchannel=Peak_level[voice_bus]")
         else:
-            fc.append(f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0[voice_bus]")
+            fc.append(
+                f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0,"
+                f"astats=metadata=1:reset=2:measure_overall=0:measure_perchannel=Peak_level[voice_bus]"
+            )
 
         if cfg.duck_enable:
             th_db = max(-60.0, min(-5.0, float(cfg.duck_threshold_db)))
             th_lin = 10.0 ** (th_db / 20.0)
             red_db = max(1.0, min(30.0, abs(float(cfg.duck_reduction_db))))
-            ratio = max(1.5, min(20.0, 1.0 + (red_db / 2.5)))
+            range_lin = max(0.03125, min(1.0, 10.0 ** (-red_db / 20.0)))
             att = max(2.0, min(250.0, float(cfg.duck_attack_ms)))
             rel = max(50.0, min(3000.0, float(cfg.duck_release_ms)))
 
             fc.append("[voice_bus]asplit=2[v_sc][v_mix]")
             fc.append(
-                f"[music_f][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio={ratio:.2f}:"
-                f"attack={att:.1f}:release={rel:.1f}:makeup=1[music_duck]"
+                f"[music_f][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio=4.0:"
+                f"range={range_lin:.6f}:attack={att:.1f}:release={rel:.1f}:makeup=1[music_duck]"
             )
             fc.append("[music_duck][v_mix]amix=inputs=2:duration=first:normalize=0[out_bus]")
         else:
             fc.append("[music_f][voice_bus]amix=inputs=2:duration=first:normalize=0[out_bus]")
+
     else:
         fc.append("[music_f]anull[out_bus]")
 
     cmd += [
+
         "-filter_complex",
         ";".join(fc),
         "-map",
@@ -392,8 +420,8 @@ class SonoBeamVoiceApp:
         self.restart_requested = False
         self.state_lock = threading.Lock()
         self.active_proc: Optional[subprocess.Popen] = None
+        self.voice_peak_db: float = -60.0
         self.status_msg = "Pronto (Bus Voce in Standby — percorso diretto Strawberry -> SonoBeam)"
-
         self.var_rate = tk.StringVar(value=str(self.cfg.sample_rate))
         self.var_bus_name = tk.StringVar(value=self.cfg.jack_bus_name)
         self.var_music_pat = tk.StringVar(value=self.cfg.music_source_pattern)
@@ -450,12 +478,13 @@ class SonoBeamVoiceApp:
         r_rt1 = ttk.Frame(f_rt)
         r_rt1.pack(fill="x", padx=8, pady=4)
         ttk.Label(r_rt1, text="Rate (Hz):").pack(side="left")
-        ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=7).pack(side="left", padx=(4, 10))
-        ttk.Label(r_rt1, text="Sorgente Musica:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=22).pack(side="left", padx=(4, 10))
-        ttk.Label(r_rt1, text="Destinazione:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=18).pack(side="left", padx=(4, 10))
-        ttk.Checkbutton(r_rt1, text="Ascolto Locale", variable=self.var_local_mon).pack(side="left")
+        ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=7).pack(side="left", padx=(4, 8))
+        ttk.Label(r_rt1, text="Musica:").pack(side="left")
+        ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=18).pack(side="left", padx=(4, 8))
+        ttk.Label(r_rt1, text="Dest:").pack(side="left")
+        ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=15).pack(side="left", padx=(4, 8))
+        ttk.Checkbutton(r_rt1, text="Monitor", variable=self.var_local_mon).pack(side="left", padx=(0, 6))
+        ttk.Button(r_rt1, text="Rileva USB", command=self._scan_usb_mics).pack(side="right")
 
         self.mics_row = ttk.Frame(self.root)
         self.mics_row.pack(fill="x", padx=10, pady=4)
@@ -482,13 +511,17 @@ class SonoBeamVoiceApp:
         r_m1_gain = ttk.Frame(f_m1)
         r_m1_gain.pack(fill="x", padx=8, pady=(3, 6))
         ttk.Label(r_m1_gain, text="Gain Trim (dB):", width=14).pack(side="left")
-        ttk.Combobox(
+        cb_m1_g = ttk.Combobox(
             r_m1_gain,
             textvariable=self.var_m1_gain,
             values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
             width=7,
-        ).pack(side="left", padx=4)
+        )
+        cb_m1_g.pack(side="left", padx=4)
+        cb_m1_g.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
+        cb_m1_g.bind("<Return>", lambda e: self._on_live_param_change())
         ttk.Button(r_m1_gain, text="Applica Ora", command=self._on_live_param_change).pack(side="right")
+
         f_m2 = ttk.LabelFrame(self.mics_row, text="Microfono 2 — Ospite (Anti-Drift Async)")
         f_m2.pack(side="right", fill="both", expand=True, padx=(5, 0))
 
@@ -511,12 +544,15 @@ class SonoBeamVoiceApp:
         r_m2_gain = ttk.Frame(f_m2)
         r_m2_gain.pack(fill="x", padx=8, pady=(3, 6))
         ttk.Label(r_m2_gain, text="Gain Trim (dB):", width=14).pack(side="left")
-        ttk.Combobox(
+        cb_m2_g = ttk.Combobox(
             r_m2_gain,
             textvariable=self.var_m2_gain,
             values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
             width=7,
-        ).pack(side="left", padx=4)
+        )
+        cb_m2_g.pack(side="left", padx=4)
+        cb_m2_g.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
+        cb_m2_g.bind("<Return>", lambda e: self._on_live_param_change())
         ttk.Button(r_m2_gain, text="Applica Ora", command=self._on_live_param_change).pack(side="right")
 
         f_dk = ttk.LabelFrame(self.root, text="Auto-Ducking Intelligente (Sidechain Compress sulla Base Musicale)")
@@ -533,18 +569,31 @@ class SonoBeamVoiceApp:
         r_dk2 = ttk.Frame(f_dk)
         r_dk2.pack(fill="x", padx=8, pady=(2, 6))
         ttk.Label(r_dk2, text="Soglia Voce (dB):").pack(side="left")
-        ttk.Combobox(r_dk2, textvariable=self.var_duck_th, values=["-40.0", "-35.0", "-30.0", "-28.0", "-25.0", "-20.0", "-15.0"], width=6).pack(side="left", padx=(4, 12))
+        cb_dk_th = ttk.Combobox(r_dk2, textvariable=self.var_duck_th, values=["-40.0", "-35.0", "-30.0", "-28.0", "-25.0", "-20.0", "-15.0"], width=6)
+        cb_dk_th.pack(side="left", padx=(4, 12))
         ttk.Label(r_dk2, text="Attenuazione Musica (dB):").pack(side="left")
-        ttk.Combobox(r_dk2, textvariable=self.var_duck_red, values=["-6.0", "-9.0", "-12.0", "-15.0", "-18.0", "-24.0"], width=6).pack(side="left", padx=(4, 12))
+        cb_dk_red = ttk.Combobox(r_dk2, textvariable=self.var_duck_red, values=["-6.0", "-9.0", "-12.0", "-15.0", "-18.0", "-24.0"], width=6)
+        cb_dk_red.pack(side="left", padx=(4, 12))
         ttk.Label(r_dk2, text="Attacco (ms):").pack(side="left")
-        ttk.Combobox(r_dk2, textvariable=self.var_duck_att, values=["5", "10", "20", "35", "50"], width=5).pack(side="left", padx=(4, 12))
+        cb_dk_att = ttk.Combobox(r_dk2, textvariable=self.var_duck_att, values=["5", "10", "20", "35", "50"], width=5)
+        cb_dk_att.pack(side="left", padx=(4, 12))
         ttk.Label(r_dk2, text="Rilascio (ms):").pack(side="left")
-        ttk.Combobox(r_dk2, textvariable=self.var_duck_rel, values=["200", "300", "450", "600", "900", "1200"], width=5).pack(side="left", padx=4)
+        cb_dk_rel = ttk.Combobox(r_dk2, textvariable=self.var_duck_rel, values=["200", "300", "450", "600", "900", "1200"], width=5)
+        cb_dk_rel.pack(side="left", padx=4)
+        for cb_dk in (cb_dk_th, cb_dk_red, cb_dk_att, cb_dk_rel):
+            cb_dk.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
+            cb_dk.bind("<Return>", lambda e: self._on_live_param_change())
 
-        f_st = ttk.LabelFrame(self.root, text="Stato Regia Vocale & Connessioni JACK")
+        f_st = ttk.LabelFrame(self.root, text="Livello Bus Voce & Stato Connessioni JACK")
         f_st.pack(fill="both", expand=True, padx=10, pady=(4, 8))
 
+        self.cv_voice_vu = tk.Canvas(
+            f_st, width=720, height=18, bg="#14171c", highlightthickness=1, highlightbackground="#2c333d"
+        )
+        self.cv_voice_vu.pack(fill="x", padx=8, pady=(6, 2))
+
         self.lbl_status = tk.Label(
+
             f_st,
             text=self.status_msg,
             font=("Arial", 9, "bold"),
@@ -587,7 +636,24 @@ class SonoBeamVoiceApp:
         except OSError as exc:
             messagebox.showerror("Errore Salvataggio", f"Impossibile salvare:\n{exc}")
 
+    def _scan_usb_mics(self):
+        devs = detect_usb_audio_devices()
+        if not devs:
+            messagebox.showwarning(
+                "Nessun Microfono USB Rilevato",
+                "Nessun dispositivo secondario (/dev/audio1..) trovato su NetBSD.\n"
+                "Collega il microfono USB e riprova.",
+            )
+            return
+        self.var_m1_dev.set(devs[0][0])
+        if len(devs) >= 2:
+            self.var_m2_dev.set(devs[1][0])
+        summary = "\n".join(f"• {d} — {desc}" for d, desc in devs)
+        self._on_live_param_change()
+        messagebox.showinfo("Microfoni USB Rilevati", f"Dispositivi individuati e assegnati:\n\n{summary}")
+
     def _toggle_mute(self, mic_num: int):
+
         if mic_num == 1:
             self.var_m1_mute.set(not self.var_m1_mute.get())
         else:
@@ -661,6 +727,8 @@ class SonoBeamVoiceApp:
                 if proc is None or proc.poll() is not None:
                     cfg = self._collect_cfg()
                     proc, msg = build_voice_bus_pipeline(cfg)
+                    if proc is not None and proc.stderr is not None:
+                        os.set_blocking(proc.stderr.fileno(), False)
                     with self.state_lock:
                         self.active_proc = proc
                         self.status_msg = msg
@@ -673,13 +741,26 @@ class SonoBeamVoiceApp:
                     with self.state_lock:
                         self.status_msg = f"{msg} | Porte JACK collegate: {in_l} IN, {out_l} OUT"
 
+                if proc is not None and proc.stderr is not None:
+                    try:
+                        chunk = os.read(proc.stderr.fileno(), 4096)
+                        if chunk:
+                            txt_err = chunk.decode("utf-8", errors="ignore")
+                            peaks = re.findall(r"Peak level dB:\s*([+-]?\d+(?:\.\d+)?)", txt_err)
+                            if peaks:
+                                pk_val = max(-60.0, min(0.0, float(peaks[-1])))
+                                with self.state_lock:
+                                    self.voice_peak_db = pk_val
+                    except (BlockingIOError, OSError, ValueError):
+                        pass
+
                 now = time.monotonic()
                 if now - last_route >= 1.2:
                     last_route = now
                     cfg = self._collect_cfg()
                     route_voice_bus_in_series(cfg, active=True)
 
-                time.sleep(0.10)
+                time.sleep(0.05)
         finally:
             if proc is not None:
                 try:
@@ -693,13 +774,35 @@ class SonoBeamVoiceApp:
             route_voice_bus_in_series(cfg_end, active=False)
             with self.state_lock:
                 self.active_proc = None
+                self.voice_peak_db = -60.0
                 self.status_msg = "Bus Voce disattivato — ripristinato percorso diretto Strawberry -> SonoBeam"
 
     def _poll_status(self):
         with self.state_lock:
             msg = self.status_msg
+            pk = self.voice_peak_db
+            if self.bus_active:
+                self.voice_peak_db = max(-60.0, self.voice_peak_db - 1.5)
+
+        if hasattr(self, "cv_voice_vu"):
+            self.cv_voice_vu.delete("all")
+            w = max(200, self.cv_voice_vu.winfo_width())
+            norm = min(1.0, max(0.0, (pk + 60.0) / 60.0))
+            fx = int(round(norm * w))
+            g_end = int(w * 0.72)
+            y_end = int(w * 0.90)
+            if fx > 0:
+                self.cv_voice_vu.create_rectangle(0, 2, min(fx, g_end), 16, fill="#2ea043", outline="")
+                if fx > g_end:
+                    self.cv_voice_vu.create_rectangle(g_end, 2, min(fx, y_end), 16, fill="#d29922", outline="")
+                if fx > y_end:
+                    self.cv_voice_vu.create_rectangle(y_end, 2, fx, 16, fill="#f85149", outline="")
+            self.cv_voice_vu.create_text(
+                8, 9, text=f"VOCE PEAK: {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
+            )
+
         self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
-        self.root.after(120, self._poll_status)
+        self.root.after(60, self._poll_status)
 
     def on_close(self):
         self.stop_event.set()

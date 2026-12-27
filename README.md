@@ -1,6 +1,3 @@
-<img width="1024" height="1024" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/3b521a1d-1d66-492c-bfdb-2b8d750e6663" />
-
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
 **SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`) e un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`):
@@ -97,8 +94,8 @@ Per alternare podcast/musica automatica a interventi dal vivo con uno o due micr
 
 1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py`).
 2. Il pannello **SonoBeam Voice** avvia automaticamente il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
-3. Configura **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (es. `/dev/audio1` e `/dev/audio2`, canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
-4. Regola i parametri di **Auto-Ducking** (*Soglia Voce*, *Attenuazione Musica*, *Attacco* e *Rilascio*) e usa i tasti rapidi **ON AIR / MUTED** durante la diretta.
+3. Premi **Rileva USB** per individuare e assegnare automaticamente i microfoni collegati (`audiocfg` / `/dev/audio1`..), oppure configura manualmente **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
+4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*), usando i tasti rapidi **ON AIR / MUTED** durante la diretta.
 5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina istantaneamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`.
 
 ---
