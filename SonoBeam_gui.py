@@ -13,6 +13,7 @@ import re
 import select
 import struct
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -869,6 +870,7 @@ class SonoBeamTkApp:
         ttk.Label(r_jr2, text="Prefisso Porte Ascolto Locale:", width=26).pack(side="left")
         ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=22).pack(side="left", padx=4)
         ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left", padx=10)
+        ttk.Button(r_jr2, text="Apri Regia Voce / Mic", command=self._launch_voice_panel).pack(side="left", padx=6)
 
         # --- TAB 7: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
         tab_ctrl = ttk.Frame(self.notebook)
@@ -1329,6 +1331,24 @@ class SonoBeamTkApp:
         self.txt_exp.delete("1.0", tk.END)
         self.txt_exp.insert("1.0", f"• Snapshot Porte & Connessioni JACK (jack_lsp -c):\n{info}")
         self.txt_exp.config(state="disabled")
+
+    def _launch_voice_panel(self):
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        voice_script = os.path.join(script_dir, "SonoBeam_voice.py")
+        if not os.path.exists(voice_script):
+            messagebox.showerror(
+                "Regia Voce Non Trovata",
+                f"File non trovato:\n{voice_script}\n\nAssicurati che SonoBeam_voice.py sia nella stessa cartella di SonoBeam_gui.py.",
+            )
+            return
+        cur_pat = self.var_jack_src_pattern.get().strip()
+        if "SonoBeam_VoiceBus" not in cur_pat:
+            self.var_jack_src_pattern.set(f"SonoBeam_VoiceBus|{cur_pat}" if cur_pat else "SonoBeam_VoiceBus|strawberry")
+        try:
+            subprocess.Popen([sys.executable, voice_script, "--autostart"], start_new_session=True)
+        except OSError as exc:
+
+            messagebox.showerror("Errore Avvio Regia Voce", f"Impossibile avviare SonoBeam_voice.py:\n{exc}")
 
     def _build_server_config(self) -> ServerConfig:
         codec = self.var_codec.get().lower()

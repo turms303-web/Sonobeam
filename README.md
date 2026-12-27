@@ -1,12 +1,10 @@
-<img width="1024" height="1024" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/06772a9f-e450-49c1-a4ee-1acb2209dcfa" />
-
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
-**SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`) e un'interfaccia grafica a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`):
+**SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`) e un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`):
 
 * **Pipeline di cattura, metering e codifica**: un singolo processo `ffmpeg` (`ffmpeg6` / `ffmpeg`) acquisisce direttamente dalla sorgente audio, invia il flusso nativo `0:a` all'encoder di rete (senza `asplit` in modalità bypass) e alimenta in parallelo il misuratore **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e `True Peak`) su `stderr`.
 * **Catena Studio 32-bit Float (`f32le`) via JACK Audio Server** con **ascolto locale simultaneo** (casse/cuffie + streaming) senza alcun troncamento a 16 bit.
+* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: modulo separato "clicca e vai" per dirette e podcast con **2 microfoni USB indipendenti** (Conduttore + Ospite), compensazione anti-drift asincrona (`aresample=async=1`) e attenuazione automatica della musica (`sidechaincompress`) che si inserisce in serie via JACK senza interrompere lo stream.
 * **Backend nativo kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`)** con controllo diretto tramite `audioctl`.
 * **Gerarchia qualitativa codec** (`Opus -> Ogg Vorbis -> AAC -> MP3 -> FLAC -> WAV`), preset TX adattivi con LED di attivazione, resampler polifase `libsoxr`, dithering e sincronizzazione metadati in tempo reale con **Strawberry** (D-Bus MPRIS + ICY).
 
@@ -15,10 +13,12 @@
 ## Architettura dei File
 
 * **`Sonobeam.py`**: motore core, rilevamento automatico binario `ffmpeg6` / `ffmpeg`, gestione connessione Icecast/Shoutcast con riconnessione automatica (inclusa rigenerazione pulita dell'header per flussi Ogg/FLAC/WAV) e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128`, gestione server `jackd`, routing stereo JACK deterministico e client CLI con backoff anti-loop e diagnostica errori.
-* **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk compatta (`1180x650`) organizzata in **7 schede** con misuratore EBU R128 (Momentary LUFS, Integrated LUFS, True Peak), LED di stato e attivazione per codec/opzioni/preset TX, e riquadro condiviso di diagnostica live.
+* **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk compatta (`1180x650`) organizzata in **7 schede** con misuratore EBU R128 (Momentary LUFS, Integrated LUFS, True Peak), LED di stato e attivazione per codec/opzioni/preset TX, avvio diretto del pannello regia vocale (`Apri Regia Voce / Mic`) e riquadro condiviso di diagnostica live.
+* **`SonoBeam_voice.py`**: pannello grafico autonomo (`760x490`) per **2 microfoni USB** (`/dev/audio1`, `/dev/audio2`) e **Auto-Ducking (`sidechaincompress`)**. Crea un bus `ffmpeg` dedicato (`SonoBeam_VoiceBus`) che si inserisce in serie tra Strawberry e `SonoBeam_Capture` su JACK all'apertura (`--autostart`) e ripristina automaticamente il collegamento diretto alla chiusura.
 * **`~/.config/sonobeam/`**: directory di configurazione persistente:
   * `sonobeam.conf`: configurazione attiva in formato JSON.
   * `sonobeam.conf.bak`: backup automatico di sicurezza.
+  * `voice_mixer.conf`: impostazioni salvate della regia microfoni e auto-ducking.
   * `10-pad-loopback.conf` / `10-pad-loopback.disable`: profilo loopback virtuale `pad(4)`.
   * `presets.d/`: cartella per i preset personalizzati dell'utente.
 
@@ -28,13 +28,13 @@
 
 ### Dipendenze di base
 * **Python 3.10+** con supporto `tkinter` (`py311-Tk` o versione corrispondente)
-* **`ffmpeg6`** (o `ffmpeg`) compilato con `libopus`, `libvorbis`, `libmp3lame`, `aac`, `libsoxr` e filtro `ebur128`
+* **`ffmpeg6`** (o `ffmpeg`) compilato con `libopus`, `libvorbis`, `libmp3lame`, `aac`, `libsoxr`, `sidechaincompress` e filtro `ebur128`
 * **`dbus`** (per l'acquisizione automatica dei titoli da Strawberry)
 
-### Dipendenze opzionali per la catena 32-bit Float & Ascolto Locale (JACK)
-* **`jack`** (`jack-audio-connection-kit`: fornisce `jackd`, `jack_lsp`, `jack_connect`)
+### Dipendenze opzionali per la catena 32-bit Float, Ascolto Locale & Regia Voce (JACK)
+* **`jack`** (`jack-audio-connection-kit`: fornisce `jackd`, `jack_lsp`, `jack_connect`, `jack_disconnect`)
 * **`gst-plugins1-jack`** (plugin GStreamer per selezionare JACK come uscita audio in Strawberry)
-* **`ffmpeg6`** (o `ffmpeg`) con demuxer `-f jack` abilitato
+* **`ffmpeg6`** (o `ffmpeg`) con demuxer/muxer `-f jack` abilitato
 
 Installazione rapida tramite `pkgin`:
 ```sh
@@ -70,6 +70,7 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
    * Selettore backend tra **NetBSD Kernel `audio(4)`/`pad(4)` [16-bit `s16le`]** e **JACK Audio Server [32-bit Float `f32le`]**.
    * Avvio, arresto e ispezione (`jack_lsp -c`) del demone `jackd` con driver **`sun`** (scheda audio NetBSD per ascolto locale + broadcast) o **`dummy`** (regia silenziosa).
    * **Router Audio automatico**: collega le porte di uscita di Strawberry/GStreamer contemporaneamente a `SonoBeam_Capture` (32-bit float -> `ffmpeg`) e a `system:playback` (casse/cuffie locali) preservando l'ordine stereo L/R.
+   * Pulsante **Apri Regia Voce / Mic**: avvia istantaneamente il pannello esterno `SonoBeam_voice.py` con auto-attivazione del bus microfonico.
 7. **Salvataggio & Diagnostica**:
    * Salvataggio/ripristino di `sonobeam.conf` e `.bak`, gestione preset in `presets.d/` e snapshot live del kernel (`audioctl -a`).
 
@@ -84,6 +85,18 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 5. Avvia la riproduzione in Strawberry e clicca su **AVVIA STREAM** in SonoBeam:
    * L'audio viaggia a **32-bit float** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
    * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali tramite `system:playback`.
+
+---
+
+## Guida Rapida: Dirette con 2 Microfoni & Auto-Ducking (`SonoBeam_voice.py`)
+
+Per alternare podcast/musica automatica a interventi dal vivo con uno o due microfoni USB senza rischio di deriva di clock (*drift*):
+
+1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py`).
+2. Il pannello **SonoBeam Voice** avvia automaticamente il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
+3. Configura **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (es. `/dev/audio1` e `/dev/audio2`, canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
+4. Regola i parametri di **Auto-Ducking** (*Soglia Voce*, *Attenuazione Musica*, *Attacco* e *Rilascio*) e usa i tasti rapidi **ON AIR / MUTED** durante la diretta.
+5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina istantaneamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`.
 
 ---
 

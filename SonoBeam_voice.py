@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""
+SonoBeam_voice.py - Pannello Autonomo Regia Vocale & Auto-Ducking (NetBSD 11.1)
+Gestisce fino a 2 microfoni USB indipendenti con compensazione anti-drift (aresample=async=1)
+e sidechain ducking sulla musica, inserendosi in serie via JACK prima di SonoBeam_Capture.
+"""
+
+from dataclasses import asdict, dataclass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import List, Optional, Tuple
+
+BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
+VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
+
+
+@dataclass
+class VoiceMixerConfig:
+    sample_rate: int = 48000
+    jack_bus_name: str = "SonoBeam_VoiceBus"
+    music_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
+    capture_target_prefix: str = "SonoBeam_Capture"
+    local_monitor: bool = True
+    monitor_target_prefix: str = "system:playback"
+
+    # Microfono 1 (Conduttore)
+    mic1_enable: bool = True
+    mic1_mute: bool = False
+    mic1_device: str = "/dev/audio1"
+    mic1_channels: int = 1
+    mic1_gain_db: float = 0.0
+
+    # Microfono 2 (Ospite)
+    mic2_enable: bool = False
+    mic2_mute: bool = False
+    mic2_device: str = "/dev/audio2"
+    mic2_channels: int = 1
+    mic2_gain_db: float = 0.0
+
+    # Parametri Auto-Ducking (Sidechain)
+    duck_enable: bool = True
+    duck_threshold_db: float = -28.0
+    duck_reduction_db: float = -12.0
+    duck_attack_ms: float = 20.0
+    duck_release_ms: float = 450.0
+
+
+def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write(json.dumps(asdict(cfg), indent=2, ensure_ascii=False) + "\n")
+
+
+def load_voice_config(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
+    if not os.path.exists(path):
+        return VoiceMixerConfig()
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            raw = json.load(fp)
+        valid = {k: v for k, v in raw.items() if k in VoiceMixerConfig.__dataclass_fields__}
+        return VoiceMixerConfig(**valid)
+    except (OSError, ValueError, TypeError):
+        return VoiceMixerConfig()
+
+
+def find_ffmpeg_bin() -> Optional[str]:
+    for candidate in ("ffmpeg6", "ffmpeg", "ffmpeg4"):
+        path = shutil.which(candidate)
+        if path:
+            return path
+    return None
+
+
+def is_jack_running() -> bool:
+    lsp_bin = shutil.which("jack_lsp")
+    if not lsp_bin:
+        return False
+    try:
+        res = subprocess.run([lsp_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _port_sort_key(port_name: str) -> Tuple[int, str]:
+    low = port_name.lower()
+    m = re.search(r"(\d+)$", low)
+    if m:
+        return (int(m.group(1)), low)
+    if low.endswith(("_fl", ":fl", "_l", ":l", "left")):
+        return (1, low)
+    if low.endswith(("_fr", ":fr", "_r", ":r", "right")):
+        return (2, low)
+    return (99, low)
+
+
+def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, int]:
+    """
+    Se active=True: inserisce SonoBeam_VoiceBus in serie tra Strawberry e SonoBeam_Capture,
+    scollegando l'eventuale collegamento diretto Strawberry -> SonoBeam_Capture.
+    Se active=False: scollega il bus voce e ripristina Strawberry -> SonoBeam_Capture.
+    """
+    lsp_bin = shutil.which("jack_lsp")
+    conn_bin = shutil.which("jack_connect")
+    disc_bin = shutil.which("jack_disconnect")
+    if not lsp_bin or not conn_bin or not disc_bin:
+        return 0, 0
+
+    try:
+        res = subprocess.run([lsp_bin, "-c", "-p"], capture_output=True, text=True, timeout=1.5, check=False)
+        if res.returncode != 0:
+            return 0, 0
+    except (OSError, subprocess.SubprocessError):
+        return 0, 0
+
+    out_ports: List[str] = []
+    in_ports: List[str] = []
+    links: set[Tuple[str, str]] = set()
+    cur: Optional[str] = None
+
+    for line in res.stdout.splitlines():
+        if not line.startswith((" ", "\t")):
+            cur = line.strip()
+        elif cur:
+            st = line.strip()
+            if st.startswith("properties:"):
+                props = st.split(":", 1)[1]
+                if "output" in props:
+                    out_ports.append(cur)
+                if "input" in props:
+                    in_ports.append(cur)
+            elif ":" in st:
+                links.add((cur, st))
+                links.add((st, cur))
+
+    bus_prefix = f"{cfg.jack_bus_name.strip()}:"
+    cap_prefix = f"{cfg.capture_target_prefix.strip()}:"
+    mon_prefix = f"{cfg.monitor_target_prefix.strip()}:"
+
+    try:
+        src_rx = re.compile(cfg.music_source_pattern.strip() or "strawberry", re.IGNORECASE)
+    except re.error:
+        src_rx = re.compile(re.escape(cfg.music_source_pattern.strip()), re.IGNORECASE)
+
+    matched_music = [
+        p for p in out_ports
+        if not p.startswith(bus_prefix) and not p.startswith(cap_prefix) and src_rx.search(p)
+    ]
+    music_sources: List[str] = []
+    if matched_music:
+        first_client = matched_music[0].split(":", 1)[0] + ":"
+        music_sources = sorted([p for p in matched_music if p.startswith(first_client)], key=_port_sort_key)
+
+    bus_inputs = sorted([p for p in in_ports if p.startswith(bus_prefix)], key=_port_sort_key)
+    bus_outputs = sorted([p for p in out_ports if p.startswith(bus_prefix)], key=_port_sort_key)
+    cap_inputs = sorted([p for p in in_ports if p.startswith(cap_prefix)], key=_port_sort_key)
+    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=_port_sort_key) if (input_ports := in_ports) else []
+
+    in_links = 0
+    out_links = 0
+
+    if active:
+        # 1. Scollega eventuale cavo diretto Musica -> SonoBeam_Capture per evitare doppio audio
+        for m_src in music_sources:
+            for c_dst in cap_inputs:
+                if (m_src, c_dst) in links:
+                    subprocess.run([disc_bin, m_src, c_dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+
+        # 2. Collega Musica -> SonoBeam_VoiceBus:input
+        if music_sources and bus_inputs:
+            for idx, dst in enumerate(bus_inputs):
+                src = music_sources[idx % len(music_sources)]
+                if (src, dst) not in links:
+                    r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    if r.returncode == 0:
+                        in_links += 1
+                else:
+                    in_links += 1
+
+        # 3. Collega SonoBeam_VoiceBus:output -> SonoBeam_Capture:input
+        if bus_outputs and cap_inputs:
+            for idx, dst in enumerate(cap_inputs):
+                src = bus_outputs[idx % len(bus_outputs)]
+                if (src, dst) not in links:
+                    r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    if r.returncode == 0:
+                        out_links += 1
+                else:
+                    out_links += 1
+
+        # 4. Mantiene ascolto locale Musica -> system:playback
+        if cfg.local_monitor and music_sources and mon_inputs:
+            for idx, dst in enumerate(mon_inputs):
+                src = music_sources[idx % len(music_sources)]
+                if (src, dst) not in links:
+                    subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+    else:
+        # Ripristina collegamento diretto Musica -> SonoBeam_Capture
+        if music_sources and cap_inputs:
+            for idx, dst in enumerate(cap_inputs):
+                src = music_sources[idx % len(music_sources)]
+                if (src, dst) not in links:
+                    subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+
+    return in_links, out_links
+def _configure_mic_dev(dev_path: str, rate: int, channels: int) -> None:
+    audioctl_bin = shutil.which("audioctl")
+    if not audioctl_bin:
+        return
+    cmd = [
+        audioctl_bin,
+        "-d",
+        dev_path,
+        "-w",
+        f"record.rate={int(rate)}",
+        f"record.channels={int(channels)}",
+        "record.precision=16",
+        "record.encoding=slinear_le",
+        "record.blk_ms=20",
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
+        if res.returncode != 0:
+            subprocess.run(cmd[:-1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess.Popen], str]:
+    """
+    Avvia il processo ffmpeg autonomo per il bus voce:
+    - Input 0: JACK client (musica da Strawberry)
+    - Input 1..2: Microfoni USB (/dev/audio1, /dev/audio2) con aresample=async=1
+    - Output: JACK client (mix finale verso SonoBeam_Capture)
+    """
+    ffmpeg_bin = find_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return None, "Binario ffmpeg6 / ffmpeg non trovato."
+    if not is_jack_running():
+        return None, "Server JACK non attivo: avvia prima JACK in SonoBeam."
+
+    rate = max(8000, min(192000, int(cfg.sample_rate)))
+    bus_name = (cfg.jack_bus_name or "SonoBeam_VoiceBus").strip() or "SonoBeam_VoiceBus"
+
+    cmd: List[str] = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "warning",
+        "-f",
+        "jack",
+        "-ac",
+        "2",
+        "-i",
+        bus_name,
+    ]
+
+    active_mics: List[Tuple[int, str, float]] = []
+    mic_defs = [
+        (1, cfg.mic1_enable and not cfg.mic1_mute, (cfg.mic1_device or "/dev/audio1").strip(), int(cfg.mic1_channels), float(cfg.mic1_gain_db)),
+        (2, cfg.mic2_enable and not cfg.mic2_mute, (cfg.mic2_device or "/dev/audio2").strip(), int(cfg.mic2_channels), float(cfg.mic2_gain_db)),
+    ]
+
+    for m_id, m_active, m_dev, m_ch, m_gain in mic_defs:
+        if not m_active or not m_dev:
+            continue
+        safe_ch = max(1, min(2, m_ch))
+        _configure_mic_dev(m_dev, rate, safe_ch)
+        try:
+            fd = os.open(m_dev, os.O_RDONLY | os.O_NONBLOCK)
+            os.close(fd)
+            in_idx = 1 + len(active_mics)
+            cmd += [
+                "-thread_queue_size",
+                "512",
+                "-f",
+                "s16le",
+                "-ar",
+                str(rate),
+                "-ac",
+                str(safe_ch),
+                "-i",
+                m_dev,
+            ]
+            active_mics.append((in_idx, f"Mic{m_id}", m_gain))
+        except OSError:
+            pass
+
+    fc: List[str] = [f"[0:a]aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo[music_f]"]
+
+    if active_mics:
+        mic_nodes: List[str] = []
+        for idx_in, _label, gain_db in active_mics:
+            node = f"[v{idx_in}]"
+            filters = [
+                "aresample=async=1:first_pts=0",
+                f"aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo",
+            ]
+            if abs(gain_db) >= 0.1:
+                filters.append(f"volume={gain_db:.1f}dB")
+            fc.append(f"[{idx_in}:a]{','.join(filters)}{node}")
+            mic_nodes.append(node)
+
+        if len(mic_nodes) == 1:
+            fc.append(f"{mic_nodes[0]}anull[voice_bus]")
+        else:
+            fc.append(f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0[voice_bus]")
+
+        if cfg.duck_enable:
+            th_db = max(-60.0, min(-5.0, float(cfg.duck_threshold_db)))
+            th_lin = 10.0 ** (th_db / 20.0)
+            red_db = max(1.0, min(30.0, abs(float(cfg.duck_reduction_db))))
+            ratio = max(1.5, min(20.0, 1.0 + (red_db / 2.5)))
+            att = max(2.0, min(250.0, float(cfg.duck_attack_ms)))
+            rel = max(50.0, min(3000.0, float(cfg.duck_release_ms)))
+
+            fc.append("[voice_bus]asplit=2[v_sc][v_mix]")
+            fc.append(
+                f"[music_f][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio={ratio:.2f}:"
+                f"attack={att:.1f}:release={rel:.1f}:makeup=1[music_duck]"
+            )
+            fc.append("[music_duck][v_mix]amix=inputs=2:duration=first:normalize=0[out_bus]")
+        else:
+            fc.append("[music_f][voice_bus]amix=inputs=2:duration=first:normalize=0[out_bus]")
+    else:
+        fc.append("[music_f]anull[out_bus]")
+
+    cmd += [
+        "-filter_complex",
+        ";".join(fc),
+        "-map",
+        "[out_bus]",
+        "-f",
+        "jack",
+        bus_name,
+    ]
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        m_desc = "+".join(m[1] for m in active_mics) if active_mics else "Bypass (nessun mic attivo)"
+        return proc, f"Bus Voce attivo: {m_desc}" + (" [DUCKING ON]" if (active_mics and cfg.duck_enable) else "")
+    except OSError as exc:
+        return None, f"Errore avvio ffmpeg VoiceBus: {exc}"
+def _safe_int(val, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(str(val).strip())
+    except (ValueError, TypeError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+def _safe_float(val, default: float, lo: float, hi: float) -> float:
+    try:
+        n = float(str(val).replace(",", ".").strip())
+    except (ValueError, TypeError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+class SonoBeamVoiceApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("SonoBeam Voice — Regia Microfoni & Auto-Ducking (NetBSD 11.1)")
+        self.root.geometry("760x490")
+        self.root.resizable(False, False)
+
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        self.cfg = load_voice_config()
+        self.bus_active = False
+        self.stop_event = threading.Event()
+        self.worker_thread: Optional[threading.Thread] = None
+        self.restart_requested = False
+        self.state_lock = threading.Lock()
+        self.active_proc: Optional[subprocess.Popen] = None
+        self.status_msg = "Pronto (Bus Voce in Standby — percorso diretto Strawberry -> SonoBeam)"
+
+        self.var_rate = tk.StringVar(value=str(self.cfg.sample_rate))
+        self.var_bus_name = tk.StringVar(value=self.cfg.jack_bus_name)
+        self.var_music_pat = tk.StringVar(value=self.cfg.music_source_pattern)
+        self.var_cap_target = tk.StringVar(value=self.cfg.capture_target_prefix)
+        self.var_local_mon = tk.BooleanVar(value=self.cfg.local_monitor)
+
+        self.var_m1_en = tk.BooleanVar(value=self.cfg.mic1_enable)
+        self.var_m1_mute = tk.BooleanVar(value=self.cfg.mic1_mute)
+        self.var_m1_dev = tk.StringVar(value=self.cfg.mic1_device)
+        self.var_m1_ch = tk.StringVar(value=str(self.cfg.mic1_channels))
+        self.var_m1_gain = tk.StringVar(value=f"{self.cfg.mic1_gain_db:.1f}")
+
+        self.var_m2_en = tk.BooleanVar(value=self.cfg.mic2_enable)
+        self.var_m2_mute = tk.BooleanVar(value=self.cfg.mic2_mute)
+        self.var_m2_dev = tk.StringVar(value=self.cfg.mic2_device)
+        self.var_m2_ch = tk.StringVar(value=str(self.cfg.mic2_channels))
+        self.var_m2_gain = tk.StringVar(value=f"{self.cfg.mic2_gain_db:.1f}")
+
+        self.var_duck_en = tk.BooleanVar(value=self.cfg.duck_enable)
+        self.var_duck_th = tk.StringVar(value=f"{self.cfg.duck_threshold_db:.1f}")
+        self.var_duck_red = tk.StringVar(value=f"{self.cfg.duck_reduction_db:.1f}")
+        self.var_duck_att = tk.StringVar(value=f"{self.cfg.duck_attack_ms:.0f}")
+        self.var_duck_rel = tk.StringVar(value=f"{self.cfg.duck_release_ms:.0f}")
+
+        self._build_ui()
+        self._refresh_leds()
+        self._poll_status()
+
+    def _build_ui(self):
+        hdr = ttk.Frame(self.root)
+        hdr.pack(fill="x", padx=10, pady=(8, 4))
+
+        tk.Label(
+            hdr,
+            text="SonoBeam Voice — Mixer 2 Microfoni & Auto-Ducking",
+            font=("Arial", 11, "bold"),
+        ).pack(side="left")
+
+        self.btn_master = tk.Button(
+            hdr,
+            text="ATTIVA BUS VOCE",
+            command=self.toggle_bus,
+            bg="#007700",
+            fg="#ffffff",
+            font=("Arial", 9, "bold"),
+            padx=14,
+            pady=3,
+        )
+        self.btn_master.pack(side="right")
+
+        f_rt = ttk.LabelFrame(self.root, text="Routing in Serie JACK & Clock Master")
+        f_rt.pack(fill="x", padx=10, pady=4)
+
+        r_rt1 = ttk.Frame(f_rt)
+        r_rt1.pack(fill="x", padx=8, pady=4)
+        ttk.Label(r_rt1, text="Rate (Hz):").pack(side="left")
+        ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=7).pack(side="left", padx=(4, 10))
+        ttk.Label(r_rt1, text="Sorgente Musica:").pack(side="left")
+        ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=22).pack(side="left", padx=(4, 10))
+        ttk.Label(r_rt1, text="Destinazione:").pack(side="left")
+        ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=18).pack(side="left", padx=(4, 10))
+        ttk.Checkbutton(r_rt1, text="Ascolto Locale", variable=self.var_local_mon).pack(side="left")
+
+        self.mics_row = ttk.Frame(self.root)
+        self.mics_row.pack(fill="x", padx=10, pady=4)
+
+        f_m1 = ttk.LabelFrame(self.mics_row, text="Microfono 1 — Conduttore (Anti-Drift Async)")
+        f_m1.pack(side="left", fill="both", expand=True, padx=(0, 5))
+
+        r_m1_top = ttk.Frame(f_m1)
+        r_m1_top.pack(fill="x", padx=8, pady=4)
+        self.cv_m1 = tk.Canvas(r_m1_top, width=14, height=14, highlightthickness=0)
+        self.cv_m1.pack(side="left", padx=(0, 6))
+        self.led_m1 = self.cv_m1.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+        ttk.Checkbutton(r_m1_top, text="Abilita Mic 1", variable=self.var_m1_en, command=self._on_live_param_change).pack(side="left")
+        self.btn_m1_mute = tk.Button(r_m1_top, text="ON AIR", width=9, font=("Arial", 8, "bold"), command=lambda: self._toggle_mute(1))
+        self.btn_m1_mute.pack(side="right")
+
+        r_m1_dev = ttk.Frame(f_m1)
+        r_m1_dev.pack(fill="x", padx=8, pady=3)
+        ttk.Label(r_m1_dev, text="Device USB:", width=11).pack(side="left")
+        ttk.Entry(r_m1_dev, textvariable=self.var_m1_dev, width=14).pack(side="left", padx=(0, 8))
+        ttk.Label(r_m1_dev, text="Ch:").pack(side="left")
+        ttk.Combobox(r_m1_dev, textvariable=self.var_m1_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=4)
+
+        r_m1_gain = ttk.Frame(f_m1)
+        r_m1_gain.pack(fill="x", padx=8, pady=(3, 6))
+        ttk.Label(r_m1_gain, text="Gain Trim (dB):", width=14).pack(side="left")
+        ttk.Combobox(
+            r_m1_gain,
+            textvariable=self.var_m1_gain,
+            values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
+            width=7,
+        ).pack(side="left", padx=4)
+        ttk.Button(r_m1_gain, text="Applica Ora", command=self._on_live_param_change).pack(side="right")
+        f_m2 = ttk.LabelFrame(self.mics_row, text="Microfono 2 — Ospite (Anti-Drift Async)")
+        f_m2.pack(side="right", fill="both", expand=True, padx=(5, 0))
+
+        r_m2_top = ttk.Frame(f_m2)
+        r_m2_top.pack(fill="x", padx=8, pady=4)
+        self.cv_m2 = tk.Canvas(r_m2_top, width=14, height=14, highlightthickness=0)
+        self.cv_m2.pack(side="left", padx=(0, 6))
+        self.led_m2 = self.cv_m2.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+        ttk.Checkbutton(r_m2_top, text="Abilita Mic 2", variable=self.var_m2_en, command=self._on_live_param_change).pack(side="left")
+        self.btn_m2_mute = tk.Button(r_m2_top, text="ON AIR", width=9, font=("Arial", 8, "bold"), command=lambda: self._toggle_mute(2))
+        self.btn_m2_mute.pack(side="right")
+
+        r_m2_dev = ttk.Frame(f_m2)
+        r_m2_dev.pack(fill="x", padx=8, pady=3)
+        ttk.Label(r_m2_dev, text="Device USB:", width=11).pack(side="left")
+        ttk.Entry(r_m2_dev, textvariable=self.var_m2_dev, width=14).pack(side="left", padx=(0, 8))
+        ttk.Label(r_m2_dev, text="Ch:").pack(side="left")
+        ttk.Combobox(r_m2_dev, textvariable=self.var_m2_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=4)
+
+        r_m2_gain = ttk.Frame(f_m2)
+        r_m2_gain.pack(fill="x", padx=8, pady=(3, 6))
+        ttk.Label(r_m2_gain, text="Gain Trim (dB):", width=14).pack(side="left")
+        ttk.Combobox(
+            r_m2_gain,
+            textvariable=self.var_m2_gain,
+            values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
+            width=7,
+        ).pack(side="left", padx=4)
+        ttk.Button(r_m2_gain, text="Applica Ora", command=self._on_live_param_change).pack(side="right")
+
+        f_dk = ttk.LabelFrame(self.root, text="Auto-Ducking Intelligente (Sidechain Compress sulla Base Musicale)")
+        f_dk.pack(fill="x", padx=10, pady=4)
+
+        r_dk1 = ttk.Frame(f_dk)
+        r_dk1.pack(fill="x", padx=8, pady=4)
+        self.cv_dk = tk.Canvas(r_dk1, width=14, height=14, highlightthickness=0)
+        self.cv_dk.pack(side="left", padx=(0, 6))
+        self.led_dk = self.cv_dk.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+        ttk.Checkbutton(r_dk1, text="Abilita Auto-Ducking Voce -> Musica", variable=self.var_duck_en, command=self._on_live_param_change).pack(side="left")
+        ttk.Button(r_dk1, text="Salva Configurazione Regia", command=self._save_ui_config).pack(side="right")
+
+        r_dk2 = ttk.Frame(f_dk)
+        r_dk2.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Label(r_dk2, text="Soglia Voce (dB):").pack(side="left")
+        ttk.Combobox(r_dk2, textvariable=self.var_duck_th, values=["-40.0", "-35.0", "-30.0", "-28.0", "-25.0", "-20.0", "-15.0"], width=6).pack(side="left", padx=(4, 12))
+        ttk.Label(r_dk2, text="Attenuazione Musica (dB):").pack(side="left")
+        ttk.Combobox(r_dk2, textvariable=self.var_duck_red, values=["-6.0", "-9.0", "-12.0", "-15.0", "-18.0", "-24.0"], width=6).pack(side="left", padx=(4, 12))
+        ttk.Label(r_dk2, text="Attacco (ms):").pack(side="left")
+        ttk.Combobox(r_dk2, textvariable=self.var_duck_att, values=["5", "10", "20", "35", "50"], width=5).pack(side="left", padx=(4, 12))
+        ttk.Label(r_dk2, text="Rilascio (ms):").pack(side="left")
+        ttk.Combobox(r_dk2, textvariable=self.var_duck_rel, values=["200", "300", "450", "600", "900", "1200"], width=5).pack(side="left", padx=4)
+
+        f_st = ttk.LabelFrame(self.root, text="Stato Regia Vocale & Connessioni JACK")
+        f_st.pack(fill="both", expand=True, padx=10, pady=(4, 8))
+
+        self.lbl_status = tk.Label(
+            f_st,
+            text=self.status_msg,
+            font=("Arial", 9, "bold"),
+            fg="#333333",
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        )
+        self.lbl_status.pack(fill="both", expand=True, padx=8, pady=6)
+
+    def _collect_cfg(self) -> VoiceMixerConfig:
+        return VoiceMixerConfig(
+            sample_rate=_safe_int(self.var_rate.get(), 48000, 8000, 192000),
+            jack_bus_name=self.var_bus_name.get().strip() or "SonoBeam_VoiceBus",
+            music_source_pattern=self.var_music_pat.get().strip() or "strawberry|gst-launch|jackaudiosink",
+            capture_target_prefix=self.var_cap_target.get().strip() or "SonoBeam_Capture",
+            local_monitor=bool(self.var_local_mon.get()),
+            mic1_enable=bool(self.var_m1_en.get()),
+            mic1_mute=bool(self.var_m1_mute.get()),
+            mic1_device=self.var_m1_dev.get().strip() or "/dev/audio1",
+            mic1_channels=_safe_int(self.var_m1_ch.get(), 1, 1, 2),
+            mic1_gain_db=_safe_float(self.var_m1_gain.get(), 0.0, -24.0, 24.0),
+            mic2_enable=bool(self.var_m2_en.get()),
+            mic2_mute=bool(self.var_m2_mute.get()),
+            mic2_device=self.var_m2_device.get().strip() or "/dev/audio2",
+            mic2_channels=_safe_int(self.var_m2_ch.get(), 1, 1, 2),
+            mic2_gain_db=_safe_float(self.var_m2_gain.get(), 0.0, -24.0, 24.0),
+            duck_enable=bool(self.var_duck_en.get()),
+            duck_threshold_db=_safe_float(self.var_duck_th.get(), -28.0, -60.0, -5.0),
+            duck_reduction_db=_safe_float(self.var_duck_red.get(), -12.0, -30.0, -1.0),
+            duck_attack_ms=_safe_float(self.var_duck_att.get(), 20.0, 2.0, 250.0),
+            duck_release_ms=_safe_float(self.var_duck_rel.get(), 450.0, 50.0, 3000.0),
+        )
+
+    def _save_ui_config(self):
+        cfg = self._collect_cfg()
+        try:
+            save_voice_config(cfg)
+            messagebox.showinfo("Configurazione Salvata", f"Impostazioni regia salvate in:\n{VOICE_CONFIG_PATH}")
+        except OSError as exc:
+            messagebox.showerror("Errore Salvataggio", f"Impossibile salvare:\n{exc}")
+
+    def _toggle_mute(self, mic_num: int):
+        if mic_num == 1:
+            self.var_m1_mute.set(not self.var_m1_mute.get())
+        else:
+            self.var_m2_mute.set(not self.var_m2_mute.get())
+        self._on_live_param_change()
+
+    def _on_live_param_change(self):
+        self._refresh_leds()
+        if self.bus_active:
+            with self.state_lock:
+                self.restart_requested = True
+
+    def _refresh_leds(self):
+        m1_on = self.var_m1_en.get() and not self.var_m1_mute.get()
+        m2_on = self.var_m2_en.get() and not self.var_m2_mute.get()
+        self.cv_m1.itemconfig(self.led_m1, fill="#00FF00" if m1_on else ("#FF8800" if self.var_m1_en.get() else "#555555"))
+        self.cv_m2.itemconfig(self.led_m2, fill="#00FF00" if m2_on else ("#FF8800" if self.var_m2_en.get() else "#555555"))
+        self.cv_dk.itemconfig(self.led_dk, fill="#00FF00" if self.var_duck_en.get() else "#555555")
+
+        if self.var_m1_mute.get():
+            self.btn_m1_mute.configure(text="MUTED", bg="#cc0000", fg="#ffffff")
+        else:
+            self.btn_m1_mute.configure(text="ON AIR", bg="#007700", fg="#ffffff")
+
+        if self.var_m2_mute.get():
+            self.btn_m2_mute.configure(text="MUTED", bg="#cc0000", fg="#ffffff")
+        else:
+            self.btn_m2_mute.configure(text="ON AIR", bg="#007700", fg="#ffffff")
+
+    def toggle_bus(self):
+        if not self.bus_active:
+            if not is_jack_running():
+                messagebox.showerror(
+                    "Server JACK Non Attivo",
+                    "Avvia prima il server JACK nella scheda 'JACK & Ascolto Locale' di SonoBeam.",
+                )
+                return
+            if self.worker_thread and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=2.0)
+            self.stop_event = threading.Event()
+            ev = self.stop_event
+            self.bus_active = True
+            self.btn_master.configure(text="DISATTIVA BUS VOCE", bg="#cc0000")
+            self.worker_thread = threading.Thread(target=self._bus_loop, args=(ev,), daemon=True)
+            self.worker_thread.start()
+        else:
+            self.stop_event.set()
+            self.bus_active = False
+            self.btn_master.configure(text="ATTIVA BUS VOCE", bg="#007700")
+
+    def _bus_loop(self, stop_ev: threading.Event):
+        proc: Optional[subprocess.Popen] = None
+        last_route = 0.0
+
+        try:
+            while not stop_ev.is_set():
+                with self.state_lock:
+                    need_restart = self.restart_requested
+                    self.restart_requested = False
+
+                if need_restart and proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    proc = None
+
+                if proc is None or proc.poll() is not None:
+                    cfg = self._collect_cfg()
+                    proc, msg = build_voice_bus_pipeline(cfg)
+                    with self.state_lock:
+                        self.active_proc = proc
+                        self.status_msg = msg
+                    if proc is None:
+                        time.sleep(1.0)
+                        continue
+                    time.sleep(0.20)
+                    in_l, out_l = route_voice_bus_in_series(cfg, active=True)
+                    last_route = time.monotonic()
+                    with self.state_lock:
+                        self.status_msg = f"{msg} | Porte JACK collegate: {in_l} IN, {out_l} OUT"
+
+                now = time.monotonic()
+                if now - last_route >= 1.2:
+                    last_route = now
+                    cfg = self._collect_cfg()
+                    route_voice_bus_in_series(cfg, active=True)
+
+                time.sleep(0.10)
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                except OSError:
+                    pass
+            cfg_end = self._collect_cfg()
+            route_voice_bus_in_series(cfg_end, active=False)
+            with self.state_lock:
+                self.active_proc = None
+                self.status_msg = "Bus Voce disattivato — ripristinato percorso diretto Strawberry -> SonoBeam"
+
+    def _poll_status(self):
+        with self.state_lock:
+            msg = self.status_msg
+        self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
+        self.root.after(120, self._poll_status)
+
+    def on_close(self):
+        self.stop_event.set()
+        with self.state_lock:
+            p = self.active_proc
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.worker_thread.join(timeout=2.0)
+        route_voice_bus_in_series(self._collect_cfg(), active=False)
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    app = SonoBeamVoiceApp(root)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    if "--autostart" in sys.argv:
+        root.after(150, app.toggle_bus)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
