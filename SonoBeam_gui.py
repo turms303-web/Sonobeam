@@ -32,21 +32,30 @@ from Sonobeam import (
     ServerConfig,
     VuMeterState,
     adapt_codec_to_tier,
+    apply_gain_f32,
     apply_gain_pcm16,
     build_ffmpeg_encoder,
+    build_jack_capture,
     configure_netbsd_audio,
     detect_ffmpeg_encoders,
+    detect_ffmpeg_jack_input,
     effective_quality_summary,
     initialize_config_env,
+    is_jack_running,
     is_pad_loopback_active,
     load_full_config,
+    read_jack_status,
     read_netbsd_audio_status,
     remove_if_exists,
     restore_config_from_backup,
     poll_strawberry_dbus,
     save_full_config,
     set_pad_loopback_state,
+    start_jack_server,
+    stop_jack_server,
+    sync_jack_routing,
     update_vu_meter,
+    update_vu_meter_f32,
 )
 
 DETTAGLI_TECNICI = {
@@ -76,13 +85,21 @@ DETTAGLI_TECNICI = {
         "- Famiglia 44.1 kHz (22050 / 44100 Hz): frequenza nativa CD, ideale per MP3 e archivi 44.1k.\n"
         "- Quantum / Blocco Kernel (record.blk_ms): dimensione in millisecondi dei blocchi DMA del kernel audio(4) (es. 20 ms)."
     ),
-    "pad-loopback": (
+       "pad-loopback": (
         "• Dispositivo Virtuale Loopback NetBSD (pad(4) / 10-pad-loopback.conf):\n"
         "- Permette di catturare l'audio riprodotto da player come Strawberry su NetBSD impostando /dev/pad0 come uscita nel player e sorgente in SonoBeam.\n"
         "- Attivo (.conf) / Disattivato (.disable): gestisce il profilo interno di SonoBeam in ~/.config/sonobeam/."
     ),
+    "jack-32bit": (
+        "• Catena Studio 32-bit Float (JACK Audio Server) & Ascolto Locale:\n"
+        "- Cattura PCM nativo a 32-bit float (f32le) direttamente dal server JACK senza troncamento a 16 bit di pad(4), con elaborazione interna DSP a 64-bit IEEE 754.\n"
+        "- Driver 'sun': usa la scheda audio NetBSD per l'ascolto locale simultaneo (system:playback_1/2) e lo streaming.\n"
+        "- Driver 'dummy': regia digitale silenziosa senza occupare l'hardware audio.\n"
+        "- Configurazione Strawberry: Impostazioni -> Backend -> Dispositivo di uscita -> JACK Audio Connection Kit."
+    ),
 
     "preset-tx-96": (
+
         "• Preset 96 kbps TX (Bassa Banda — Opus / Vorbis Privilegiati):\n"
         "- Privilegia Opus 96 kbps VBR (48 kHz) con filtro SoXR anti-ringing a fase minima e dither disattivato.\n"
         "- Se cambi codec manualmente dopo aver attivato questo preset, il sistema adatta automaticamente i parametri a 96 kbps (con MP3 in Joint Stereo)."
@@ -267,6 +284,20 @@ class SonoBeamTkApp:
         self.var_kernel_blk_ms = tk.StringVar(value="20")
         self.var_pad_active = tk.BooleanVar(value=is_pad_loopback_active())
         self.var_pad_dev = tk.StringVar(value="/dev/pad0")
+
+        # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
+        self.jack_server_proc: subprocess.Popen | None = None
+        self.has_ffmpeg_jack = detect_ffmpeg_jack_input()
+        self.var_capture_backend = tk.StringVar(value="netbsd")
+        self.var_jack_client = tk.StringVar(value="SonoBeam_Capture")
+        self.var_jack_driver = tk.StringVar(value="sun")
+        self.var_jack_device = tk.StringVar(value="/dev/audio")
+        self.var_jack_period = tk.StringVar(value="1024")
+        self.var_jack_nperiods = tk.StringVar(value="2")
+        self.var_jack_auto_src = tk.BooleanVar(value=True)
+        self.var_jack_src_pattern = tk.StringVar(value="strawberry|gst-launch|jackaudiosink")
+        self.var_jack_local_mon = tk.BooleanVar(value=True)
+        self.var_jack_mon_target = tk.StringVar(value="system:playback")
 
         # Server & Protocollo
         self.var_proto = tk.StringVar(value="icecast")
@@ -738,7 +769,103 @@ class SonoBeamTkApp:
         self.lbl_pad_path = tk.Label(f_pad, text="", font=("Arial", 9, "italic"))
         self.lbl_pad_path.pack(anchor="w", padx=10, pady=(2, 6))
 
-        # --- TAB 6: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
+        # --- TAB 6: JACK AUDIO SERVER (32-BIT FLOAT) & ASCOLTO LOCALE ---
+        tab_jack = ttk.Frame(self.notebook)
+        self.notebook.add(tab_jack, text="JACK & Ascolto Locale")
+
+        tk.Label(
+            tab_jack,
+            text="Catena Studio 32-bit Float (f32le) -> DSP 64-bit e Routing Ascolto Locale (Strawberry / Casse / Cuffie)",
+            font=("Arial", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=6)
+
+        f_jb = ttk.LabelFrame(tab_jack, text="Selezione Backend di Cattura Audio")
+        f_jb.pack(fill="x", padx=10, pady=4)
+
+        r_jb1 = ttk.Frame(f_jb)
+        r_jb1.pack(fill="x", padx=10, pady=4)
+        self.cv_backend_jack = tk.Canvas(r_jb1, width=14, height=14, highlightthickness=0)
+        self.cv_backend_jack.pack(side="left", padx=(0, 6))
+        self.led_backend_jack = self.cv_backend_jack.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+
+        ttk.Radiobutton(
+            r_jb1,
+            text="NetBSD Kernel audio(4) / pad(4) [16-bit s16le]",
+            variable=self.var_capture_backend,
+            value="netbsd",
+            command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")],
+        ).pack(side="left", padx=(0, 16))
+
+        ttk.Radiobutton(
+            r_jb1,
+            text="JACK Audio Server [32-bit Float f32le]",
+            variable=self.var_capture_backend,
+            value="jack",
+            command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("jack-32bit")],
+        ).pack(side="left", padx=(0, 12))
+
+        tk.Label(
+            r_jb1,
+            text="[ffmpeg -f jack OK]" if self.has_ffmpeg_jack else "[ffmpeg senza -f jack]",
+            font=("Arial", 8, "bold"),
+            fg="#007700" if self.has_ffmpeg_jack else "#cc0000",
+        ).pack(side="right")
+
+        f_js = ttk.LabelFrame(tab_jack, text="Controllo Demone Server JACK (jackd su NetBSD)")
+        f_js.pack(fill="x", padx=10, pady=4)
+
+        r_js1 = ttk.Frame(f_js)
+        r_js1.pack(fill="x", padx=10, pady=4)
+        self.cv_jack_srv = tk.Canvas(r_js1, width=14, height=14, highlightthickness=0)
+        self.cv_jack_srv.pack(side="left", padx=(0, 6))
+        self.led_jack_srv = self.cv_jack_srv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+
+        ttk.Label(r_js1, text="Driver:").pack(side="left")
+        ttk.Combobox(r_js1, textvariable=self.var_jack_driver, values=["sun", "dummy"], state="readonly", width=8).pack(side="left", padx=(4, 12))
+        ttk.Label(r_js1, text="Device (sun):").pack(side="left")
+        ttk.Entry(r_js1, textvariable=self.var_jack_device, width=13).pack(side="left", padx=(4, 12))
+        ttk.Label(r_js1, text="Period:").pack(side="left")
+        ttk.Combobox(r_js1, textvariable=self.var_jack_period, values=["256", "512", "1024", "2048", "4096"], state="readonly", width=6).pack(side="left", padx=(4, 12))
+        ttk.Label(r_js1, text="Nperiods:").pack(side="left")
+        ttk.Combobox(r_js1, textvariable=self.var_jack_nperiods, values=["2", "3", "4"], state="readonly", width=4).pack(side="left", padx=(4, 12))
+        ttk.Label(r_js1, text="Client:").pack(side="left")
+        ttk.Entry(r_js1, textvariable=self.var_jack_client, width=18).pack(side="left", padx=4)
+
+        r_js2 = ttk.Frame(f_js)
+        r_js2.pack(fill="x", padx=10, pady=(2, 6))
+        ttk.Button(r_js2, text="Avvia Server JACK", command=self._start_jack_ui).pack(side="left", padx=(0, 6))
+        ttk.Button(r_js2, text="Ferma Server JACK", command=self._stop_jack_ui).pack(side="left", padx=6)
+        ttk.Button(r_js2, text="Ispeziona Porte (jack_lsp -c)", command=self._inspect_jack_live).pack(side="left", padx=6)
+        self.lbl_jack_state = tk.Label(r_js2, text="Stato jackd: verifica...", font=("Arial", 9, "italic"), fg="#444444")
+        self.lbl_jack_state.pack(side="left", padx=12)
+
+        f_jr = ttk.LabelFrame(tab_jack, text="Router Audio: Cattura Broadcast 32-bit & Ascolto Locale Simultaneo")
+        f_jr.pack(fill="x", padx=10, pady=4)
+
+        self.cv_jack_src, self.led_jack_src, _ = self._make_led_check(
+            f_jr,
+            "Auto-connetti Sorgente (Strawberry / GStreamer) -> SonoBeam_Capture (32-bit float)",
+            self.var_jack_auto_src,
+            "jack-32bit",
+        )
+        r_jr1 = ttk.Frame(f_jr)
+        r_jr1.pack(fill="x", padx=28, pady=(0, 4))
+        ttk.Label(r_jr1, text="Filtro Regex Porte Sorgente:", width=26).pack(side="left")
+        ttk.Entry(r_jr1, textvariable=self.var_jack_src_pattern, width=36).pack(side="left", padx=4)
+
+        self.cv_jack_mon, self.led_jack_mon, _ = self._make_led_check(
+            f_jr,
+            "Ascolto Locale Simultaneo: instrada Sorgente -> Uscita Hardware (Casse / Cuffie)",
+            self.var_jack_local_mon,
+            "jack-32bit",
+        )
+        r_jr2 = ttk.Frame(f_jr)
+        r_jr2.pack(fill="x", padx=28, pady=(0, 6))
+        ttk.Label(r_jr2, text="Prefisso Porte Ascolto Locale:", width=26).pack(side="left")
+        ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=22).pack(side="left", padx=4)
+        ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left", padx=10)
+
+        # --- TAB 7: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
         tab_ctrl = ttk.Frame(self.notebook)
         self.notebook.add(tab_ctrl, text="Salvataggio & Diagnostica")
 
@@ -1016,11 +1143,27 @@ class SonoBeamTkApp:
 
         pad_on = is_pad_loopback_active()
         self.var_pad_active.set(pad_on)
+
         if hasattr(self, "cv_pad"):
             self.cv_pad.itemconfig(self.led_pad, fill="#00FF00" if pad_on else "#555555")
             self.lbl_pad_path.config(
                 text=f"File attivo: {PAD_ACTIVE_PATH}" if pad_on else f"File disattivato: {PAD_DISABLED_PATH}",
                 fg="#007700" if pad_on else "#666666",
+            )
+
+        is_jack_mode = (self.var_capture_backend.get().lower() == "jack")
+        if hasattr(self, "cv_backend_jack"):
+            self.cv_backend_jack.itemconfig(self.led_backend_jack, fill="#00FF00" if is_jack_mode else "#555555")
+        if hasattr(self, "cv_jack_src"):
+            self.cv_jack_src.itemconfig(self.led_jack_src, fill="#00FF00" if self.var_jack_auto_src.get() else "#555555")
+        if hasattr(self, "cv_jack_mon"):
+            self.cv_jack_mon.itemconfig(self.led_jack_mon, fill="#00FF00" if self.var_jack_local_mon.get() else "#555555")
+        if hasattr(self, "cv_jack_srv"):
+            jack_up = is_jack_running()
+            self.cv_jack_srv.itemconfig(self.led_jack_srv, fill="#00FF00" if jack_up else "#555555")
+            self.lbl_jack_state.config(
+                text="Stato jackd: ATTIVO (32-bit float pronto)" if jack_up else "Stato jackd: FERMO",
+                fg="#007700" if jack_up else "#666666",
             )
 
         tier = self.var_active_tier.get()
@@ -1098,6 +1241,47 @@ class SonoBeamTkApp:
         self.txt_exp.config(state="normal")
         self.txt_exp.delete("1.0", tk.END)
         self.txt_exp.insert("1.0", f"• Snapshot live kernel NetBSD (audioctl -d {dev} -a):\n{info}")
+        self.txt_exp.config(state="disabled")
+
+    def _start_jack_ui(self):
+        drv = self.var_jack_driver.get().strip() or "sun"
+        dev = self.var_jack_device.get().strip() or "/dev/audio"
+        rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        per = _safe_int(self.var_jack_period.get(), 1024, 64, 8192)
+        nper = _safe_int(self.var_jack_nperiods.get(), 2, 2, 8)
+        proc, msg = start_jack_server(driver=drv, sample_rate=rate, period=per, nperiods=nper, device=dev)
+        if proc is not None:
+            self.jack_server_proc = proc
+        if is_jack_running():
+            sync_jack_routing(self._build_broadcast_config())
+        self._refresh_leds_and_ui()
+        self._set_tech_detail("jack-32bit")
+        self.lbl_jack_state.config(text=msg, fg="#007700" if is_jack_running() else "#885500")
+
+    def _stop_jack_ui(self):
+        msg = stop_jack_server(self.jack_server_proc)
+        self.jack_server_proc = None
+        self._refresh_leds_and_ui()
+        self.lbl_jack_state.config(text=msg, fg="#444444")
+
+    def _apply_jack_routing_now(self):
+        if not is_jack_running():
+            messagebox.showwarning("Server JACK Fermo", "Avvia prima il server JACK per applicare il routing audio.")
+            return
+        cap_n, mon_n = sync_jack_routing(self._build_broadcast_config())
+        self._refresh_leds_and_ui()
+        self._inspect_jack_live()
+        self.lbl_jack_state.config(
+            text=f"Routing aggiornato: {cap_n} porte Cattura, {mon_n} porte Ascolto Locale.",
+            fg="#007700",
+        )
+
+    def _inspect_jack_live(self):
+        info = read_jack_status()
+        self._refresh_leds_and_ui()
+        self.txt_exp.config(state="normal")
+        self.txt_exp.delete("1.0", tk.END)
+        self.txt_exp.insert("1.0", f"• Snapshot Porte & Connessioni JACK (jack_lsp -c):\n{info}")
         self.txt_exp.config(state="disabled")
 
     def _build_server_config(self) -> ServerConfig:
@@ -1216,6 +1400,16 @@ class SonoBeamTkApp:
             dither_method=self.var_dither_method.get(),
             kernel_blk_ms=_safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200),
             pad_device=self.var_pad_dev.get().strip() or "/dev/pad0",
+            capture_backend=self.var_capture_backend.get().strip() or "netbsd",
+            jack_client_name=self.var_jack_client.get().strip() or "SonoBeam_Capture",
+            jack_driver=self.var_jack_driver.get().strip() or "sun",
+            jack_device=self.var_jack_device.get().strip() or "/dev/audio",
+            jack_period=_safe_int(self.var_jack_period.get(), 1024, 64, 8192),
+            jack_nperiods=_safe_int(self.var_jack_nperiods.get(), 2, 2, 8),
+            jack_auto_connect_source=bool(self.var_jack_auto_src.get()),
+            jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|gst-launch|jackaudiosink",
+            jack_local_monitor=bool(self.var_jack_local_mon.get()),
+            jack_monitor_target=self.var_jack_mon_target.get().strip() or "system:playback",
             active_tx_tier=self.var_active_tier.get(),
             input_gain_db=g_in,
             output_gain_db=g_out,
@@ -1265,6 +1459,16 @@ class SonoBeamTkApp:
             self.var_dither_method.set(cfg.dither_method)
             self.var_kernel_blk_ms.set(str(cfg.kernel_blk_ms))
             self.var_pad_dev.set(cfg.pad_device)
+            self.var_capture_backend.set(cfg.capture_backend)
+            self.var_jack_client.set(cfg.jack_client_name)
+            self.var_jack_driver.set(cfg.jack_driver)
+            self.var_jack_device.set(cfg.jack_device)
+            self.var_jack_period.set(str(cfg.jack_period))
+            self.var_jack_nperiods.set(str(cfg.jack_nperiods))
+            self.var_jack_auto_src.set(cfg.jack_auto_connect_source)
+            self.var_jack_src_pattern.set(cfg.jack_source_pattern)
+            self.var_jack_local_mon.set(cfg.jack_local_monitor)
+            self.var_jack_mon_target.set(cfg.jack_monitor_target)
             self.var_gain_in.set(cfg.input_gain_db)
             self.var_gain_out.set(cfg.output_gain_db)
             self.var_auto_dbus.set(cfg.auto_dbus)
@@ -1413,22 +1617,38 @@ class SonoBeamTkApp:
             except OSError:
                 return None
 
+        use_jack = (cfg.capture_backend.lower() == "jack")
+        raw_fmt = "f32le" if use_jack else "s16le"
+        bytes_per_sample = 4 if use_jack else 2
+
         connected = sender.ensure_connected(force=True)
         rec_part = 0
         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
-        enc_proc = build_ffmpeg_encoder(srv, cfg)
-
-        configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
+        enc_proc = build_ffmpeg_encoder(srv, cfg, input_fmt=raw_fmt)
 
         audio_fd = None
-        try:
-            audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            audio_fd = None
-        src_tag = " [TEST 440Hz]" if audio_fd is None else ""
+        jack_cap_proc = None
+        jack_fd = None
+
+        if use_jack:
+            jack_cap_proc = build_jack_capture(cfg)
+            if jack_cap_proc is not None and jack_cap_proc.stdout is not None:
+                jack_fd = jack_cap_proc.stdout.fileno()
+                time.sleep(0.15)
+                sync_jack_routing(cfg)
+                src_tag = " [JACK 32-bit]"
+            else:
+                src_tag = " [TEST 440Hz f32]"
+        else:
+            configure_netbsd_audio(cfg.audio_dev, cfg.sample_rate, cfg.channels, blk_ms=cfg.kernel_blk_ms)
+            try:
+                audio_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                audio_fd = None
+            src_tag = " [TEST 440Hz]" if audio_fd is None else ""
 
         frames_per_block = 1024
-        block_bytes = frames_per_block * cfg.channels * 2
+        block_bytes = frames_per_block * cfg.channels * bytes_per_sample
         fps = max(1, cfg.sample_rate // frames_per_block)
         local_vu = VuMeterState()
         phase = 0.0
@@ -1437,11 +1657,25 @@ class SonoBeamTkApp:
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
         last_dbus_track = ""
+        last_jack_route = time.monotonic()
         block_duration = frames_per_block / max(1, cfg.sample_rate)
         next_tone_tick = time.monotonic()
 
         try:
             while not stop_ev.is_set():
+                now = time.monotonic()
+                if use_jack and (now - last_jack_route >= 2.0):
+                    last_jack_route = now
+                    if jack_cap_proc is None or jack_cap_proc.poll() is not None:
+                        jack_cap_proc = build_jack_capture(cfg)
+                        if jack_cap_proc is not None and jack_cap_proc.stdout is not None:
+                            jack_fd = jack_cap_proc.stdout.fileno()
+                            src_tag = " [JACK 32-bit]"
+                        else:
+                            jack_fd = None
+                            src_tag = " [TEST 440Hz f32]"
+                    if jack_fd is not None:
+                        sync_jack_routing(cfg)
 
                 if sender.consume_encoder_restart() and enc_proc is not None:
                     try:
@@ -1464,14 +1698,13 @@ class SonoBeamTkApp:
                         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
 
                 if enc_proc is None or enc_proc.poll() is not None:
-                    enc_proc = build_ffmpeg_encoder(srv, cfg)
+                    enc_proc = build_ffmpeg_encoder(srv, cfg, input_fmt=raw_fmt)
 
                 with self.state_lock:
                     g_in = self.live_gain_in
                     g_out = self.live_gain_out
                     auto_dbus = self.live_auto_dbus
 
-                now = time.monotonic()
                 can_poll_dbus = False
                 with self.state_lock:
                     if auto_dbus and (now - last_dbus_poll >= 1.5) and not getattr(self, "_dbus_busy", False):
@@ -1506,35 +1739,45 @@ class SonoBeamTkApp:
                 if title_to_push and sender.is_connected():
                     sender.update_song_title(title_to_push)
 
-                if audio_fd is not None:
+                active_fd = jack_fd if use_jack else audio_fd
+                if active_fd is not None:
                     try:
-                        chunk = os.read(audio_fd, block_bytes)
+                        chunk = os.read(active_fd, block_bytes)
                         if chunk:
                             pcm_buffer.extend(chunk)
+                        elif use_jack:
+                            jack_fd = None
+                            src_tag = " [TEST 440Hz f32]"
                     except BlockingIOError:
                         pass
                     except OSError:
-                        try:
-                            os.close(audio_fd)
-                        except OSError:
-                            pass
-                        audio_fd = None
-                        src_tag = " [TEST 440Hz]"
+                        if use_jack:
+                            jack_fd = None
+                            src_tag = " [TEST 440Hz f32]"
+                        else:
+                            try:
+                                os.close(audio_fd)
+                            except OSError:
+                                pass
+                            audio_fd = None
+                            src_tag = " [TEST 440Hz]"
                         next_tone_tick = time.monotonic()
 
                 if len(pcm_buffer) >= block_bytes:
                     pcm = bytes(pcm_buffer[:block_bytes])
                     del pcm_buffer[:block_bytes]
-                elif audio_fd is None:
+                elif active_fd is None:
                     buf = []
                     for _ in range(frames_per_block):
-                        val = int(round(0.063 * math.sin(phase) * 32767.0))
+                        s_val = 0.063 * math.sin(phase)
+                        val = s_val if use_jack else int(round(s_val * 32767.0))
                         phase += 2.0 * math.pi * 440.0 / cfg.sample_rate
                         if phase >= 2.0 * math.pi:
                             phase -= 2.0 * math.pi
                         for _ in range(cfg.channels):
                             buf.append(val)
-                    pcm = struct.pack(f"<{len(buf)}h", *buf)
+                    pack_code = "f" if use_jack else "h"
+                    pcm = struct.pack(f"<{len(buf)}{pack_code}", *buf)
                     next_tone_tick += block_duration
                     sleep_for = next_tone_tick - time.monotonic()
                     if sleep_for > 0:
@@ -1543,9 +1786,14 @@ class SonoBeamTkApp:
                     time.sleep(0.005)
                     continue
 
-                pcm = apply_gain_pcm16(pcm, g_in)
-                pcm = apply_gain_pcm16(pcm, g_out)
-                update_vu_meter(local_vu, pcm, cfg.channels, fps)
+                if use_jack:
+                    pcm = apply_gain_f32(pcm, g_in)
+                    pcm = apply_gain_f32(pcm, g_out)
+                    update_vu_meter_f32(local_vu, pcm, cfg.channels, fps)
+                else:
+                    pcm = apply_gain_pcm16(pcm, g_in)
+                    pcm = apply_gain_pcm16(pcm, g_out)
+                    update_vu_meter(local_vu, pcm, cfg.channels, fps)
 
                 if enc_proc and enc_proc.stdin and enc_proc.stdout:
                     try:
@@ -1596,11 +1844,20 @@ class SonoBeamTkApp:
                     )
 
         finally:
+            if jack_cap_proc is not None:
+                try:
+                    jack_cap_proc.terminate()
+                    jack_cap_proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    jack_cap_proc.kill()
+                except OSError:
+                    pass
             if audio_fd is not None:
                 try:
                     os.close(audio_fd)
                 except OSError:
                     pass
+
             if enc_proc:
                 try:
                     if enc_proc.stdin:
@@ -1657,6 +1914,9 @@ class SonoBeamTkApp:
             sender.close()
         if self.worker_thread and self.worker_thread.is_alive():
             self.worker_thread.join(timeout=1.5)
+        if self.jack_server_proc is not None:
+            stop_jack_server(self.jack_server_proc)
+            self.jack_server_proc = None
         self.root.destroy()
 
 def main():
