@@ -1,6 +1,3 @@
-<img width="1024" height="1024" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/003a523c-3745-462c-b1b7-24428cd9da45" />
-
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
 **SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`) e un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`):
@@ -35,7 +32,7 @@
 * **`dbus`** (per l'acquisizione automatica dei titoli da Strawberry)
 
 ### Dipendenze opzionali per la catena 32-bit Float, Ascolto Locale & Regia Voce (JACK)
-* **`jack`** (`jack-audio-connection-kit`: fornisce `jackd`, `jack_lsp`, `jack_connect`, `jack_disconnect`)
+* **`jack`** (`jack-audio-connection-kit`: fornisce `jackd`, `jack_lsp`, `jack_connect`, `jack_disconnect`, `jack_samplerate`)
 * **`gst-plugins1-jack`** (plugin GStreamer per selezionare JACK come uscita audio in Strawberry)
 * **`ffmpeg6`** (o `ffmpeg`) con demuxer/muxer `-f jack` abilitato
 
@@ -56,7 +53,7 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 2. **Codec (Ordine Gerarchico)**:
    * **1. Opus** (Priorità massima, nativo 48 kHz, VBR/CBR/Constrained VBR, frame `2.5`–`60` ms, complessità `0`–`10`).
    * **2. Ogg Vorbis** (VBR `Q0`–`Q10`, CBR, ABR).
-   * **3. AAC / HE-AAC** (`aac_lc`, `he_aac`, `he_aac_v2`, ADTS).
+   * **3. AAC / HE-AAC** (`aac_lc` nativo; `he_aac` e `he_aac_v2` se `ffmpeg` dispone di `libfdk_aac`, ADTS).
    * **4. MP3 (LAME)** (Joint Stereo fino a 192 kbps, Stereo puro L/R a 320 kbps).
    * **5. FLAC** (Lossless compresso, livelli `0`–`8`, `44.1`/`48`/`96` kHz).
    * **6. WAV PCM** (`pcm_s16le`, `pcm_s24le`, `pcm_f32le`).
@@ -65,7 +62,8 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 4. **DSP, Resampler & Dither**:
    * **Bypass Bit-Perfect** (`resample.disable = true`): quando sample rate di ingresso e uscita coincidono, il segnale viene mappato direttamente (`-map 0:a`) all'encoder senza passare attraverso alcun filtro DSP.
    * **Filtro polifase `libsoxr`**: attivo in caso di cambio sample rate o bypass disabilitato; precisione `16`–`28` bit, risposta di fase (`linear`, `intermediate`, `minimum` per zero pre-ringing) e cutoff roll-off configurabile.
-   * **Dithering Bit-Perfect** (`none`, `rectangular`, `triangular`, `shibata`, `lipshitz`): applicato sulle uscite lossless FLAC/WAV interi solo quando avviene un resampling o una riduzione di profondità bit (es. da ingresso JACK 32-bit float a 16/24-bit), restando inattivo su sorgenti 16-bit già conformi.
+   * **Dithering Bit-Perfect** (`none`, `rectangular`, `triangular`, `shibata`, `lipshitz`): applicato esclusivamente sulle uscite lossless intere (`FLAC` e `WAV pcm_s16le` / `pcm_s24le` con `out_sample_bits=24`) quando avviene un resampling o una riduzione di profondità bit (es. da ingresso JACK 32-bit float a 16/24-bit), restando sempre disattivato su `WAV pcm_f32le`, sui codec lossy e su sorgenti 16-bit già conformi.
+   * **Fallback Diagnostico 440 Hz**: se all'avvio dello stream il device (`/dev/audio`, `/dev/pad0`) non è apribile o il server JACK è fermo, `ffmpeg` genera automaticamente un tono di test a 440 Hz (`[TEST 440Hz]`) mantenendo attivo il collegamento al server.
 5. **Kernel Clock & Loopback (pad)**:
    * Configurazione diretta di `/dev/audio` tramite `audioctl` (`record.rate`, `record.channels`, `record.blk_ms`).
    * Attivazione/disattivazione rapida del profilo loopback virtuale **`pad(4)`** (`/dev/pad0`) per catturare player senza JACK.
@@ -95,8 +93,8 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus
 
 Per alternare podcast/musica automatica a interventi dal vivo con uno o due microfoni USB senza rischio di deriva di clock (*drift*):
 
-1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py`).
-2. Il pannello **SonoBeam Voice** avvia automaticamente il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
+1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py --autostart`; senza `--autostart` il pannello si apre in Standby e va attivato con **ATTIVA BUS VOCE**).
+2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
 3. Premi **Rileva USB** per individuare e assegnare automaticamente i microfoni collegati (`audiocfg` / `/dev/audio1`..), oppure configura manualmente **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
 4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*), usando i tasti rapidi **ON AIR / MUTED** durante la diretta.
 5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina istantaneamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`.

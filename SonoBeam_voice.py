@@ -11,6 +11,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -21,7 +22,8 @@ from typing import List, Optional, Tuple
 
 BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
 VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
-
+MAIN_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
+VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
 
 @dataclass
 class VoiceMixerConfig:
@@ -58,19 +60,60 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fp:
         fp.write(json.dumps(asdict(cfg), indent=2, ensure_ascii=False) + "\n")
+    # Propaga il monitor locale e il pattern sorgente verso sonobeam.conf per evitare conflitti al rilascio del bus
+    if os.path.exists(MAIN_CONFIG_PATH):
+        try:
+            with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                main_raw = json.load(fp)
+            brd = main_raw.get("broadcast")
+            if isinstance(brd, dict):
+                brd["jack_local_monitor"] = bool(cfg.local_monitor)
+                if cfg.capture_target_prefix:
+                    brd["jack_client_name"] = cfg.capture_target_prefix.strip()
+                if cfg.monitor_target_prefix:
+                    brd["jack_monitor_target"] = cfg.monitor_target_prefix.strip()
+                with open(MAIN_CONFIG_PATH, "w", encoding="utf-8") as fp:
+                    fp.write(json.dumps(main_raw, indent=2, ensure_ascii=False) + "\n")
+        except (OSError, ValueError, TypeError):
+            pass
 
+
+def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monitor: bool = False) -> VoiceMixerConfig:
+    """Allinea sample rate, monitor locale, client target e pattern sorgente da sonobeam.conf."""
+    if not os.path.exists(MAIN_CONFIG_PATH):
+        return cfg
+    try:
+        with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+            main_raw = json.load(fp)
+        brd = main_raw.get("broadcast", {})
+        if isinstance(brd, dict):
+            if "sample_rate" in brd:
+                cfg.sample_rate = max(8000, min(192000, int(brd["sample_rate"])))
+            if not preserve_runtime_monitor and "jack_local_monitor" in brd:
+                cfg.local_monitor = bool(brd["jack_local_monitor"])
+            if brd.get("jack_client_name"):
+                cfg.capture_target_prefix = str(brd["jack_client_name"]).strip()
+            if brd.get("jack_monitor_target"):
+                cfg.monitor_target_prefix = str(brd["jack_monitor_target"]).strip()
+            if brd.get("jack_source_pattern"):
+                cleaned = re.sub(r"\bSonoBeam_VoiceBus(?:_Out|_In)?\|?", "", str(brd["jack_source_pattern"])).strip("|")
+                if cleaned:
+                    cfg.music_source_pattern = cleaned
+    except (OSError, ValueError, TypeError):
+        pass
+    return cfg
 
 def load_voice_config(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
-    if not os.path.exists(path):
-        return VoiceMixerConfig()
-    try:
-        with open(path, "r", encoding="utf-8") as fp:
-            raw = json.load(fp)
-        valid = {k: v for k, v in raw.items() if k in VoiceMixerConfig.__dataclass_fields__}
-        return VoiceMixerConfig(**valid)
-    except (OSError, ValueError, TypeError):
-        return VoiceMixerConfig()
-
+    cfg = VoiceMixerConfig()
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                raw = json.load(fp)
+            valid = {k: v for k, v in raw.items() if k in VoiceMixerConfig.__dataclass_fields__}
+            cfg = VoiceMixerConfig(**valid)
+        except (OSError, ValueError, TypeError):
+            cfg = VoiceMixerConfig()
+    return _sync_from_main_sonobeam_conf(cfg)
 
 def find_ffmpeg_bin() -> Optional[str]:
     for candidate in ("ffmpeg6", "ffmpeg", "ffmpeg4"):
@@ -91,28 +134,46 @@ def is_jack_running() -> bool:
         return False
 
 
+def get_jack_sample_rate() -> Optional[int]:
+    sr_bin = shutil.which("jack_samplerate")
+    if not sr_bin:
+        return None
+    try:
+        res = subprocess.run([sr_bin], capture_output=True, text=True, timeout=1.5, check=False)
+        if res.returncode == 0:
+            val = int(res.stdout.strip())
+            if 8000 <= val <= 192000:
+                return val
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
 def detect_usb_audio_devices() -> List[Tuple[str, str]]:
-    """Individua i dispositivi audio secondari/USB su NetBSD tramite audiocfg o /dev/audioN."""
+    """Individua i dispositivi audio USB/cattura su NetBSD tramite audiocfg o /dev/audioN (incluso audio0)."""
     found: List[Tuple[str, str]] = []
     acfg_bin = shutil.which("audiocfg")
     if acfg_bin:
         try:
             res = subprocess.run([acfg_bin, "list"], capture_output=True, text=True, timeout=2.0, check=False)
+            all_devs: List[Tuple[int, str, str]] = []
             for line in res.stdout.splitlines():
-                m = re.match(r"^\s*([1-9]\d*):\s*\[.\]\s*(.+)$", line)
+                m = re.match(r"^\s*(\d+):\s*\[.\]\s*(.+)$", line)
                 if m:
-                    idx = m.group(1)
+                    idx = int(m.group(1))
                     desc = m.group(2).strip()
-                    found.append((f"/dev/audio{idx}", desc))
+                    all_devs.append((idx, f"/dev/audio{idx}", desc))
+            usb_first = [d for d in all_devs if "usb" in d[2].lower() or d[0] >= 1]
+            ordered = usb_first if usb_first else all_devs
+            for _idx, dev_path, desc in ordered:
+                found.append((dev_path, desc))
         except (OSError, subprocess.SubprocessError):
             pass
     if not found:
-        for idx in range(1, 5):
+        for idx in (1, 2, 3, 4, 0):
             dev = f"/dev/audio{idx}"
             if os.path.exists(dev):
                 found.append((dev, f"Dispositivo Audio #{idx}"))
     return found
-
 
 def _port_sort_key(port_name: str) -> Tuple[int, str]:
     low = port_name.lower()
@@ -126,12 +187,31 @@ def _port_sort_key(port_name: str) -> Tuple[int, str]:
     return (99, low)
 
 
-def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, int]:
+_LAST_VOICE_JACK_SNAPSHOT: str = ""
+_LAST_VOICE_JACK_COUNTS: Tuple[int, int] = (0, 0)
+
+
+def _select_primary_music_client(matched_ports: List[str]) -> List[str]:
+    """Seleziona le porte del client musicale prioritario (es. strawberry prima di gst-launch)."""
+    if not matched_ports:
+        return []
+    clients: List[str] = []
+    for p in matched_ports:
+        c = p.split(":", 1)[0] + ":"
+        if c not in clients:
+            clients.append(c)
+    chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0])
+    return sorted([p for p in matched_ports if p.startswith(chosen)], key=_port_sort_key)
+
+
+def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool = False) -> Tuple[int, int]:
     """
     Se active=True: inserisce SonoBeam_VoiceBus in serie tra Strawberry e SonoBeam_Capture,
     scollegando l'eventuale collegamento diretto Strawberry -> SonoBeam_Capture.
     Se active=False: scollega il bus voce e ripristina Strawberry -> SonoBeam_Capture.
     """
+    global _LAST_VOICE_JACK_SNAPSHOT, _LAST_VOICE_JACK_COUNTS
+
     lsp_bin = shutil.which("jack_lsp")
     conn_bin = shutil.which("jack_connect")
     disc_bin = shutil.which("jack_disconnect")
@@ -141,9 +221,14 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
     try:
         res = subprocess.run([lsp_bin, "-c", "-p"], capture_output=True, text=True, timeout=1.5, check=False)
         if res.returncode != 0:
+            _LAST_VOICE_JACK_SNAPSHOT = ""
             return 0, 0
     except (OSError, subprocess.SubprocessError):
         return 0, 0
+
+    state_sig = f"{res.stdout}|{active}|{cfg.jack_bus_name}|{cfg.music_source_pattern}|{cfg.capture_target_prefix}|{cfg.local_monitor}|{cfg.monitor_target_prefix}"
+    if active and not force and state_sig == _LAST_VOICE_JACK_SNAPSHOT:
+        return _LAST_VOICE_JACK_COUNTS
 
     out_ports: List[str] = []
     in_ports: List[str] = []
@@ -181,10 +266,7 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
         p for p in out_ports
         if not p.startswith((bus_prefix, bus_in_prefix, bus_out_prefix, cap_prefix)) and src_rx.search(p)
     ]
-    music_sources: List[str] = []
-    if matched_music:
-        first_client = matched_music[0].split(":", 1)[0] + ":"
-        music_sources = sorted([p for p in matched_music if p.startswith(first_client)], key=_port_sort_key)
+    music_sources = _select_primary_music_client(matched_music)
 
     bus_inputs = sorted([p for p in in_ports if p.startswith(bus_in_prefix)], key=_port_sort_key)
     bus_outputs = sorted([p for p in out_ports if p.startswith(bus_out_prefix)], key=_port_sort_key)
@@ -195,11 +277,20 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
     out_links = 0
 
     if active:
-        # 1. Scollega cavi diretti Musica -> SonoBeam_Capture e Musica -> system:playback per evitare doppio audio
-        for m_src in music_sources:
+        # 1. Scollega qualsiasi cavo diretto Musica -> SonoBeam_Capture e Musica -> monitor per evitare doppio audio
+        all_direct_sources = sorted(set(matched_music + music_sources), key=_port_sort_key)
+        for m_src in all_direct_sources:
             for dst_port in cap_inputs + mon_inputs:
                 if (m_src, dst_port) in links:
                     subprocess.run([disc_bin, m_src, dst_port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+
+        # Assicura che nessun'altra porta diversa da SonoBeam_VoiceBus_Out resti collegata a SonoBeam_Capture
+        for out_p in out_ports:
+            if out_p.startswith(bus_out_prefix):
+                continue
+            for dst_port in cap_inputs:
+                if (out_p, dst_port) in links:
+                    subprocess.run([disc_bin, out_p, dst_port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
 
         # 2. Collega Musica -> SonoBeam_VoiceBus_In
         if music_sources and bus_inputs:
@@ -235,15 +326,29 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool) -> Tuple[int,
                     for dst in mon_inputs:
                         if (src, dst) in links:
                             subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-    else:
 
+        _LAST_VOICE_JACK_SNAPSHOT = state_sig
+        _LAST_VOICE_JACK_COUNTS = (in_links, out_links)
+    else:
+        _LAST_VOICE_JACK_SNAPSHOT = ""
+        _LAST_VOICE_JACK_COUNTS = (0, 0)
+        restore_monitor = cfg.local_monitor
+        if os.path.exists(MAIN_CONFIG_PATH):
+            try:
+                with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                    main_raw = json.load(fp)
+                brd = main_raw.get("broadcast")
+                if isinstance(brd, dict) and "jack_local_monitor" in brd:
+                    restore_monitor = bool(brd["jack_local_monitor"])
+            except (OSError, ValueError, TypeError):
+                pass
         # Ripristina collegamenti diretti Musica -> SonoBeam_Capture e Musica -> system:playback
         if music_sources and cap_inputs:
             for idx, dst in enumerate(cap_inputs):
                 src = music_sources[idx % len(music_sources)]
                 if (src, dst) not in links:
                     subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-        if cfg.local_monitor and music_sources and mon_inputs:
+        if restore_monitor and music_sources and mon_inputs:
             for idx, dst in enumerate(mon_inputs):
                 src = music_sources[idx % len(music_sources)]
                 if (src, dst) not in links:
@@ -287,7 +392,8 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
     if not is_jack_running():
         return None, "Server JACK non attivo: avvia prima JACK in SonoBeam."
 
-    rate = max(8000, min(192000, int(cfg.sample_rate)))
+    jack_sr = get_jack_sample_rate()
+    rate = jack_sr if jack_sr is not None else max(8000, min(192000, int(cfg.sample_rate)))
     bus_base = (cfg.jack_bus_name or "SonoBeam_VoiceBus").strip() or "SonoBeam_VoiceBus"
     bus_in_name = f"{bus_base}_In"
     bus_out_name = f"{bus_base}_Out"
@@ -354,13 +460,13 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
 
         if len(mic_nodes) == 1:
             fc.append(
-                f"{mic_nodes[0]}astats=metadata=1:reset=2:measure_overall=1:measure_perchannel=0,"
+                f"{mic_nodes[0]}astats=metadata=1:reset=15:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
             )
         else:
             fc.append(
                 f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0,"
-                f"astats=metadata=1:reset=2:measure_overall=1:measure_perchannel=0,"
+                f"astats=metadata=1:reset=15:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
             )
 
@@ -509,7 +615,12 @@ class SonoBeamVoiceApp:
         ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=14).pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Dest:").pack(side="left")
         ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=14).pack(side="left", padx=(3, 6))
-        ttk.Checkbutton(r_rt1, text="Monitor", variable=self.var_local_mon).pack(side="left", padx=(0, 4))
+        ttk.Checkbutton(
+            r_rt1,
+            text="Monitor",
+            variable=self.var_local_mon,
+            command=self._on_live_param_change,
+        ).pack(side="left", padx=(0, 4))
         ttk.Button(r_rt1, text="Rileva USB", command=self._scan_usb_mics).pack(side="right")
 
         self.mics_row = ttk.Frame(self.root)
@@ -631,12 +742,22 @@ class SonoBeamVoiceApp:
         self.lbl_status.pack(fill="both", expand=True, padx=8, pady=6)
 
     def _collect_cfg(self) -> VoiceMixerConfig:
-        return VoiceMixerConfig(
-            sample_rate=_safe_int(self.var_rate.get(), 48000, 8000, 192000),
+        mon_prefix = (self.cfg.monitor_target_prefix or "system:playback").strip()
+
+        jack_sr = get_jack_sample_rate()
+        if jack_sr is not None and str(jack_sr) != self.var_rate.get():
+            try:
+                self.root.after(0, lambda sr=str(jack_sr): self.var_rate.set(sr))
+            except RuntimeError:
+                pass
+        eff_rate = jack_sr if jack_sr is not None else _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        cfg_now = VoiceMixerConfig(
+            sample_rate=eff_rate,
             jack_bus_name=self.var_bus_name.get().strip() or "SonoBeam_VoiceBus",
             music_source_pattern=self.var_music_pat.get().strip() or "strawberry|gst-launch|jackaudiosink",
             capture_target_prefix=self.var_cap_target.get().strip() or "SonoBeam_Capture",
             local_monitor=bool(self.var_local_mon.get()),
+            monitor_target_prefix=mon_prefix or "system:playback",
             mic1_enable=bool(self.var_m1_en.get()),
             mic1_mute=bool(self.var_m1_mute.get()),
             mic1_device=self.var_m1_dev.get().strip() or "/dev/audio1",
@@ -644,7 +765,7 @@ class SonoBeamVoiceApp:
             mic1_gain_db=_safe_float(self.var_m1_gain.get(), 0.0, -24.0, 24.0),
             mic2_enable=bool(self.var_m2_en.get()),
             mic2_mute=bool(self.var_m2_mute.get()),
-            mic2_device=self.var_m2_device.get().strip() or "/dev/audio2",
+            mic2_device=self.var_m2_dev.get().strip() or "/dev/audio2",
             mic2_channels=_safe_int(self.var_m2_ch.get(), 1, 1, 2),
             mic2_gain_db=_safe_float(self.var_m2_gain.get(), 0.0, -24.0, 24.0),
             duck_enable=bool(self.var_duck_en.get()),
@@ -653,6 +774,8 @@ class SonoBeamVoiceApp:
             duck_attack_ms=_safe_float(self.var_duck_att.get(), 20.0, 2.0, 250.0),
             duck_release_ms=_safe_float(self.var_duck_rel.get(), 450.0, 50.0, 3000.0),
         )
+        self.cfg = cfg_now
+        return cfg_now
 
     def _save_ui_config(self):
         cfg = self._collect_cfg()
@@ -733,9 +856,17 @@ class SonoBeamVoiceApp:
     def _bus_loop(self, stop_ev: threading.Event):
         proc: Optional[subprocess.Popen] = None
         last_route = 0.0
+        stderr_buf = ""
+        os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+        try:
+            with open(VOICE_LOCK_PATH, "w", encoding="utf-8") as fp:
+                fp.write(str(os.getpid()))
+        except OSError:
+            pass
 
         try:
             while not stop_ev.is_set():
+
                 with self.state_lock:
                     need_restart = self.restart_requested
                     self.restart_requested = False
@@ -749,10 +880,12 @@ class SonoBeamVoiceApp:
                     except OSError:
                         pass
                     proc = None
+                    stderr_buf = ""
 
                 if proc is None or proc.poll() is not None:
                     cfg = self._collect_cfg()
                     proc, msg = build_voice_bus_pipeline(cfg)
+                    stderr_buf = ""
                     if proc is not None and proc.stderr is not None:
                         os.set_blocking(proc.stderr.fileno(), False)
                     with self.state_lock:
@@ -772,28 +905,46 @@ class SonoBeamVoiceApp:
                         rlist, _, _ = select.select([proc.stderr], [], [], 0.05)
 
                         if proc.stderr in rlist:
-                            chunk = os.read(proc.stderr.fileno(), 4096)
-                            if not chunk:
-                                if proc.poll() is not None:
-                                    proc = None
-                            else:
-                                txt_err = chunk.decode("utf-8", errors="ignore")
+                            chunks: List[bytes] = []
+                            eof_hit = False
+                            while True:
+                                try:
+                                    part = os.read(proc.stderr.fileno(), 16384)
+                                    if not part:
+                                        eof_hit = True
+                                        break
+                                    chunks.append(part)
+                                except BlockingIOError:
+                                    break
+                                except OSError:
+                                    eof_hit = True
+                                    break
+
+                            if chunks:
+                                stderr_buf += b"".join(chunks).decode("utf-8", errors="ignore")
+                                lines = re.split(r"[\r\n]+", stderr_buf)
+                                stderr_buf = lines[-1]
+                                complete_txt = "\n".join(lines[:-1])
                                 peaks = re.findall(
                                     r"lavfi\.astats\.Overall\.Peak_level=([+-]?\d+(?:\.\d+)?|-inf)",
-                                    txt_err,
+                                    complete_txt,
                                 )
                                 if peaks:
                                     last_tok = peaks[-1].lower()
                                     pk_val = -60.0 if last_tok == "-inf" else max(-60.0, min(0.0, float(last_tok)))
                                     with self.state_lock:
                                         self.voice_peak_db = pk_val
-                    except (BlockingIOError, OSError, ValueError):
+
+                            if eof_hit and proc.poll() is not None:
+                                proc = None
+                                stderr_buf = ""
+                    except (OSError, ValueError):
                         pass
                 else:
                     time.sleep(0.05)
 
                 now = time.monotonic()
-                if now - last_route >= 1.2:
+                if now - last_route >= 0.4:
                     last_route = now
                     cfg = self._collect_cfg()
                     route_voice_bus_in_series(cfg, active=True)
@@ -805,10 +956,20 @@ class SonoBeamVoiceApp:
                     proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
                 except OSError:
                     pass
+            try:
+                if os.path.lexists(VOICE_LOCK_PATH):
+                    os.remove(VOICE_LOCK_PATH)
+            except OSError:
+                pass
             cfg_end = self._collect_cfg()
-            route_voice_bus_in_series(cfg_end, active=False)
+            route_voice_bus_in_series(cfg_end, active=False, force=True)
+
             with self.state_lock:
                 self.active_proc = None
                 self.voice_peak_db = -60.0
@@ -842,6 +1003,7 @@ class SonoBeamVoiceApp:
         self.root.after(60, self._poll_status)
 
     def on_close(self):
+        was_running = bool(self.worker_thread and self.worker_thread.is_alive())
         self.stop_event.set()
         with self.state_lock:
             p = self.active_proc
@@ -853,18 +1015,28 @@ class SonoBeamVoiceApp:
                 p.kill()
             except OSError:
                 pass
-        if self.worker_thread and self.worker_thread.is_alive():
+        if was_running and self.worker_thread is not None:
             self.worker_thread.join(timeout=2.0)
-        time.sleep(0.10)
-        route_voice_bus_in_series(self._collect_cfg(), active=False)
+        else:
+            route_voice_bus_in_series(self._collect_cfg(), active=False, force=True)
         self.root.destroy()
 
 def main():
     root = tk.Tk()
     app = SonoBeamVoiceApp(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
+
+    def _on_term_signal(_signum, _frame):
+        try:
+            root.after(0, app.on_close)
+        except RuntimeError:
+            pass
+
+    signal.signal(signal.SIGTERM, _on_term_signal)
+    signal.signal(signal.SIGINT, _on_term_signal)
+
     if "--autostart" in sys.argv:
-        root.after(150, app.toggle_bus)
+        root.after(150, lambda: app.toggle_bus() if not app.bus_active else None)
     root.mainloop()
 
 if __name__ == "__main__":

@@ -10,14 +10,12 @@ import base64
 from collections import deque
 from dataclasses import asdict, dataclass, field
 import json
-import math
 import os
 import re
 import select
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -32,10 +30,45 @@ BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
 PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "presets.d")
 CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
 BACKUP_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf.bak")
+VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
 INIT_MARKER_PATH = os.path.join(BASE_CONFIG_DIR, ".sonobeam-initialized")
 PAD_ACTIVE_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.conf")
 PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
+VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
 
+
+def _is_voice_lock_alive() -> bool:
+    """Verifica che il lock del Bus Voce appartenga a un processo realmente attivo."""
+    if not os.path.lexists(VOICE_LOCK_PATH):
+        return False
+    try:
+        with open(VOICE_LOCK_PATH, "r", encoding="utf-8") as fp:
+            pid = int(fp.read().strip())
+        if pid <= 0:
+            raise ValueError("PID non valido")
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        remove_if_exists(VOICE_LOCK_PATH)
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        remove_if_exists(VOICE_LOCK_PATH)
+        return False
+
+def get_active_voice_bus_name() -> str:
+    """Legge il nome configurato per il bus voce da voice_mixer.conf (default SonoBeam_VoiceBus)."""
+    if os.path.exists(VOICE_CONFIG_PATH):
+        try:
+            with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            name = str(data.get("jack_bus_name", "")).strip()
+            if name:
+                return name
+        except (OSError, ValueError, TypeError):
+            pass
+    return "SonoBeam_VoiceBus"
 
 def handle_sig(signum, frame):
     global RUNNING
@@ -149,7 +182,6 @@ class BroadcastConfig:
     jack_local_monitor: bool = True
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
-    stereo_mode: str = "joint_stereo"
     auto_dbus: bool = True
     record_local: bool = False
     record_path: str = "broadcast_netbsd.opus"
@@ -177,7 +209,12 @@ CONTENT_TYPES: Dict[str, str] = {
 def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
     """Restituisce (out_rate, out_channels, effective_bitrate_kbps) effettivi dello stream codificato."""
     codec = cfg.codec.lower()
-    out_rate = int(cfg.sample_rate)
+    base_rate = int(cfg.sample_rate)
+    if cfg.capture_backend.lower() == "jack":
+        jack_sr = get_jack_sample_rate()
+        if jack_sr is not None:
+            base_rate = jack_sr
+    out_rate = base_rate
     out_ch = int(cfg.channels)
     bitrate = int(cfg.bitrate_kbps)
 
@@ -298,8 +335,7 @@ def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
         else:
             bar.append(".")
 
-    return f"  {label} [{''.join(bar)}] RMS {rms_db:6.1f} dB | PEAK {peak_hold_db:6.1f} dB"
-
+    return f"  {label} [{''.join(bar)}] M {rms_db:5.1f} LUFS | TPK {peak_hold_db:5.1f} dBTP"
 
 def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int, blk_ms: int = 20) -> bool:
     """Imposta formato record slinear_le 16-bit, rate e blk_ms su NetBSD se audioctl è disponibile."""
@@ -452,6 +488,27 @@ def is_jack_running() -> bool:
         return False
 
 
+def get_jack_sample_rate() -> Optional[int]:
+    """Legge il sample rate attivo del server JACK tramite jack_samplerate."""
+    sr_bin = shutil.which("jack_samplerate")
+    if not sr_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [sr_bin],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0:
+            val = int(res.stdout.strip())
+            if 8000 <= val <= 192000:
+                return val
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
 def read_jack_status() -> str:
     """Restituisce l'elenco porte e connessioni attive del server JACK (jack_lsp -c)."""
     lsp_bin = shutil.which("jack_lsp")
@@ -554,23 +611,50 @@ def _jack_port_sort_key(port_name: str) -> Tuple[int, str]:
     return (99, low)
 
 
-def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
+_LAST_JACK_GRAPH_SNAPSHOT: str = ""
+_LAST_JACK_COUNTS: Tuple[int, int] = (0, 0)
+
+
+def _select_primary_jack_client(matched_ports: List[str]) -> List[str]:
+    """Seleziona le porte del client prioritario (es. strawberry prima di gst-launch)."""
+    if not matched_ports:
+        return []
+    clients: List[str] = []
+    for p in matched_ports:
+        c = p.split(":", 1)[0] + ":"
+        if c not in clients:
+            clients.append(c)
+    chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0])
+    return sorted([p for p in matched_ports if p.startswith(chosen)], key=_jack_port_sort_key)
+
+
+def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, int]:
     """
-    Collega automaticamente le porte di uscita del primo client sorgente compatibile:
+    Collega automaticamente le porte di uscita del client sorgente prioritario:
     1) verso SonoBeam_Capture (cattura broadcast 32-bit float)
-    2) verso system:playback (ascolto locale su casse/cuffie)
-    Evita riconnessioni ridondanti e preserva l'ordine dei canali L/R.
+    2) verso system:playback (ascolto locale su casse/cuffie, se Bus Voce non attivo)
+    Usa uno snapshot del grafo per evitare riconnessioni ridondanti quando nulla è cambiato.
     """
+    global _LAST_JACK_GRAPH_SNAPSHOT, _LAST_JACK_COUNTS
+
     lsp_bin = shutil.which("jack_lsp")
     conn_bin = shutil.which("jack_connect")
+    disc_bin = shutil.which("jack_disconnect")
     if not lsp_bin or not conn_bin:
         return 0, 0
+
     try:
         res = subprocess.run([lsp_bin, "-c", "-p"], capture_output=True, text=True, timeout=1.5, check=False)
         if res.returncode != 0:
+            _LAST_JACK_GRAPH_SNAPSHOT = ""
             return 0, 0
     except (OSError, subprocess.SubprocessError):
         return 0, 0
+
+    bus_base = get_active_voice_bus_name()
+    state_sig = f"{res.stdout}|{cfg.jack_client_name}|{cfg.jack_source_pattern}|{cfg.jack_auto_connect_source}|{cfg.jack_local_monitor}|{cfg.jack_monitor_target}|{bus_base}"
+    if not force and state_sig == _LAST_JACK_GRAPH_SNAPSHOT:
+        return _LAST_JACK_COUNTS
 
     output_ports: List[str] = []
     input_ports: List[str] = []
@@ -598,27 +682,40 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
         src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
 
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
-    candidate_outputs = [p for p in output_ports if not p.startswith(own_prefix)]
-    voice_bus_ports = [p for p in candidate_outputs if p.startswith(("SonoBeam_VoiceBus_Out:", "SonoBeam_VoiceBus:"))]
-    if voice_bus_ports:
-        matched_all = voice_bus_ports
-    else:
-        matched_all = [p for p in candidate_outputs if src_rx.search(p)]
-        if not matched_all and "system:capture" not in pat_raw.lower():
-            matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
+    bus_in_prefix = f"{bus_base}_In:"
+    bus_out_prefix = f"{bus_base}_Out:"
 
-    # Isola solo le porte del primo client sorgente trovato per evitare mix involontari
-    matched_sources: List[str] = []
-    if matched_all:
-        first_client = matched_all[0].split(":", 1)[0] + ":"
-        matched_sources = sorted(
-            [p for p in matched_all if p.startswith(first_client)],
-            key=_jack_port_sort_key,
-        )
+    candidate_outputs = [
+        p for p in output_ports if not p.startswith((own_prefix, bus_in_prefix))
+    ]
+    voice_bus_ports = [p for p in candidate_outputs if p.startswith(bus_out_prefix)]
+    voice_bus_active = (
+        _is_voice_lock_alive()
+        or bool(voice_bus_ports)
+        or any(p.startswith(bus_in_prefix) for p in input_ports)
+    )
 
     cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=_jack_port_sort_key)
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
     mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=_jack_port_sort_key)
+
+    # Se il Bus Voce è attivo, SonoBeam_voice.py è l'unico master del grafo JACK:
+    # evita qualsiasi jack_connect/disconnect concorrente e invalida lo snapshot per il futuro ripristino.
+    if voice_bus_active:
+        cap_links = sum(
+            1 for dst in cap_inputs if any((src, dst) in existing_links for src in voice_bus_ports)
+        )
+        mon_links = sum(
+            1 for dst in mon_inputs if any((src, dst) in existing_links for src in voice_bus_ports)
+        )
+        _LAST_JACK_GRAPH_SNAPSHOT = ""
+        _LAST_JACK_COUNTS = (cap_links, mon_links)
+        return cap_links, mon_links
+
+    matched_all = [p for p in candidate_outputs if src_rx.search(p)]
+    if not matched_all and "system:capture" not in pat_raw.lower():
+        matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
+    matched_sources = _select_primary_jack_client(matched_all)
 
     cap_links = 0
     mon_links = 0
@@ -636,19 +733,30 @@ def sync_jack_routing(cfg: BroadcastConfig) -> Tuple[int, int]:
             except (OSError, subprocess.SubprocessError):
                 pass
 
-    if cfg.jack_local_monitor and matched_sources and mon_inputs and not voice_bus_ports:
-        for idx, dst in enumerate(mon_inputs):
-            src = matched_sources[idx % len(matched_sources)]
-            if (src, dst) in existing_links:
-                mon_links += 1
-                continue
-            try:
-                r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                if r.returncode == 0:
+    if matched_sources and mon_inputs:
+        if cfg.jack_local_monitor:
+            for idx, dst in enumerate(mon_inputs):
+                src = matched_sources[idx % len(matched_sources)]
+                if (src, dst) in existing_links:
                     mon_links += 1
-            except (OSError, subprocess.SubprocessError):
-                pass
+                    continue
+                try:
+                    r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    if r.returncode == 0:
+                        mon_links += 1
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        elif disc_bin:
+            for src in matched_sources:
+                for dst in mon_inputs:
+                    if (src, dst) in existing_links:
+                        try:
+                            subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
 
+    _LAST_JACK_GRAPH_SNAPSHOT = state_sig
+    _LAST_JACK_COUNTS = (cap_links, mon_links)
     return cap_links, mon_links
 
 def effective_quality_summary(srv: ServerConfig, cfg: BroadcastConfig) -> str:
@@ -699,10 +807,14 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         return None, " [FFMPEG ASSENTE]"
 
     codec = cfg.codec.lower()
+    use_jack = (cfg.capture_backend.lower() == "jack")
     in_rate = int(cfg.sample_rate)
+    if use_jack:
+        jack_sr = get_jack_sample_rate()
+        if jack_sr is not None:
+            in_rate = jack_sr
     in_ch = max(1, min(2, int(cfg.channels)))
     out_rate, out_ch, _ = effective_output_params(cfg)
-    use_jack = (cfg.capture_backend.lower() == "jack")
 
     cmd: List[str] = [
         ffmpeg_bin,
@@ -716,8 +828,9 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     if use_jack:
         if is_jack_running():
             client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
-            cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
+            cmd += ["-f", "jack", "-ac", "2", "-i", client_name]
             src_tag = " [JACK 32-bit]"
+
         else:
             cl_layout = "mono" if in_ch == 1 else "stereo"
             cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
@@ -749,16 +862,19 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             src_tag = " [TEST 440Hz]"
 
     # Costruzione ramo di uscita bit-transparent + misuratore EBU R128 parallelo
-    needs_resample = (in_rate != out_rate) or (not cfg.resample_disable)
+    rate_differs = (in_rate != out_rate)
+    needs_soxr = rate_differs or (not cfg.resample_disable)
     is_lossless = codec in ("flac", "wav")
     is_float_out = (codec == "wav" and cfg.wav_sample_fmt == "pcm_f32le")
-    reduces_bit_depth = use_jack and not is_float_out
-    has_dither = (cfg.dither_method != "none") and is_lossless and (needs_resample or reduces_bit_depth)
+    is_s24_out = (codec == "wav" and cfg.wav_sample_fmt == "pcm_s24le") or (codec == "flac" and use_jack)
+    is_integer_lossless = is_lossless and not is_float_out
+    reduces_bit_depth = use_jack and is_integer_lossless
+    has_dither = (cfg.dither_method != "none") and is_integer_lossless and (rate_differs or reduces_bit_depth)
 
     out_chain: List[str] = []
-    if needs_resample or has_dither:
+    if needs_soxr or has_dither:
         aresample_opts: List[str] = []
-        if needs_resample:
+        if needs_soxr:
             aresample_opts.extend([f"out_sample_rate={out_rate}", "resampler=soxr"])
             prec = max(16, min(28, int(cfg.resample_precision)))
             aresample_opts.append(f"precision={prec}")
@@ -771,8 +887,10 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             if 0.50 <= float(cfg.resample_cutoff) <= 0.99:
                 aresample_opts.append(f"cutoff={float(cfg.resample_cutoff):.2f}")
         if has_dither:
-            target_fmt = "s32" if (codec == "wav" and cfg.wav_sample_fmt in ("pcm_s24le", "pcm_f32le")) else "s16"
-            aresample_opts.append(f"out_sample_fmt={target_fmt}")
+            if is_s24_out:
+                aresample_opts.extend(["out_sample_fmt=s32", "out_sample_bits=24"])
+            else:
+                aresample_opts.append("out_sample_fmt=s16")
             aresample_opts.append(f"dither_method={cfg.dither_method}")
         out_chain.append("aresample=" + ":".join(aresample_opts))
 
@@ -829,11 +947,8 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
                 cmd += ["-aac_ms", "0"]
             elif cfg.aac_stereo_mode == "joint_stereo":
                 cmd += ["-aac_ms", "1"]
-            if cfg.aac_rate_mode == "vbr":
-                q_map = {1: "0.4", 2: "0.8", 3: "1.2", 4: "1.6", 5: "2.0"}
-                cmd += ["-q:a", q_map.get(int(cfg.aac_vbr_q), "1.2")]
-            else:
-                cmd += ["-b:a", f"{cfg.aac_bitrate_kbps}k"]
+            # L'encoder AAC nativo di ffmpeg usa -b:a per garantire stabilità e rispetto della banda
+            cmd += ["-b:a", f"{cfg.aac_bitrate_kbps}k"]
 
         cmd += ["-f", "adts"]
 
@@ -929,7 +1044,6 @@ class BroadcastSender:
         self._backoff_sec: float = 1.0
         self._next_retry_at: float = 0.0
         self._ever_connected: bool = False
-        self._dropped_header_data: bool = False
         self.needs_encoder_restart: bool = False
         self.last_conn_error: str = ""
 
@@ -943,9 +1057,8 @@ class BroadcastSender:
             self.needs_encoder_restart = False
             if flag:
                 self._ever_connected = False
-                self._dropped_header_data = False
-            self._queue.clear()
-            self._buffered_bytes = 0
+                self._queue.clear()
+                self._buffered_bytes = 0
             return flag
 
     def _requires_stream_header(self) -> bool:
@@ -1103,13 +1216,12 @@ class BroadcastSender:
         prima di aprire la nuova connessione al server per non inviare stream tronchi o andare in timeout.
         """
         with self._lock:
-            if self.sock is None and self._requires_stream_header() and self._ever_connected:
-                if not self.needs_encoder_restart:
+            if self._requires_stream_header():
+                if self.needs_encoder_restart:
+                    return False, 0
+                if self.sock is None and self._ever_connected:
                     self.needs_encoder_restart = True
-                return False, 0
-
-            if self.needs_encoder_restart and self._requires_stream_header():
-                return self.sock is not None, self._buffered_bytes
+                    return False, 0
 
             if self.sock is None:
                 now = time.monotonic()
@@ -1121,16 +1233,8 @@ class BroadcastSender:
                         self._next_retry_at = now + self._backoff_sec
                         self._backoff_sec = min(8.0, self._backoff_sec * 1.5)
 
-            if self.sock is not None:
-                if self._requires_stream_header() and self._dropped_header_data:
-                    self._dropped_header_data = False
-                    self.needs_encoder_restart = True
-                    return False, 0
+            if self.sock is not None or not self._requires_stream_header():
                 self._enqueue_locked(data)
-            elif not self._requires_stream_header():
-                self._enqueue_locked(data)
-            else:
-                self._dropped_header_data = True
 
             connected_now = self._flush_queue_locked() if self.sock is not None else False
             return connected_now, self._buffered_bytes
@@ -1169,6 +1273,7 @@ class BroadcastSender:
                         auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
                         req = (
                             f"GET /admin/metadata?mount={q_mount}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                            f"Host: {host}:{port}\r\n"
                             f"Authorization: Basic {auth}\r\n"
                             f"User-Agent: Sonobeam/1.1 (NetBSD 11.1)\r\n"
                             f"\r\n"
@@ -1177,6 +1282,7 @@ class BroadcastSender:
                         q_pass = urllib.parse.quote(password)
                         req = (
                             f"GET /admin.cgi?pass={q_pass}&sid=1&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                            f"Host: {host}:{port}\r\n"
                             f"User-Agent: Mozilla/5.0 (Sonobeam/1.1; NetBSD 11.1)\r\n"
                             f"\r\n"
                         )
@@ -1187,11 +1293,13 @@ class BroadcastSender:
                             ms_v1.settimeout(2.5)
                             req_v1 = (
                                 f"GET /admin.cgi?pass={q_pass}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                                f"Host: {host}:{port}\r\n"
                                 f"User-Agent: Mozilla/5.0 (Sonobeam/1.1; NetBSD 11.1)\r\n"
                                 f"\r\n"
                             )
                             ms_v1.sendall(req_v1.encode("latin-1", errors="replace"))
                             _ = ms_v1.recv(1024)
+
                 ok = True
             except OSError:
                 ok = False
@@ -1553,6 +1661,8 @@ def main():
                 cfg.mp3_stereo_mode = "joint_stereo"
     if args.codec is not None:
         cfg.codec = args.codec
+        if args.bitrate is None and cfg.active_tx_tier != "custom":
+            adapt_codec_to_tier(cfg, cfg.active_tx_tier)
 
     if args.bitrate is not None:
         cfg.active_tx_tier = "custom"
@@ -1631,12 +1741,38 @@ def main():
     enc_produced_data = False
     last_dbus_poll = 0.0
     last_dbus_track = ""
+    pending_dbus_track: Optional[str] = None
     last_jack_route = time.monotonic()
+    last_fallback_probe = time.monotonic()
     last_ui_draw = 0.0
 
     try:
         while RUNNING:
             now = time.monotonic()
+            if enc_proc is not None and "[TEST 440Hz" in src_tag and (now - last_fallback_probe >= 2.0):
+                last_fallback_probe = now
+                source_ready = False
+                if use_jack:
+                    source_ready = is_jack_running()
+                else:
+                    try:
+                        _fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
+                        os.close(_fd)
+                        source_ready = True
+                    except OSError:
+                        source_ready = False
+                if source_ready:
+                    try:
+                        enc_proc.terminate()
+                        enc_proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        enc_proc.kill()
+                    except OSError:
+                        pass
+                    enc_proc = None
+                    stderr_buf = ""
+                    next_enc_retry = 0.0
+
             if cfg.auto_dbus and (now - last_dbus_poll >= 1.5):
                 last_dbus_poll = now
                 dbus_song = poll_strawberry_dbus(last_dbus_track)
@@ -1646,14 +1782,19 @@ def main():
                     else:
                         manual_cli_title = False
                         last_dbus_track = dbus_song
-                        if sender.is_connected():
-                            sender.update_song_title(dbus_song)
+                        pending_dbus_track = dbus_song
+
+            if pending_dbus_track and sender.is_connected():
+                if sender.update_song_title(pending_dbus_track):
+                    pending_dbus_track = None
 
             if use_jack and (now - last_jack_route >= 2.0):
                 last_jack_route = now
-                sync_jack_routing(cfg)
+                if "[TEST 440Hz" not in src_tag:
+                    sync_jack_routing(cfg)
 
             if sender.consume_encoder_restart():
+
                 if enc_proc is not None:
                     try:
                         enc_proc.terminate()

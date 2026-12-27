@@ -6,12 +6,9 @@ Estetica e architettura a schede stile Aggro Fortezza, con gerarchia codec
 controllo DSP libsoxr/dither e gestione kernel audio(4) / pad(4).
 """
 
-import json
-import math
 import os
 import re
 import select
-import struct
 import subprocess
 import sys
 import threading
@@ -35,10 +32,11 @@ from Sonobeam import (
     adapt_codec_to_tier,
     build_ffmpeg_pipeline,
     configure_netbsd_audio,
-    detect_ffmpeg_encoders,
+        detect_ffmpeg_encoders,
     detect_ffmpeg_jack_input,
     effective_quality_summary,
     extract_ffmpeg_error_line,
+    get_jack_sample_rate,
     initialize_config_env,
     is_jack_running,
     is_pad_loopback_active,
@@ -286,6 +284,7 @@ class SonoBeamTkApp:
         self.jack_server_proc: subprocess.Popen | None = None
         self.has_ffmpeg_jack = detect_ffmpeg_jack_input()
         self.jack_running_cached: bool = False
+        self.jack_sample_rate_cached: int | None = None
         self._jack_probe_busy: bool = False
         self.var_capture_backend = tk.StringVar(value="netbsd")
         self.var_jack_client = tk.StringVar(value="SonoBeam_Capture")
@@ -539,12 +538,25 @@ class SonoBeamTkApp:
         ttk.Label(r2, text="Ch:").pack(side="left")
         ttk.Combobox(r2, textvariable=self.var_vorbis_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=3)
 
-        # 3. AAC / HE-AAC
-        r3 = self._add_codec_panel("3. AAC / HE-AAC — Terza Scelta Lossy (Compatibilità Mobile / Safari / ADTS)", "aac")
+                # 3. AAC / HE-AAC
+        has_fdk = self.available_encoders.get("fdk_aac", False)
+        aac_title = (
+            "3. AAC / HE-AAC (libfdk_aac) — Terza Scelta Lossy (Mobile / Safari / ADTS)"
+            if has_fdk
+            else "3. AAC-LC (ffmpeg nativo) — Terza Scelta Lossy (HE-AAC richiede libfdk_aac)"
+        )
+        aac_profiles = ["aac_lc", "he_aac", "he_aac_v2"] if has_fdk else ["aac_lc"]
+        aac_modes = ["cbr", "vbr", "abr"] if has_fdk else ["cbr", "abr"]
+        if not has_fdk:
+            self.var_aac_profile.set("aac_lc")
+            if self.var_aac_rate_mode.get() == "vbr":
+                self.var_aac_rate_mode.set("cbr")
+
+        r3 = self._add_codec_panel(aac_title, "aac")
         ttk.Label(r3, text="Profilo:").pack(side="left")
-        ttk.Combobox(r3, textvariable=self.var_aac_profile, values=["aac_lc", "he_aac", "he_aac_v2"], state="readonly", width=9).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r3, textvariable=self.var_aac_profile, values=aac_profiles, state="readonly", width=9).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="Modo:").pack(side="left")
-        ttk.Combobox(r3, textvariable=self.var_aac_rate_mode, values=["cbr", "vbr", "abr"], state="readonly", width=5).pack(side="left", padx=(3, 10))
+        ttk.Combobox(r3, textvariable=self.var_aac_rate_mode, values=aac_modes, state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="kbps:").pack(side="left")
         ttk.Combobox(r3, textvariable=self.var_aac_bitrate, values=["48", "64", "96", "128", "160", "192", "256", "320"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="VBR Q:").pack(side="left")
@@ -1109,7 +1121,7 @@ class SonoBeamTkApp:
             self.var_active_tx_preset_id.set(preset_id)
             self.var_active_tier.set(tier)
             self.var_rate.set(rate_hz)
-            self.var_res_bypass.set(phase_mode == "linear")
+            self.var_res_bypass.set(prec_bits <= 20 and phase_mode == "linear")
             self.var_res_precision.set(str(prec_bits))
             self.var_res_phase.set(phase_mode)
             self.var_res_cutoff.set("0.00")
@@ -1141,10 +1153,12 @@ class SonoBeamTkApp:
             self.ent_res_cut.config(state="disabled" if res_bypass else "normal")
 
         if hasattr(self, "cb_dith"):
-            is_lossless = active_c in ("flac", "wav")
-            if not is_lossless and self.var_dither_method.get() != "none":
+            is_int_lossless = (active_c == "flac") or (
+                active_c == "wav" and self.var_wav_fmt.get() != "pcm_f32le"
+            )
+            if not is_int_lossless and self.var_dither_method.get() != "none":
                 self.var_dither_method.set("none")
-            self.cb_dith.config(state="readonly" if is_lossless else "disabled")
+            self.cb_dith.config(state="readonly" if is_int_lossless else "disabled")
 
         if hasattr(self, "cv_dbus"):
             self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
@@ -1318,7 +1332,7 @@ class SonoBeamTkApp:
         if not is_jack_running():
             messagebox.showwarning("Server JACK Fermo", "Avvia prima il server JACK per applicare il routing audio.")
             return
-        cap_n, mon_n = sync_jack_routing(self._build_broadcast_config())
+        cap_n, mon_n = sync_jack_routing(self._build_broadcast_config(), force=True)
         self._refresh_leds_and_ui()
         self._inspect_jack_live()
         self.lbl_jack_state.config(
@@ -1335,6 +1349,10 @@ class SonoBeamTkApp:
         self.txt_exp.config(state="disabled")
 
     def _launch_voice_panel(self):
+        existing = getattr(self, "voice_panel_proc", None)
+        if existing is not None and existing.poll() is None:
+            messagebox.showinfo("Regia Voce Già Attiva", "Il pannello SonoBeam Voice è già aperto.")
+            return
         script_dir = os.path.dirname(os.path.abspath(__file__))
         voice_script = os.path.join(script_dir, "SonoBeam_voice.py")
         if not os.path.exists(voice_script):
@@ -1343,13 +1361,13 @@ class SonoBeamTkApp:
                 f"File non trovato:\n{voice_script}\n\nAssicurati che SonoBeam_voice.py sia nella stessa cartella di SonoBeam_gui.py.",
             )
             return
-        cur_pat = self.var_jack_src_pattern.get().strip()
-        if "SonoBeam_VoiceBus" not in cur_pat:
-            self.var_jack_src_pattern.set(f"SonoBeam_VoiceBus|{cur_pat}" if cur_pat else "SonoBeam_VoiceBus|strawberry")
         try:
-            subprocess.Popen([sys.executable, voice_script, "--autostart"], start_new_session=True)
+            save_full_config(self._build_server_config(), self._build_broadcast_config(), CONFIG_PATH)
+        except OSError:
+            pass
+        try:
+            self.voice_panel_proc = subprocess.Popen([sys.executable, voice_script, "--autostart"])
         except OSError as exc:
-
             messagebox.showerror("Errore Avvio Regia Voce", f"Impossibile avviare SonoBeam_voice.py:\n{exc}")
 
     def _build_server_config(self) -> ServerConfig:
@@ -1718,13 +1736,45 @@ class SonoBeamTkApp:
         self._latest_dbus_song = ""
         self._manual_override_active = False
         last_jack_route = time.monotonic()
+        last_fallback_probe = time.monotonic()
 
         try:
             while not stop_ev.is_set():
                 now = time.monotonic()
+                if enc_proc is not None and "[TEST 440Hz" in src_tag and (now - last_fallback_probe >= 2.0):
+                    last_fallback_probe = now
+                    source_ready = False
+                    if use_jack:
+                        source_ready = is_jack_running()
+                    else:
+                        try:
+                            _fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
+                            os.close(_fd)
+                            source_ready = True
+                        except OSError:
+                            source_ready = False
+                    if source_ready:
+                        try:
+                            enc_proc.terminate()
+                            enc_proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            enc_proc.kill()
+                        except OSError:
+                            pass
+                        enc_proc = None
+                        with self.state_lock:
+                            self.active_enc_proc = None
+                        stderr_buf = ""
+                        next_enc_retry = 0.0
+
                 if use_jack and (now - last_jack_route >= 2.0):
                     last_jack_route = now
-                    sync_jack_routing(cfg)
+                    if "[TEST 440Hz" not in src_tag:
+                        cfg.jack_auto_connect_source = bool(self.var_jack_auto_src.get())
+                        cfg.jack_source_pattern = self.var_jack_src_pattern.get().strip() or cfg.jack_source_pattern
+                        cfg.jack_local_monitor = bool(self.var_jack_local_mon.get())
+                        cfg.jack_monitor_target = self.var_jack_mon_target.get().strip() or cfg.jack_monitor_target
+                        sync_jack_routing(cfg)
 
                 if sender.consume_encoder_restart():
                     if enc_proc is not None:
@@ -1736,6 +1786,8 @@ class SonoBeamTkApp:
                         except OSError:
                             pass
                         enc_proc = None
+                        with self.state_lock:
+                            self.active_enc_proc = None
                     stderr_buf = ""
                     next_enc_retry = 0.0
 
@@ -1752,6 +1804,8 @@ class SonoBeamTkApp:
                         next_enc_retry = now + enc_backoff_sec
                         enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
                     enc_proc = None
+                    with self.state_lock:
+                        self.active_enc_proc = None
 
                 if enc_proc is None and now >= next_enc_retry:
                     enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
@@ -1932,13 +1986,27 @@ class SonoBeamTkApp:
         self.vu_right.draw(rms_r, pk_r)
         if hasattr(self, "lbl_ebur128"):
             c_act = self.var_codec.get().lower()
-            in_r = self.var_rate.get()
+            is_jack_be = (self.var_capture_backend.get().lower() == "jack")
+            in_r = str(self.jack_sample_rate_cached or self.var_rate.get()) if is_jack_be else self.var_rate.get()
             out_r = "48000" if c_act == "opus" else (self.var_flac_rate.get() if c_act == "flac" else (self.var_wav_rate.get() if c_act == "wav" else in_r))
-            is_bypass = self.var_res_bypass.get() and (in_r == out_r) and (self.var_dither_method.get() == "none" or c_act not in ("flac", "wav"))
-            path_tag = "Bit-Transparent Bypass" if is_bypass else "DSP SoXR / Dither Active"
+            rate_diff = (in_r != out_r)
+            soxr_active = rate_diff or (not self.var_res_bypass.get())
+            is_int_lossless = (c_act == "flac") or (c_act == "wav" and self.var_wav_fmt.get() != "pcm_f32le")
+            reduces_bits = is_jack_be and is_int_lossless
+            dith_active = (self.var_dither_method.get() != "none") and is_int_lossless and (rate_diff or reduces_bits)
+            if soxr_active and dith_active:
+                path_tag = "DSP SoXR + Dither Active"
+            elif soxr_active:
+                path_tag = "DSP SoXR Active" if not rate_diff else "DSP SoXR Resample"
+            elif dith_active:
+                path_tag = "Bit-Depth Dither Active"
+            else:
+                path_tag = "Bit-Transparent Bypass"
+
             self.lbl_ebur128.configure(
                 text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | {path_tag}"
             )
+
         self.lbl_status.configure(
 
             text=f"Stato: {st_txt}",
@@ -1968,6 +2036,17 @@ class SonoBeamTkApp:
                 enc_left.kill()
             except OSError:
                 pass
+        voice_proc = getattr(self, "voice_panel_proc", None)
+        if voice_proc is not None and voice_proc.poll() is None:
+            try:
+                voice_proc.terminate()
+                voice_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                voice_proc.kill()
+            except OSError:
+                pass
+        self.voice_panel_proc = None
+
         if self.jack_server_proc is not None:
             stop_jack_server(self.jack_server_proc)
             self.jack_server_proc = None
