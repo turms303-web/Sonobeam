@@ -283,6 +283,8 @@ class SonoBeamTkApp:
         # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
         self.jack_server_proc: subprocess.Popen | None = None
         self.has_ffmpeg_jack = detect_ffmpeg_jack_input()
+        self.jack_running_cached: bool = False
+        self._jack_probe_busy: bool = False
         self.var_capture_backend = tk.StringVar(value="netbsd")
         self.var_jack_client = tk.StringVar(value="SonoBeam_Capture")
         self.var_jack_driver = tk.StringVar(value="sun")
@@ -1162,12 +1164,13 @@ class SonoBeamTkApp:
         if hasattr(self, "cv_jack_mon"):
             self.cv_jack_mon.itemconfig(self.led_jack_mon, fill="#00FF00" if self.var_jack_local_mon.get() else "#555555")
         if hasattr(self, "cv_jack_srv"):
-            jack_up = is_jack_running()
+            jack_up = self.jack_running_cached
             self.cv_jack_srv.itemconfig(self.led_jack_srv, fill="#00FF00" if jack_up else "#555555")
             self.lbl_jack_state.config(
                 text="Stato jackd: ATTIVO (32-bit float pronto)" if jack_up else "Stato jackd: FERMO",
                 fg="#007700" if jack_up else "#666666",
             )
+            self._probe_jack_async()
 
         tier = self.var_active_tier.get()
         if tier == "custom":
@@ -1258,6 +1261,30 @@ class SonoBeamTkApp:
         self.txt_exp.insert("1.0", f"• Snapshot live kernel NetBSD (audioctl -d {dev} -a):\n{info}")
         self.txt_exp.config(state="disabled")
 
+    def _probe_jack_async(self):
+        if self._jack_probe_busy:
+            return
+        self._jack_probe_busy = True
+
+        def _worker():
+            running = is_jack_running()
+            def _apply():
+                self._jack_probe_busy = False
+                if self.jack_running_cached != running:
+                    self.jack_running_cached = running
+                    if hasattr(self, "cv_jack_srv"):
+                        self.cv_jack_srv.itemconfig(self.led_jack_srv, fill="#00FF00" if running else "#555555")
+                        self.lbl_jack_state.config(
+                            text="Stato jackd: ATTIVO (32-bit float pronto)" if running else "Stato jackd: FERMO",
+                            fg="#007700" if running else "#666666",
+                        )
+            try:
+                self.root.after(0, _apply)
+            except RuntimeError:
+                self._jack_probe_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _start_jack_ui(self):
         drv = self.var_jack_driver.get().strip() or "sun"
         dev = self.var_jack_device.get().strip() or "/dev/audio"
@@ -1267,15 +1294,18 @@ class SonoBeamTkApp:
         proc, msg = start_jack_server(driver=drv, sample_rate=rate, period=per, nperiods=nper, device=dev)
         if proc is not None:
             self.jack_server_proc = proc
-        if is_jack_running():
+        jack_up = is_jack_running()
+        self.jack_running_cached = jack_up
+        if jack_up:
             sync_jack_routing(self._build_broadcast_config())
         self._refresh_leds_and_ui()
         self._set_tech_detail("jack-32bit")
-        self.lbl_jack_state.config(text=msg, fg="#007700" if is_jack_running() else "#885500")
+        self.lbl_jack_state.config(text=msg, fg="#007700" if jack_up else "#885500")
 
     def _stop_jack_ui(self):
         msg = stop_jack_server(self.jack_server_proc)
         self.jack_server_proc = None
+        self.jack_running_cached = False
         self._refresh_leds_and_ui()
         self.lbl_jack_state.config(text=msg, fg="#444444")
 

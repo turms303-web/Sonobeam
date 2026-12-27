@@ -688,7 +688,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     - Modalità JACK: ingresso nativo -f jack (32-bit float)
     - Modalità NetBSD: ingresso diretto -f s16le dal device (/dev/audio o /dev/pad0),
       con fallback automatico su sorgente sintetica lavfi sine=440Hz se il device non è apribile.
-    Sdoppia internamente con asplit: [out] va intatto all'encoder, [mon] alimenta ebur128=peak=true su stderr.
+    Mappa direttamente 0:a all'encoder (in bypass bit-transparent) mentre alimenta ebur128=peak=true su stderr.
     Restituisce (processo_ffmpeg, etichetta_sorgente).
     """
     ffmpeg_bin = find_ffmpeg_bin()
@@ -773,24 +773,32 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             aresample_opts.append(f"dither_method={cfg.dither_method}")
         out_chain.append("aresample=" + ":".join(aresample_opts))
 
-    out_branch = f"[aout]{','.join(out_chain)}[enc]" if out_chain else "[aout]anull[enc]"
-
-    filter_complex = (
-        f"[0:a]asplit=2[aout][amon];"
-        f"{out_branch};"
-        f"[amon]ebur128=peak=true,anullsink"
-    )
-
-    cmd += [
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        "[enc]",
-        "-ar",
-        str(out_rate),
-        "-ac",
-        str(out_ch),
-    ]
+    if out_chain:
+        filter_complex = (
+            f"[0:a]{','.join(out_chain)}[enc];"
+            f"[0:a]ebur128=peak=true,anullsink"
+        )
+        cmd += [
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[enc]",
+            "-ar",
+            str(out_rate),
+            "-ac",
+            str(out_ch),
+        ]
+    else:
+        cmd += [
+            "-filter_complex",
+            "[0:a]ebur128=peak=true,anullsink",
+            "-map",
+            "0:a",
+            "-ar",
+            str(out_rate),
+            "-ac",
+            str(out_ch),
+        ]
 
     if codec == "aac":
         has_fdk = detect_ffmpeg_encoders().get("fdk_aac", False)
@@ -925,6 +933,8 @@ class BroadcastSender:
         with self._lock:
             flag = self.needs_encoder_restart
             self.needs_encoder_restart = False
+            if flag:
+                self._ever_connected = False
             self._queue.clear()
             self._buffered_bytes = 0
             return flag
