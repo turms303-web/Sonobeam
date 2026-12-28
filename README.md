@@ -3,12 +3,14 @@
 
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
-![Release](https:// + img.shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen)
-![License](https:// + img.shields.io/badge/license-BSD--2--Clause-blue)
-![OS](https:// + img.shields.io/badge/OS-NetBSD%2011.1-orange)
-![Python](https:// + img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
-![Audio](https:// + img.shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2)
-![Loudness](https:// + img.shields.io/badge/metering-EBU%20R128-success)
+<p align="left">
+  <img src="https://shields.io" alt="Release">
+  <img src="https://shields.io" alt="License">
+  <img src="https://shields.io" alt="OS">
+  <img src="https://shields.io" alt="Python">
+  <img src="https://shields.io" alt="Audio">
+  <img src="https://shields.io" alt="Loudness">
+</p>
 
 **SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`) e un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`):
 
