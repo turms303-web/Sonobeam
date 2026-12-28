@@ -1,0 +1,33 @@
+# SonoBeam Fortezza v1.0.0 — Audio Control Center & Broadcast Studio (NetBSD 11.1)
+
+Prima release stabile di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**.
+
+---
+
+## Novità e Funzionalità Principali
+
+* **Catena Audio 32-bit Float (`f32le`) & Bit-Transparent Bypass**: cattura diretta via **JACK Audio Server** (con avvio configurabile anche senza priorità `Real-Time (-R)`), ascolto locale simultaneo (`system:playback`) e instradamento senza troncamenti a 16-bit fino all'encoder (incluso **FLAC 24-bit** su JACK), oppure cattura nativa tramite kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`).
+* **Misurazione Professionale EBU R128**: analisi parallela su `stderr` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold) isolata dal flusso audio principale.
+* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: mixer separato a **2 microfoni USB** con compensazione anti-drift asincrona (`aresample=async=1`) e compressione sidechain intelligente (`highpass=f=85:poles=2` sul detector sidechain) che si inserisce in serie su JACK senza interrompere lo stream **ON AIR**.
+* **Gerarchia Codec & Preset TX Adattivi**: supporto completo per **Opus**, **Ogg Vorbis**, **AAC / HE-AAC**, **MP3 (LAME)**, **FLAC** e **WAV PCM**, con filtro polifase `libsoxr`, dithering e profili calibrati (`96`, `128`, `192`, `320` kbps).
+* **Streaming Icecast & Shoutcast + Metadati Live**: riconnessione automatica con rigenerazione pulita degli header Ogg/FLAC/WAV, registrazione locale allineata allo stream con rotazione automatica `_partN` e sincronizzazione titoli in tempo reale da **Strawberry** via D-Bus MPRIS.
+
+---
+
+## Miglioramenti di Stabilità (Uscita dalla Beta)
+
+* **Sicurezza concorrente sulle configurazioni**: introdotto file locking inter-processo (`fcntl.flock` su `.config.lock`) e preservazione dello stato originale di `jack_local_monitor` alla chiusura della Regia Voce (`SonoBeam_voice.py`).
+* **Gestione isolata del demone `jackd`**: tracciamento tramite PID dedicato (`.jackd.pid`) al posto di terminazioni globali, preservando eventuali server JACK esterni avviati dall'utente, con opzione **Real-Time (`-R`)** attivabile o disattivabile direttamente dalla GUI.
+* **Sincronizzazione deterministica delle porte JACK**: attesa attiva della deregistrazione dei client `SonoBeam_VoiceBus_*` durante il riavvio live dei parametri microfono/ducking e applicazione immediata delle modifiche su bus, sorgenti e microfoni.
+* **Trasmissione di rete anti-stall & isolamento D-Bus**: invio non bloccante tramite `select`, rigenerazione sincronizzata dei flussi con header e isolamento dei worker D-Bus tra sessioni di streaming consecutive.
+* **Chiusura pulita dei processi e validazione input**: gestori `SIGTERM`/`SIGINT` nella GUI principale, controllo preventivo su host/porta/protocollo e documentazione completa nel `README`.
+
+---
+
+## Requisiti Rapidi (NetBSD 11.1)
+
+```sh
+pkgin install ffmpeg6 jack gst-plugins1-jack dbus py311-Tk
+```
+
+*(Consulta il `README` per la configurazione dei permessi `/dev/audio*`, `/dev/pad0` e del demone `jackd`.)*
