@@ -495,12 +495,14 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
             att = max(2.0, min(250.0, float(cfg.duck_attack_ms)))
             rel = max(50.0, min(3000.0, float(cfg.duck_release_ms)))
 
-            fc.append("[voice_bus]asplit=2[v_sc][v_mix]")
+            fc.append("[voice_bus]asplit=2[v_sc_raw][v_mix]")
+            fc.append("[v_sc_raw]highpass=f=85:poles=2[v_sc]")
             fc.append(
                 f"[music_f][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio=4.0:"
                 f"range={range_lin:.6f}:attack={att:.1f}:release={rel:.1f}:makeup=1[music_duck]"
             )
             fc.append("[music_duck][v_mix]amix=inputs=2:duration=first:normalize=0[pre_lim]")
+
         else:
             fc.append("[music_f][voice_bus]amix=inputs=2:duration=first:normalize=0[pre_lim]")
 
