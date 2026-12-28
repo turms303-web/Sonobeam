@@ -1,5 +1,4 @@
-<img width="220" height="220" alt="image_acb9ddc8" src="https://github.com/user-attachments/assets/08b0fa2d-ef1b-4260-a3f1-f881540f8bba" />
-
+<img width="220" height="220" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/c30a1924-4ccb-4a3d-8d38-1f79e1c298a3" />
 
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
