@@ -9,6 +9,7 @@ controllo DSP libsoxr/dither e gestione kernel audio(4) / pad(4).
 import os
 import re
 import select
+import signal
 import subprocess
 import sys
 import threading
@@ -1291,10 +1292,14 @@ class SonoBeamTkApp:
         self.txt_exp.insert("1.0", f"• Snapshot live kernel NetBSD (audioctl -d {dev} -a):\n{info}")
         self.txt_exp.config(state="disabled")
 
-    def _probe_jack_async(self):
+    def _probe_jack_async(self, force: bool = False):
+        now = time.monotonic()
         if self._jack_probe_busy:
             return
+        if not force and (now - getattr(self, "_last_jack_probe_ts", 0.0) < 1.5):
+            return
         self._jack_probe_busy = True
+        self._last_jack_probe_ts = now
 
         def _worker():
             running = is_jack_running()
@@ -1690,6 +1695,18 @@ class SonoBeamTkApp:
 
     def toggle_stream(self):
         if not self.streaming:
+            host_sel = self.var_host.get().strip()
+            if not host_sel:
+                messagebox.showerror("Parametro Mancante", "Inserisci l'indirizzo Host o IP del server di streaming.")
+                return
+            try:
+                port_val = int(self.var_port.get().strip())
+                if not (1 <= port_val <= 65535):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Porta Non Valida", "La porta del server deve essere un numero compreso tra 1 e 65535.")
+                return
+
             proto_sel = self.var_proto.get().strip().lower()
             codec_sel = self.var_codec.get().strip().lower()
             if proto_sel == "shoutcast" and codec_sel != "mp3":
@@ -1701,6 +1718,7 @@ class SonoBeamTkApp:
                 return
 
             if self.worker_thread and self.worker_thread.is_alive():
+
                 self.worker_thread.join(timeout=2.5)
             self.stop_event = threading.Event()
             ev = self.stop_event
@@ -2143,8 +2161,18 @@ def main():
     root = tk.Tk()
     app = SonoBeamTkApp(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
+
+    def _on_term_signal(_signum, _frame):
+        try:
+            root.after(0, app.on_close)
+        except RuntimeError:
+            pass
+
+    signal.signal(signal.SIGTERM, _on_term_signal)
+    signal.signal(signal.SIGINT, _on_term_signal)
     root.mainloop()
 
 
 if __name__ == "__main__":
     main()
+

@@ -1,12 +1,4 @@
-<img width="220" height="220" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/f2394cb0-722c-48b7-a631-7124c2ed4a33" />
-
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
-
-![OS](https://img.shields.io/badge/OS-NetBSD%2011.1-F26711?style=flat-square&logo=netbsd&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
-![License](https://img.shields.io/badge/License-BSD%202--Clause-blue?style=flat-square)
-![Status](https://img.shields.io/badge/Status-Beta-2ea44f?style=flat-square)
 
 **SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`) e un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`):
 
@@ -47,6 +39,45 @@
 Installazione rapida tramite `pkgin`:
 ```sh
 pkgin install ffmpeg6 jack gst-plugins1-jack dbus
+```
+
+---
+
+## Permessi & Risoluzione Problemi su NetBSD 11.1
+
+### 1. Permessi dei dispositivi audio (`/dev/audio*`, `/dev/pad*`)
+Su NetBSD i device audio sono accessibili in lettura/scrittura agli utenti appartenenti al gruppo **`wheel`** o **`operator`** (oppure all'utente collegato sulla console locale tramite `ttyaction`). Se avvii SonoBeam da una sessione X11/SSH senza permessi sufficienti, `ffmpeg` entrerà in modalità fallback `[TEST 440Hz]`.
+
+* Verifica i permessi correnti:
+  ```sh
+  ls -l /dev/audio* /dev/sound* /dev/pad*
+  ```
+* Aggiungi il tuo utente al gruppo `operator` (sostituisci `<utente>` con il tuo username) e riavvia la sessione:
+  ```sh
+  usermod -G operator <utente>
+  ```
+
+### 2. Pacchetto Tkinter mancante (`ModuleNotFoundError: No module named 'tkinter'`)
+Su NetBSD il modulo `tkinter` è distribuito in un pacchetto separato rispetto all'interprete Python principale. Installa la versione corrispondente al tuo Python (es. per Python 3.11 o 3.12):
+```sh
+pkgin install py311-Tk
+```
+
+### 3. Loopback virtuale `pad(4)` non presente (`/dev/pad0`)
+Se `/dev/pad0` non esiste o non viene aperto, verifica che il driver `pad` sia caricato nel kernel o creane il nodo dispositivo:
+```sh
+modload pad
+cd /dev && sh MAKEDEV pad
+```
+
+### 4. Server JACK (`jackd`) e priorità real-time (`-R`)
+* Se `jackd` termina immediatamente all'avvio dalla GUI con driver **`sun`**, assicurati che nessun altro programma (es. Firefox o player audio) stia bloccando `/dev/audio` in modalità esclusiva, oppure imposta un `Period` più ampio (`1024` o `2048`).
+* Se l'utente non ha privilegi per lo scheduling real-time (`-R`), puoi avviare `jackd` manualmente senza `-R` (es. `jackd -d sun -d /dev/audio -r 48000 -p 1024`) prima di cliccare su **AVVIA STREAM**: SonoBeam rileverà automaticamente l'istanza attiva.
+
+### 5. Titoli brano da Strawberry non aggiornati (D-Bus)
+La sincronizzazione automatica dei metadati richiede una sessione D-Bus attiva. Se avvii il window manager tramite `~/.xinitrc`, assicurati di lanciare la sessione grafica con `dbus-launch`:
+```sh
+exec dbus-launch --exit-with-session startxfce4
 ```
 
 ---

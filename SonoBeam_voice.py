@@ -5,7 +5,9 @@ Gestisce fino a 2 microfoni USB indipendenti con compensazione anti-drift (aresa
 e sidechain ducking sulla musica, inserendosi in serie via JACK prima di SonoBeam_Capture.
 """
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import fcntl
 import json
 import os
 import re
@@ -24,6 +26,22 @@ BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
 VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
 MAIN_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
 VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
+CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
+
+
+@contextmanager
+def _config_file_lock():
+    """Lock inter-processo condiviso con Sonobeam.py per accesso sicuro ai file .conf."""
+    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+    fd = os.open(CONFIG_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 @dataclass
 class VoiceMixerConfig:
@@ -58,30 +76,38 @@ class VoiceMixerConfig:
 
 def _atomic_write_json(path: str, payload: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as fp:
-        fp.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-        fp.flush()
-        os.fsync(fp.fileno())
-    os.replace(tmp_path, path)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
-    _atomic_write_json(path, asdict(cfg))
-    if os.path.exists(MAIN_CONFIG_PATH):
-        try:
-            with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
-                main_raw = json.load(fp)
-            brd = main_raw.get("broadcast")
-            if isinstance(brd, dict):
-                brd["jack_local_monitor"] = bool(cfg.local_monitor)
-                if cfg.capture_target_prefix:
-                    brd["jack_client_name"] = cfg.capture_target_prefix.strip()
-                if cfg.monitor_target_prefix:
-                    brd["jack_monitor_target"] = cfg.monitor_target_prefix.strip()
-                _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
-        except (OSError, ValueError, TypeError):
-            pass
+    with _config_file_lock():
+        _atomic_write_json(path, asdict(cfg))
+        if os.path.exists(MAIN_CONFIG_PATH):
+            try:
+                with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                    main_raw = json.load(fp)
+                brd = main_raw.get("broadcast")
+                if isinstance(brd, dict):
+                    brd["jack_local_monitor"] = bool(cfg.local_monitor)
+                    if cfg.capture_target_prefix:
+                        brd["jack_client_name"] = cfg.capture_target_prefix.strip()
+                    if cfg.monitor_target_prefix:
+                        brd["jack_monitor_target"] = cfg.monitor_target_prefix.strip()
+                    _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
+            except (OSError, ValueError, TypeError):
+                pass
 
 
 def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monitor: bool = False) -> VoiceMixerConfig:
@@ -89,8 +115,9 @@ def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monito
     if not os.path.exists(MAIN_CONFIG_PATH):
         return cfg
     try:
-        with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
-            main_raw = json.load(fp)
+        with _config_file_lock():
+            with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                main_raw = json.load(fp)
         brd = main_raw.get("broadcast", {})
         if isinstance(brd, dict):
             if "sample_rate" in brd:
@@ -113,8 +140,9 @@ def load_voice_config(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
     cfg = VoiceMixerConfig()
     if os.path.exists(path):
         try:
-            with open(path, "r", encoding="utf-8") as fp:
-                raw = json.load(fp)
+            with _config_file_lock():
+                with open(path, "r", encoding="utf-8") as fp:
+                    raw = json.load(fp)
             valid = {k: v for k, v in raw.items() if k in VoiceMixerConfig.__dataclass_fields__}
             cfg = VoiceMixerConfig(**valid)
         except (OSError, ValueError, TypeError):
@@ -342,12 +370,13 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool =
 
         if os.path.exists(MAIN_CONFIG_PATH):
             try:
-                with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
-                    main_raw = json.load(fp)
-                brd = main_raw.get("broadcast")
-                if isinstance(brd, dict) and bool(brd.get("jack_local_monitor")) != restore_monitor:
-                    brd["jack_local_monitor"] = restore_monitor
-                    _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
+                with _config_file_lock():
+                    with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                        main_raw = json.load(fp)
+                    brd = main_raw.get("broadcast")
+                    if isinstance(brd, dict) and bool(brd.get("jack_local_monitor")) != restore_monitor:
+                        brd["jack_local_monitor"] = restore_monitor
+                        _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
             except (OSError, ValueError, TypeError):
                 pass
 
@@ -904,10 +933,30 @@ class SonoBeamVoiceApp:
                         proc.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
                     except OSError:
                         pass
                     proc = None
                     stderr_buf = ""
+
+                    lsp_bin = shutil.which("jack_lsp")
+                    bus_base = (self.var_bus_name.get().strip() or "SonoBeam_VoiceBus")
+                    if lsp_bin:
+                        for _ in range(15):
+                            if stop_ev.is_set():
+                                break
+                            try:
+                                chk = subprocess.run(
+                                    [lsp_bin], capture_output=True, text=True, timeout=1.0, check=False
+                                )
+                                if chk.returncode != 0 or f"{bus_base}_" not in chk.stdout:
+                                    break
+                            except (OSError, subprocess.SubprocessError):
+                                break
+                            time.sleep(0.05)
 
                 if proc is None or proc.poll() is not None:
                     cfg = self._collect_cfg()

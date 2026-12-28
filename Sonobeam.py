@@ -8,7 +8,9 @@ gestisce Content-Type corretti e permette di configurare la qualità per codec/p
 import argparse
 import base64
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import fcntl
 import json
 import os
 import re
@@ -35,7 +37,23 @@ INIT_MARKER_PATH = os.path.join(BASE_CONFIG_DIR, ".sonobeam-initialized")
 PAD_ACTIVE_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.conf")
 PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
 VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
+CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
+JACK_PID_PATH = os.path.join(BASE_CONFIG_DIR, ".jackd.pid")
 
+
+@contextmanager
+def config_file_lock():
+    """Lock inter-processo per operazioni atomiche read-modify-write sui file di configurazione."""
+    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+    fd = os.open(CONFIG_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 def is_voice_lock_alive() -> bool:
     """Verifica che il lock del Bus Voce appartenga a un processo realmente attivo."""
@@ -568,11 +586,19 @@ def start_jack_server(
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        try:
+            os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+            with open(JACK_PID_PATH, "w", encoding="utf-8") as fp:
+                fp.write(f"{proc.pid}\n")
+        except OSError:
+            pass
+
         for _ in range(12):
             time.sleep(0.15)
             if is_jack_running():
                 return proc, f"Server JACK avviato ({drv} @ {rate} Hz, period {per})."
             if proc.poll() is not None:
+                remove_if_exists(JACK_PID_PATH)
                 return None, f"jackd terminato subito (codice {proc.returncode}). Verifica device o permessi."
         return proc, f"jackd avviato (PID {proc.pid}), in attesa di sincronizzazione..."
     except OSError as exc:
@@ -580,28 +606,42 @@ def start_jack_server(
 
 
 def stop_jack_server(proc: Optional[subprocess.Popen] = None) -> str:
-    """Arresta il processo jackd avviato da SonoBeam o eventuali istanze utente."""
+    """Arresta esclusivamente il processo jackd avviato da SonoBeam (tramite handle o .jackd.pid)."""
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
             proc.wait(timeout=2.0)
+            remove_if_exists(JACK_PID_PATH)
             return "Server JACK fermato."
         except subprocess.TimeoutExpired:
             proc.kill()
+            remove_if_exists(JACK_PID_PATH)
             return "Server JACK terminato forzatamente."
         except OSError:
             pass
-    pkill_bin = shutil.which("pkill")
-    if pkill_bin:
-        try:
-            subprocess.run([pkill_bin, "-x", "jackd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-            time.sleep(0.2)
-            if not is_jack_running():
-                return "Server JACK arrestato."
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return "Nessun server JACK attivo da fermare."
 
+    if os.path.lexists(JACK_PID_PATH):
+        try:
+            with open(JACK_PID_PATH, "r", encoding="utf-8") as fp:
+                pid = int(fp.read().strip())
+            if pid > 0:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(15):
+                    time.sleep(0.1)
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        remove_if_exists(JACK_PID_PATH)
+                        return "Server JACK fermato."
+                os.kill(pid, signal.SIGKILL)
+                remove_if_exists(JACK_PID_PATH)
+                return "Server JACK terminato forzatamente."
+        except (ProcessLookupError, ValueError, OSError):
+            remove_if_exists(JACK_PID_PATH)
+
+    if is_jack_running():
+        return "Server JACK esterno attivo (non avviato da SonoBeam)."
+    return "Nessun server JACK attivo da fermare."
 
 def _jack_port_sort_key(port_name: str) -> Tuple[int, str]:
     """Ordina le porte JACK preservando L (1/FL) prima di R (2/FR)."""
@@ -1180,6 +1220,7 @@ class BroadcastSender:
                 self._queue.clear()
                 self._buffered_bytes = 0
 
+            s.settimeout(0.5)
             self._ever_connected = True
             self.sock = s
             self.last_title = ""
@@ -1201,11 +1242,30 @@ class BroadcastSender:
 
     def _flush_queue_locked(self) -> bool:
         while self._queue and self.sock is not None:
+            try:
+                _, wlist, _ = select.select([], [self.sock], [], 0.0)
+            except (OSError, ValueError):
+                self._close_locked()
+                if self._requires_stream_header():
+                    self._queue.clear()
+                    self._buffered_bytes = 0
+                    self.needs_encoder_restart = True
+                return False
+
+            if not wlist:
+                # Socket temporaneamente pieno: mantiene i pacchetti in coda senza stallare ffmpeg
+                return True
+
             pkt = self._queue[0]
             try:
-                self.sock.sendall(pkt)
-                self._queue.popleft()
-                self._buffered_bytes -= len(pkt)
+                sent = self.sock.send(pkt)
+                if sent <= 0:
+                    raise OSError("Connessione chiusa dal peer")
+                if sent < len(pkt):
+                    self._queue[0] = pkt[sent:]
+                else:
+                    self._queue.popleft()
+                self._buffered_bytes -= sent
             except OSError:
                 self._close_locked()
                 if self._requires_stream_header():
@@ -1484,26 +1544,29 @@ def serialize_full_config(srv: ServerConfig, cfg: BroadcastConfig) -> str:
 def save_full_config(srv: ServerConfig, cfg: BroadcastConfig, path: str = CONFIG_PATH) -> None:
     target_dir = os.path.dirname(os.path.abspath(path))
     os.makedirs(target_dir, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fp:
-            fp.write(serialize_full_config(srv, cfg))
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.lexists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    with config_file_lock():
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fp:
+                fp.write(serialize_full_config(srv, cfg))
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.lexists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, BroadcastConfig]]:
     if not os.path.exists(path):
         return None
     try:
-        with open(path, "r", encoding="utf-8") as fp:
-            raw = json.load(fp)
+        with config_file_lock():
+            with open(path, "r", encoding="utf-8") as fp:
+                raw = json.load(fp)
+
         srv_raw = raw.get("server", {})
         qual_raw = srv_raw.pop("quality", {}) if isinstance(srv_raw, dict) else {}
         q_cfg = ProtocolQualityConfig(**{k: v for k, v in qual_raw.items() if k in ProtocolQualityConfig.__dataclass_fields__})
