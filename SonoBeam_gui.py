@@ -299,6 +299,7 @@ class SonoBeamTkApp:
         self.var_jack_device = tk.StringVar(value="/dev/audio")
         self.var_jack_period = tk.StringVar(value="1024")
         self.var_jack_nperiods = tk.StringVar(value="2")
+        self.var_jack_realtime = tk.BooleanVar(value=True)
         self.var_jack_auto_src = tk.BooleanVar(value=True)
         self.var_jack_src_pattern = tk.StringVar(value="strawberry|gst-launch|jackaudiosink")
         self.var_jack_local_mon = tk.BooleanVar(value=True)
@@ -567,7 +568,14 @@ class SonoBeamTkApp:
         ttk.Label(r3, text="kbps:").pack(side="left")
         ttk.Combobox(r3, textvariable=self.var_aac_bitrate, values=["48", "64", "96", "128", "160", "192", "256", "320"], state="readonly", width=5).pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="VBR Q:").pack(side="left")
-        ttk.Combobox(r3, textvariable=self.var_aac_vbr_q, values=["1", "2", "3", "4", "5"], state="readonly", width=3).pack(side="left", padx=(3, 10))
+        self.cb_aac_vbr_q = ttk.Combobox(
+            r3,
+            textvariable=self.var_aac_vbr_q,
+            values=["1", "2", "3", "4", "5"],
+            state="readonly" if (has_fdk and self.var_aac_rate_mode.get() == "vbr") else "disabled",
+            width=3,
+        )
+        self.cb_aac_vbr_q.pack(side="left", padx=(3, 10))
         ttk.Label(r3, text="Stereo:").pack(side="left")
         ttk.Combobox(r3, textvariable=self.var_aac_stereo, values=["stereo", "joint_stereo", "mono"], state="readonly", width=11).pack(side="left", padx=3)
 
@@ -858,6 +866,12 @@ class SonoBeamTkApp:
 
         r_js2 = ttk.Frame(f_js)
         r_js2.pack(fill="x", padx=10, pady=(2, 6))
+        ttk.Checkbutton(
+            r_js2,
+            text="Real-Time (-R)",
+            variable=self.var_jack_realtime,
+            command=lambda: self._set_tech_detail("jack-32bit"),
+        ).pack(side="left", padx=(0, 8))
         ttk.Button(r_js2, text="Avvia Server JACK", command=self._start_jack_ui).pack(side="left", padx=(0, 6))
         ttk.Button(r_js2, text="Ferma Server JACK", command=self._stop_jack_ui).pack(side="left", padx=6)
         ttk.Button(r_js2, text="Ispeziona Porte (jack_lsp -c)", command=self._inspect_jack_live).pack(side="left", padx=6)
@@ -883,7 +897,9 @@ class SonoBeamTkApp:
             "Ascolto Locale Simultaneo: instrada Sorgente -> Uscita Hardware (Casse / Cuffie)",
             self.var_jack_local_mon,
             "jack-32bit",
+            cmd=self._sync_jack_monitor_to_disk,
         )
+
         r_jr2 = ttk.Frame(f_jr)
         r_jr2.pack(fill="x", padx=28, pady=(0, 6))
         ttk.Label(r_jr2, text="Prefisso Porte Ascolto Locale:", width=26).pack(side="left")
@@ -1153,7 +1169,13 @@ class SonoBeamTkApp:
         for k, (cv, led) in self.codec_leds.items():
             cv.itemconfig(led, fill="#00FF00" if k == active_c else "#555555")
 
+        if hasattr(self, "cb_aac_vbr_q"):
+            has_fdk = self.available_encoders.get("fdk_aac", False)
+            aac_vbr_enabled = has_fdk and (self.var_aac_rate_mode.get() == "vbr")
+            self.cb_aac_vbr_q.config(state="readonly" if aac_vbr_enabled else "disabled")
+
         res_bypass = self.var_res_bypass.get()
+
         if hasattr(self, "cv_res_bypass"):
             self.cv_res_bypass.itemconfig(self.led_res_bypass, fill="#00FF00" if res_bypass else "#555555")
             st_dsp = "disabled" if res_bypass else "readonly"
@@ -1328,7 +1350,9 @@ class SonoBeamTkApp:
         rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
         per = _safe_int(self.var_jack_period.get(), 1024, 64, 8192)
         nper = _safe_int(self.var_jack_nperiods.get(), 2, 2, 8)
-        proc, msg = start_jack_server(driver=drv, sample_rate=rate, period=per, nperiods=nper, device=dev)
+        rt_mode = bool(self.var_jack_realtime.get())
+        proc, msg = start_jack_server(driver=drv, sample_rate=rate, period=per, nperiods=nper, device=dev, realtime=rt_mode)
+
         if proc is not None:
             self.jack_server_proc = proc
         jack_up = is_jack_running()
@@ -1346,7 +1370,22 @@ class SonoBeamTkApp:
         self._refresh_leds_and_ui()
         self.lbl_jack_state.config(text=msg, fg="#444444")
 
+    def _sync_jack_monitor_to_disk(self):
+        try:
+            loaded = load_full_config(CONFIG_PATH)
+            if loaded is not None:
+                srv_disk, cfg_disk = loaded
+            else:
+                srv_disk = self._build_server_config()
+                cfg_disk = self._build_broadcast_config()
+            cfg_disk.jack_local_monitor = bool(self.var_jack_local_mon.get())
+            save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
+            self._last_conf_mtime = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            pass
+
     def _apply_jack_routing_now(self):
+
         if not is_jack_running():
             messagebox.showwarning("Server JACK Fermo", "Avvia prima il server JACK per applicare il routing audio.")
             return
@@ -1511,6 +1550,7 @@ class SonoBeamTkApp:
             jack_device=self.var_jack_device.get().strip() or "/dev/audio",
             jack_period=_safe_int(self.var_jack_period.get(), 1024, 64, 8192),
             jack_nperiods=_safe_int(self.var_jack_nperiods.get(), 2, 2, 8),
+            jack_realtime=bool(self.var_jack_realtime.get()),
             jack_auto_connect_source=bool(self.var_jack_auto_src.get()),
             jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|gst-launch|jackaudiosink",
             jack_local_monitor=bool(self.var_jack_local_mon.get()),
@@ -1572,6 +1612,7 @@ class SonoBeamTkApp:
             self.var_jack_device.set(cfg.jack_device)
             self.var_jack_period.set(str(cfg.jack_period))
             self.var_jack_nperiods.set(str(cfg.jack_nperiods))
+            self.var_jack_realtime.set(cfg.jack_realtime)
             self.var_jack_auto_src.set(cfg.jack_auto_connect_source)
             self.var_jack_src_pattern.set(cfg.jack_source_pattern)
             self.var_jack_local_mon.set(cfg.jack_local_monitor)
@@ -1688,9 +1729,9 @@ class SonoBeamTkApp:
             return
         with self.state_lock:
             self._manual_title_gen = getattr(self, "_manual_title_gen", 0) + 1
+            self._manual_override_active = True
+            self._reset_dbus_baseline = True
             if self.active_sender is not None:
-                self._manual_override_active = True
-                self._reset_dbus_baseline = True
                 self.pending_title = new_title
 
     def toggle_stream(self):
@@ -1769,8 +1810,10 @@ class SonoBeamTkApp:
         qual_desc = effective_quality_summary(srv, cfg)
         last_dbus_poll = 0.0
         last_strawberry_song = ""
-        self._latest_dbus_song = ""
-        self._manual_override_active = False
+        with self.state_lock:
+            self._latest_dbus_song = ""
+            if not getattr(self, "_manual_override_active", False):
+                self._manual_override_active = False
         last_jack_route = time.monotonic()
         last_fallback_probe = time.monotonic()
 
@@ -1901,11 +1944,13 @@ class SonoBeamTkApp:
                         gen_snapshot = getattr(self, "_manual_title_gen", 0)
 
                 if can_poll_dbus:
-                    def _bg_dbus(prev=prev_track_snapshot, gen_at_start=gen_snapshot):
+                    def _bg_dbus(prev=prev_track_snapshot, gen_at_start=gen_snapshot, session_stop=stop_ev):
                         try:
                             song = poll_strawberry_dbus(prev)
-                            if song:
+                            if song and not session_stop.is_set():
                                 with self.state_lock:
+                                    if session_stop.is_set():
+                                        return
                                     self._latest_dbus_song = song
                                     cur_gen = getattr(self, "_manual_title_gen", 0)
                                     if cur_gen != gen_at_start or (self._manual_override_active and not prev):
@@ -1984,12 +2029,13 @@ class SonoBeamTkApp:
                             last_ffmpeg_err = ""
                             if sender.is_encoder_restart_pending():
                                 break
+                            connected, q_bytes = sender.send_buffered(encoded)
+                            if sender.is_encoder_restart_pending():
+                                break
                             if cfg.record_local and rec_fp is None:
-
                                 rec_fp = _open_rec_segment(cfg.record_path, rec_part)
                             if rec_fp:
                                 rec_fp.write(encoded)
-                            connected, q_bytes = sender.send_buffered(encoded)
 
                 else:
                     time.sleep(0.05)
@@ -2101,6 +2147,8 @@ class SonoBeamTkApp:
                 path_tag = "DSP SoXR Active" if not rate_diff else "DSP SoXR Resample"
             elif dith_active:
                 path_tag = "Bit-Depth Dither Active"
+            elif reduces_bits:
+                path_tag = "Bit-Depth Convert (24-bit)" if c_act == "flac" else "Bit-Depth Convert"
             else:
                 path_tag = "Bit-Transparent Bypass"
 

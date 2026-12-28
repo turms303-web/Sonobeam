@@ -100,7 +100,6 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
                     main_raw = json.load(fp)
                 brd = main_raw.get("broadcast")
                 if isinstance(brd, dict):
-                    brd["jack_local_monitor"] = bool(cfg.local_monitor)
                     if cfg.capture_target_prefix:
                         brd["jack_client_name"] = cfg.capture_target_prefix.strip()
                     if cfg.monitor_target_prefix:
@@ -108,7 +107,6 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
                     _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
             except (OSError, ValueError, TypeError):
                 pass
-
 
 def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monitor: bool = False) -> VoiceMixerConfig:
     """Allinea sample rate, monitor locale, client target e pattern sorgente da sonobeam.conf."""
@@ -234,7 +232,13 @@ def _select_primary_music_client(matched_ports: List[str]) -> List[str]:
     return sorted([p for p in matched_ports if p.startswith(chosen)], key=_port_sort_key)
 
 
-def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool = False) -> Tuple[int, int]:
+def route_voice_bus_in_series(
+    cfg: VoiceMixerConfig,
+    active: bool,
+    force: bool = False,
+    restore_monitor_override: Optional[bool] = None,
+) -> Tuple[int, int]:
+
     """
     Se active=True: inserisce SonoBeam_VoiceBus in serie tra Strawberry e SonoBeam_Capture,
     scollegando l'eventuale collegamento diretto Strawberry -> SonoBeam_Capture.
@@ -287,15 +291,19 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool =
     cap_prefix = f"{cfg.capture_target_prefix.strip()}:"
     mon_prefix = f"{cfg.monitor_target_prefix.strip()}:"
 
+    pat_raw = (cfg.music_source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
     try:
-        src_rx = re.compile(cfg.music_source_pattern.strip() or "strawberry", re.IGNORECASE)
+        src_rx = re.compile(pat_raw, re.IGNORECASE)
     except re.error:
-        src_rx = re.compile(re.escape(cfg.music_source_pattern.strip()), re.IGNORECASE)
+        src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
 
-    matched_music = [
+    candidate_music = [
         p for p in out_ports
-        if not p.startswith((bus_prefix, bus_in_prefix, bus_out_prefix, cap_prefix)) and src_rx.search(p)
+        if not p.startswith((bus_prefix, bus_in_prefix, bus_out_prefix, cap_prefix))
     ]
+    matched_music = [p for p in candidate_music if src_rx.search(p)]
+    if not matched_music and "system:capture" not in pat_raw.lower():
+        matched_music = [p for p in candidate_music if not p.startswith("system:")]
     music_sources = _select_primary_music_client(matched_music)
 
     bus_inputs = sorted([p for p in in_ports if p.startswith(bus_in_prefix)], key=_port_sort_key)
@@ -366,7 +374,11 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool =
     else:
         _LAST_VOICE_JACK_SNAPSHOT = ""
         _LAST_VOICE_JACK_COUNTS = (0, 0)
-        restore_monitor = bool(cfg.local_monitor)
+        restore_monitor = (
+            bool(restore_monitor_override)
+            if restore_monitor_override is not None
+            else bool(cfg.local_monitor)
+        )
 
         if os.path.exists(MAIN_CONFIG_PATH):
             try:
@@ -592,6 +604,7 @@ class SonoBeamVoiceApp:
             pass
 
         self.cfg = load_voice_config()
+        self.initial_main_monitor = bool(self.cfg.local_monitor)
         self.bus_active = False
         self.stop_event = threading.Event()
         self.worker_thread: Optional[threading.Thread] = None
@@ -658,11 +671,18 @@ class SonoBeamVoiceApp:
         ttk.Label(r_rt1, text="Rate:").pack(side="left")
         ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=6).pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Bus:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_bus_name, width=15).pack(side="left", padx=(3, 6))
+        ent_bus = ttk.Entry(r_rt1, textvariable=self.var_bus_name, width=15)
+        ent_bus.pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Musica:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=14).pack(side="left", padx=(3, 6))
+        ent_mus = ttk.Entry(r_rt1, textvariable=self.var_music_pat, width=14)
+        ent_mus.pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Dest:").pack(side="left")
-        ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=14).pack(side="left", padx=(3, 6))
+        ent_dst = ttk.Entry(r_rt1, textvariable=self.var_cap_target, width=14)
+        ent_dst.pack(side="left", padx=(3, 6))
+        for ent_rt in (ent_bus, ent_mus, ent_dst):
+            ent_rt.bind("<Return>", lambda e: self._on_live_param_change())
+            ent_rt.bind("<FocusOut>", lambda e: self._on_live_param_change())
+
         ttk.Checkbutton(
             r_rt1,
             text="Monitor",
@@ -689,10 +709,14 @@ class SonoBeamVoiceApp:
         r_m1_dev = ttk.Frame(f_m1)
         r_m1_dev.pack(fill="x", padx=8, pady=3)
         ttk.Label(r_m1_dev, text="Device USB:", width=11).pack(side="left")
-        ttk.Entry(r_m1_dev, textvariable=self.var_m1_dev, width=14).pack(side="left", padx=(0, 8))
+        ent_m1_dev = ttk.Entry(r_m1_dev, textvariable=self.var_m1_dev, width=14)
+        ent_m1_dev.pack(side="left", padx=(0, 8))
+        ent_m1_dev.bind("<Return>", lambda e: self._on_live_param_change())
+        ent_m1_dev.bind("<FocusOut>", lambda e: self._on_live_param_change())
         ttk.Label(r_m1_dev, text="Ch:").pack(side="left")
-        ttk.Combobox(r_m1_dev, textvariable=self.var_m1_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=4)
-
+        cb_m1_ch = ttk.Combobox(r_m1_dev, textvariable=self.var_m1_ch, values=["1", "2"], state="readonly", width=3)
+        cb_m1_ch.pack(side="left", padx=4)
+        cb_m1_ch.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
         r_m1_gain = ttk.Frame(f_m1)
         r_m1_gain.pack(fill="x", padx=8, pady=(3, 6))
         ttk.Label(r_m1_gain, text="Gain Trim (dB):", width=14).pack(side="left")
@@ -722,10 +746,14 @@ class SonoBeamVoiceApp:
         r_m2_dev = ttk.Frame(f_m2)
         r_m2_dev.pack(fill="x", padx=8, pady=3)
         ttk.Label(r_m2_dev, text="Device USB:", width=11).pack(side="left")
-        ttk.Entry(r_m2_dev, textvariable=self.var_m2_dev, width=14).pack(side="left", padx=(0, 8))
+        ent_m2_dev = ttk.Entry(r_m2_dev, textvariable=self.var_m2_dev, width=14)
+        ent_m2_dev.pack(side="left", padx=(0, 8))
+        ent_m2_dev.bind("<Return>", lambda e: self._on_live_param_change())
+        ent_m2_dev.bind("<FocusOut>", lambda e: self._on_live_param_change())
         ttk.Label(r_m2_dev, text="Ch:").pack(side="left")
-        ttk.Combobox(r_m2_dev, textvariable=self.var_m2_ch, values=["1", "2"], state="readonly", width=3).pack(side="left", padx=4)
-
+        cb_m2_ch = ttk.Combobox(r_m2_dev, textvariable=self.var_m2_ch, values=["1", "2"], state="readonly", width=3)
+        cb_m2_ch.pack(side="left", padx=4)
+        cb_m2_ch.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
         r_m2_gain = ttk.Frame(f_m2)
         r_m2_gain.pack(fill="x", padx=8, pady=(3, 6))
         ttk.Label(r_m2_gain, text="Gain Trim (dB):", width=14).pack(side="left")
@@ -913,6 +941,15 @@ class SonoBeamVoiceApp:
         proc: Optional[subprocess.Popen] = None
         last_route = 0.0
         stderr_buf = ""
+        last_ffmpeg_err = ""
+        backoff_sec = 0.25
+        next_retry_at = 0.0
+        proc_healthy = False
+        err_rx = re.compile(
+            r"(?:Error|Invalid|No such file|Permission denied|Conversion failed|"
+            r"Unable to|could not|failed|Unknown encoder|Decoder .* not found|No such filter)",
+            re.IGNORECASE,
+        )
         os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
         try:
             with open(VOICE_LOCK_PATH, "w", encoding="utf-8") as fp:
@@ -922,6 +959,7 @@ class SonoBeamVoiceApp:
 
         try:
             while not stop_ev.is_set():
+                now = time.monotonic()
 
                 with self.state_lock:
                     need_restart = self.restart_requested
@@ -941,6 +979,10 @@ class SonoBeamVoiceApp:
                         pass
                     proc = None
                     stderr_buf = ""
+                    last_ffmpeg_err = ""
+                    backoff_sec = 0.25
+                    next_retry_at = 0.0
+                    proc_healthy = False
 
                     lsp_bin = shutil.which("jack_lsp")
                     bus_base = (self.var_bus_name.get().strip() or "SonoBeam_VoiceBus")
@@ -958,17 +1000,30 @@ class SonoBeamVoiceApp:
                                 break
                             time.sleep(0.05)
 
-                if proc is None or proc.poll() is not None:
+                if proc is not None and proc.poll() is not None:
+                    if not proc_healthy:
+                        next_retry_at = now + backoff_sec
+                        backoff_sec = min(4.0, backoff_sec * 1.5)
+                    proc = None
+                    stderr_buf = ""
+
+                if proc is None and now >= next_retry_at:
                     cfg = self._collect_cfg()
                     proc, msg = build_voice_bus_pipeline(cfg)
                     stderr_buf = ""
+                    proc_healthy = False
                     if proc is not None and proc.stderr is not None:
                         os.set_blocking(proc.stderr.fileno(), False)
                     with self.state_lock:
                         self.active_proc = proc
-                        self.status_msg = msg
+                        if last_ffmpeg_err:
+                            self.status_msg = f"ERRORE BUS VOCE: {last_ffmpeg_err} (riprovo...)"
+                        else:
+                            self.status_msg = msg
                     if proc is None:
-                        time.sleep(1.0)
+                        next_retry_at = now + backoff_sec
+                        backoff_sec = min(4.0, backoff_sec * 1.5)
+                        time.sleep(0.05)
                         continue
                     in_l, out_l = 0, 0
                     for _ in range(15):
@@ -980,8 +1035,12 @@ class SonoBeamVoiceApp:
                         time.sleep(0.10)
                     last_route = time.monotonic()
 
-                    with self.state_lock:
-                        self.status_msg = f"{msg} | Porte JACK collegate: {in_l} IN, {out_l} OUT"
+                    if proc.poll() is None:
+                        proc_healthy = True
+                        backoff_sec = 0.25
+                        last_ffmpeg_err = ""
+                        with self.state_lock:
+                            self.status_msg = f"{msg} | Porte JACK collegate: {in_l} IN, {out_l} OUT"
 
                 if proc is not None and proc.stderr is not None:
                     try:
@@ -1007,7 +1066,15 @@ class SonoBeamVoiceApp:
                                 stderr_buf += b"".join(chunks).decode("utf-8", errors="ignore")
                                 lines = re.split(r"[\r\n]+", stderr_buf)
                                 stderr_buf = lines[-1]
-                                complete_txt = "\n".join(lines[:-1])
+                                complete_lines = lines[:-1]
+                                for ln in complete_lines:
+                                    clean_ln = ln.strip()
+                                    if clean_ln and not clean_ln.startswith(("size=", "frame=", "Output #", "Input #", "Stream #")):
+                                        if err_rx.search(clean_ln):
+                                            last_ffmpeg_err = clean_ln[:95]
+                                            with self.state_lock:
+                                                self.status_msg = f"ERRORE BUS VOCE: {last_ffmpeg_err}"
+                                complete_txt = "\n".join(complete_lines)
                                 peaks = re.findall(
                                     r"lavfi\.astats\.Overall\.Peak_level=([+-]?\d+(?:\.\d+)?|-inf)",
                                     complete_txt,
@@ -1019,6 +1086,9 @@ class SonoBeamVoiceApp:
                                         self.voice_peak_db = pk_val
 
                             if eof_hit and proc.poll() is not None:
+                                if not proc_healthy:
+                                    next_retry_at = time.monotonic() + backoff_sec
+                                    backoff_sec = min(4.0, backoff_sec * 1.5)
                                 proc = None
                                 stderr_buf = ""
                     except (OSError, ValueError):
@@ -1046,7 +1116,13 @@ class SonoBeamVoiceApp:
                 except OSError:
                     pass
             cfg_end = self._collect_cfg()
-            route_voice_bus_in_series(cfg_end, active=False, force=True)
+            route_voice_bus_in_series(
+                cfg_end,
+                active=False,
+                force=True,
+                restore_monitor_override=self.initial_main_monitor,
+            )
+
             try:
                 if os.path.lexists(VOICE_LOCK_PATH):
                     os.remove(VOICE_LOCK_PATH)

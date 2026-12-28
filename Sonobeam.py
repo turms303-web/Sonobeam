@@ -195,6 +195,7 @@ class BroadcastConfig:
     jack_device: str = "/dev/audio"
     jack_period: int = 1024
     jack_nperiods: int = 2
+    jack_realtime: bool = True
     jack_auto_connect_source: bool = True
     jack_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
     jack_local_monitor: bool = True
@@ -262,7 +263,9 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
     elif codec == "flac":
         out_rate = int(cfg.flac_rate)
         out_ch = int(cfg.flac_channels)
-        bitrate = max(1, (out_rate * out_ch * 16) // 2000)
+        flac_bits = 24 if cfg.capture_backend.lower() == "jack" else 16
+        bitrate = max(1, (out_rate * out_ch * flac_bits) // 2000)
+
     elif codec == "wav":
         out_rate = int(cfg.wav_rate)
         out_ch = int(cfg.wav_channels)
@@ -560,6 +563,7 @@ def start_jack_server(
     period: int = 1024,
     nperiods: int = 2,
     device: str = "/dev/audio",
+    realtime: bool = True,
 ) -> Tuple[Optional[subprocess.Popen], str]:
     """Avvia jackd in background su NetBSD (driver 'sun' per ascolto locale o 'dummy')."""
     if is_jack_running():
@@ -573,11 +577,14 @@ def start_jack_server(
     per = max(64, min(8192, int(period)))
     nper = max(2, min(8, int(nperiods)))
 
+    cmd = [jackd_bin]
+    if realtime:
+        cmd.append("-R")
     if drv == "dummy":
-        cmd = [jackd_bin, "-R", "-d", "dummy", "-r", str(rate), "-p", str(per)]
+        cmd += ["-d", "dummy", "-r", str(rate), "-p", str(per)]
     else:
         dev = (device or "/dev/audio").strip()
-        cmd = [jackd_bin, "-R", "-d", "sun", "-d", dev, "-r", str(rate), "-p", str(per), "-n", str(nper)]
+        cmd += ["-d", "sun", "-d", dev, "-r", str(rate), "-p", str(per), "-n", str(nper)]
 
     try:
         proc = subprocess.Popen(
@@ -596,14 +603,15 @@ def start_jack_server(
         for _ in range(12):
             time.sleep(0.15)
             if is_jack_running():
-                return proc, f"Server JACK avviato ({drv} @ {rate} Hz, period {per})."
+                rt_tag = "RT" if realtime else "no-RT"
+                return proc, f"Server JACK avviato ({drv} [{rt_tag}] @ {rate} Hz, period {per})."
             if proc.poll() is not None:
                 remove_if_exists(JACK_PID_PATH)
-                return None, f"jackd terminato subito (codice {proc.returncode}). Verifica device o permessi."
+                hint = " Prova a disattivare 'Real-Time (-R)'." if realtime else " Verifica device o permessi."
+                return None, f"jackd terminato subito (codice {proc.returncode}).{hint}"
         return proc, f"jackd avviato (PID {proc.pid}), in attesa di sincronizzazione..."
     except OSError as exc:
         return None, f"Errore avvio jackd: {exc}"
-
 
 def stop_jack_server(proc: Optional[subprocess.Popen] = None) -> str:
     """Arresta esclusivamente il processo jackd avviato da SonoBeam (tramite handle o .jackd.pid)."""
@@ -915,9 +923,10 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     is_integer_lossless = is_lossless and not is_float_out
     reduces_bit_depth = use_jack and is_integer_lossless
     has_dither = (cfg.dither_method != "none") and is_integer_lossless and (rate_differs or reduces_bit_depth)
+    needs_fmt_convert = use_jack and is_integer_lossless
 
     out_chain: List[str] = []
-    if needs_soxr or has_dither:
+    if needs_soxr or has_dither or needs_fmt_convert:
         aresample_opts: List[str] = []
         if needs_soxr:
             aresample_opts.extend([f"out_sample_rate={out_rate}", "resampler=soxr"])
@@ -931,12 +940,13 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
                 aresample_opts.append("phase_shift=50")
             if 0.50 <= float(cfg.resample_cutoff) <= 0.99:
                 aresample_opts.append(f"cutoff={float(cfg.resample_cutoff):.2f}")
-        if has_dither:
+        if has_dither or needs_fmt_convert:
             if is_s24_out:
                 aresample_opts.extend(["out_sample_fmt=s32", "out_sample_bits=24"])
             else:
                 aresample_opts.append("out_sample_fmt=s16")
-            aresample_opts.append(f"dither_method={cfg.dither_method}")
+            if has_dither:
+                aresample_opts.append(f"dither_method={cfg.dither_method}")
         out_chain.append("aresample=" + ":".join(aresample_opts))
 
     if out_chain:
@@ -1918,9 +1928,10 @@ def main():
                 enc_proc = None
 
             if enc_proc is None and now >= next_enc_retry:
-                if sender.requires_stream_header() and not sender.ensure_connected():
-                    time.sleep(0.05)
-                    continue
+                if sender.requires_stream_header() and not sender.is_connected():
+                    if not sender.ensure_connected():
+                        time.sleep(0.05)
+                        continue
                 enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
                 stderr_buf = ""
                 enc_produced_data = False
@@ -1979,11 +1990,13 @@ def main():
                         last_ffmpeg_err = ""
                         if sender.is_encoder_restart_pending():
                             break
+                        connected, q_bytes = sender.send_buffered(encoded)
+                        if sender.is_encoder_restart_pending():
+                            break
                         if cfg.record_local and rec_fp is None:
                             rec_fp = _open_rec_segment(cfg.record_path, rec_part)
                         if rec_fp:
                             rec_fp.write(encoded)
-                        connected, q_bytes = sender.send_buffered(encoded)
 
             else:
                 time.sleep(0.05)

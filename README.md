@@ -85,7 +85,7 @@ cd /dev && sh MAKEDEV pad
 
 ### 4. Server JACK (`jackd`) e priorità real-time (`-R`)
 * Se `jackd` termina immediatamente all'avvio dalla GUI con driver **`sun`**, assicurati che nessun altro programma (es. Firefox o player audio) stia bloccando `/dev/audio` in modalità esclusiva, oppure imposta un `Period` più ampio (`1024` o `2048`).
-* Se l'utente non ha privilegi per lo scheduling real-time (`-R`), puoi avviare `jackd` manualmente senza `-R` (es. `jackd -d sun -d /dev/audio -r 48000 -p 1024`) prima di cliccare su **AVVIA STREAM**: SonoBeam rileverà automaticamente l'istanza attiva.
+* Se l'utente non ha privilegi per lo scheduling real-time (`-R`), deseleziona la casella **Real-Time (-R)** nella scheda **JACK & Ascolto Locale** prima di premere **Avvia Server JACK** (oppure avvia manualmente `jackd -d sun -d /dev/audio -r 48000 -p 1024`: SonoBeam rileverà automaticamente l'istanza attiva).
 
 ### 5. Titoli brano da Strawberry non aggiornati (D-Bus)
 La sincronizzazione automatica dei metadati richiede una sessione D-Bus attiva. Se avvii il window manager tramite `~/.xinitrc`, assicurati di lanciare la sessione grafica con `dbus-launch`:
@@ -174,14 +174,21 @@ python3 Sonobeam.py --backend netbsd --dev /dev/pad0 --rate 48000 --codec opus -
 | Opzione | Descrizione |
 | :--- | :--- |
 | `--config <path>` | Percorso file di configurazione JSON (default `~/.config/sonobeam/sonobeam.conf`) |
-| `--backend {netbsd,jack}` | Backend di cattura: `netbsd` (16-bit `s16le`) o `jack` (32-bit float `f32le`) |
-| `--jack-client <nome>` | Nome del client JACK registrato da SonoBeam (default `SonoBeam_Capture`) |
 | `--proto {icecast,shoutcast}` | Protocollo server di destinazione |
 | `--host <ip>` / `--port <n>` | Indirizzo e porta del server |
 | `--mount <path>` | Mountpoint Icecast (es. `/live.opus`) |
+| `--user <utente>` / `--pass <pwd>` | Credenziali di autenticazione al server |
+| `--name <nome>` | Nome pubblico della stazione radio |
+| `--genre <genere>` | Genere musicale dello stream |
+| `--url <url>` | URL informativo associato allo stream |
+| `--backend {netbsd,jack}` | Backend di cattura: `netbsd` (16-bit `s16le`) o `jack` (32-bit float `f32le`) |
+| `--jack-client <nome>` | Nome del client JACK registrato da SonoBeam (default `SonoBeam_Capture`) |
 | `--dev <device>` | Dispositivo audio NetBSD (es. `/dev/audio`, `/dev/pad0`) |
+| `--rate <hz>` | Frequenza di campionamento in Hz (es. `44100`, `48000`, `96000`) |
+| `--channels {1,2}` | Numero di canali audio (`1` = mono, `2` = stereo) |
 | `--blk-ms <ms>` | Dimensione blocco buffer kernel NetBSD (`record.blk_ms`) in ms |
 | `--codec {opus,vorbis,aac,mp3,flac,wav}` | Codec audio in uscita |
 | `--bitrate <kbps>` | Bitrate target in kbps |
 | `--record <file>` | Salva una copia locale dello stream codificato |
 | `--title "<Artista - Brano>"` | Imposta il titolo iniziale dello stream |
+
