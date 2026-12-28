@@ -37,7 +37,7 @@ PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
 VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
 
 
-def _is_voice_lock_alive() -> bool:
+def is_voice_lock_alive() -> bool:
     """Verifica che il lock del Bus Voce appartenga a un processo realmente attivo."""
     if not os.path.lexists(VOICE_LOCK_PATH):
         return False
@@ -228,10 +228,15 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
     elif codec == "aac":
         if cfg.aac_stereo_mode == "mono":
             out_ch = 1
-
         elif cfg.aac_profile == "he_aac_v2" or cfg.aac_stereo_mode in ("stereo", "joint_stereo"):
             out_ch = 2
-        bitrate = int(cfg.aac_bitrate_kbps)
+        if cfg.aac_rate_mode == "vbr" and detect_ffmpeg_encoders().get("fdk_aac", False):
+            vbr_map = {1: 48, 2: 64, 3: 96, 4: 128, 5: 192}
+            base_stereo_br = vbr_map.get(int(cfg.aac_vbr_q), 96)
+            bitrate = max(24, base_stereo_br // 2) if out_ch == 1 else base_stereo_br
+        else:
+            bitrate = int(cfg.aac_bitrate_kbps)
+
     elif codec == "mp3":
         out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, int(cfg.channels))
         bitrate = int(cfg.mp3_bitrate_kbps)
@@ -690,7 +695,7 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     ]
     voice_bus_ports = [p for p in candidate_outputs if p.startswith(bus_out_prefix)]
     voice_bus_active = (
-        _is_voice_lock_alive()
+        is_voice_lock_alive()
         or bool(voice_bus_ports)
         or any(p.startswith(bus_in_prefix) for p in input_ports)
     )
@@ -828,7 +833,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     if use_jack:
         if is_jack_running():
             client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
-            cmd += ["-f", "jack", "-ac", "2", "-i", client_name]
+            cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
             src_tag = " [JACK 32-bit]"
 
         else:
@@ -944,9 +949,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         else:
             cmd += ["-c:a", "aac", "-profile:a", "aac_low"]
             if cfg.aac_stereo_mode == "stereo":
-                cmd += ["-aac_ms", "0"]
-            elif cfg.aac_stereo_mode == "joint_stereo":
-                cmd += ["-aac_ms", "1"]
+                cmd += ["-aac_is", "0", "-aac_pns", "0"]
             # L'encoder AAC nativo di ffmpeg usa -b:a per garantire stabilità e rispetto della banda
             cmd += ["-b:a", f"{cfg.aac_bitrate_kbps}k"]
 
@@ -1061,8 +1064,11 @@ class BroadcastSender:
                 self._buffered_bytes = 0
             return flag
 
-    def _requires_stream_header(self) -> bool:
+    def requires_stream_header(self) -> bool:
         return self.cfg.codec.lower() in ("opus", "vorbis", "flac", "wav")
+
+    def _requires_stream_header(self) -> bool:
+        return self.requires_stream_header()
 
     def _bitrate_for_header(self) -> int:
         _, _, eff_br = effective_output_params(self.cfg)
@@ -1111,8 +1117,8 @@ class BroadcastSender:
     def _connect_locked(self) -> bool:
         self._close_locked()
         self.last_conn_error = ""
-        if self._requires_stream_header() and self.srv.proto.lower() == "shoutcast":
-            self.last_conn_error = f"Shoutcast non supporta {self.cfg.codec.upper()} (usa Icecast o MP3/AAC)"
+        if self.srv.proto.lower() == "shoutcast" and self.cfg.codec.lower() != "mp3":
+            self.last_conn_error = f"Shoutcast supporta solo MP3 su connessione ICY (usa Icecast per {self.cfg.codec.upper()})"
             return False
 
         try:
@@ -1476,10 +1482,21 @@ def serialize_full_config(srv: ServerConfig, cfg: BroadcastConfig) -> str:
 
 
 def save_full_config(srv: ServerConfig, cfg: BroadcastConfig, path: str = CONFIG_PATH) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fp:
-        fp.write(serialize_full_config(srv, cfg))
-
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            fp.write(serialize_full_config(srv, cfg))
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, BroadcastConfig]]:
     if not os.path.exists(path):
@@ -1714,10 +1731,10 @@ def main():
             sys.stderr.write(f"[AVVISO] Impossibile aprire registrazione {target}: {exc}\n")
             return None
 
-    if srv.proto.lower() == "shoutcast" and cfg.codec.lower() in ("opus", "vorbis", "flac", "wav"):
+    if srv.proto.lower() == "shoutcast" and cfg.codec.lower() != "mp3":
         sys.stderr.write(
-            f"[ERRORE FATALE] Shoutcast non supporta il codec {cfg.codec.upper()} "
-            "(usa --proto icecast oppure --codec mp3 / aac).\n"
+            f"[ERRORE FATALE] Shoutcast supporta solo MP3 su connessione ICY standard "
+            f"(usa --proto icecast per {cfg.codec.upper()} oppure --codec mp3).\n"
         )
         sys.exit(1)
 
@@ -1745,6 +1762,17 @@ def main():
     last_jack_route = time.monotonic()
     last_fallback_probe = time.monotonic()
     last_ui_draw = 0.0
+    voice_was_active = False
+
+    def _rotate_rec_segment():
+        nonlocal rec_fp, rec_part
+        if rec_fp is not None:
+            try:
+                rec_fp.close()
+            except OSError:
+                pass
+            rec_fp = None
+            rec_part += 1
 
     try:
         while RUNNING:
@@ -1772,6 +1800,7 @@ def main():
                     enc_proc = None
                     stderr_buf = ""
                     next_enc_retry = 0.0
+                    _rotate_rec_segment()
 
             if cfg.auto_dbus and (now - last_dbus_poll >= 1.5):
                 last_dbus_poll = now
@@ -1791,10 +1820,19 @@ def main():
             if use_jack and (now - last_jack_route >= 2.0):
                 last_jack_route = now
                 if "[TEST 440Hz" not in src_tag:
-                    sync_jack_routing(cfg)
+                    voice_alive = is_voice_lock_alive()
+                    if not voice_was_active and voice_alive:
+                        voice_was_active = True
+                    elif voice_was_active and not voice_alive:
+                        voice_was_active = False
+                        reloaded = load_full_config(args.config)
+                        if reloaded is not None:
+                            cfg.jack_local_monitor = bool(reloaded[1].jack_local_monitor)
+                        sync_jack_routing(cfg, force=True)
+                    else:
+                        sync_jack_routing(cfg)
 
             if sender.consume_encoder_restart():
-
                 if enc_proc is not None:
                     try:
                         enc_proc.terminate()
@@ -1806,21 +1844,20 @@ def main():
                     enc_proc = None
                 stderr_buf = ""
                 next_enc_retry = 0.0
-                if rec_fp is not None:
-                    try:
-                        rec_fp.close()
-                    except OSError:
-                        pass
-                    rec_part += 1
-                    rec_fp = _open_rec_segment(cfg.record_path, rec_part)
+                _rotate_rec_segment()
 
             if enc_proc is not None and enc_proc.poll() is not None:
                 if not enc_produced_data:
                     next_enc_retry = now + enc_backoff_sec
                     enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
+                else:
+                    _rotate_rec_segment()
                 enc_proc = None
 
             if enc_proc is None and now >= next_enc_retry:
+                if sender.requires_stream_header() and not sender.ensure_connected():
+                    time.sleep(0.05)
+                    continue
                 enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
                 stderr_buf = ""
                 enc_produced_data = False
@@ -1879,9 +1916,12 @@ def main():
                         last_ffmpeg_err = ""
                         if sender.is_encoder_restart_pending():
                             break
+                        if cfg.record_local and rec_fp is None:
+                            rec_fp = _open_rec_segment(cfg.record_path, rec_part)
                         if rec_fp:
                             rec_fp.write(encoded)
                         connected, q_bytes = sender.send_buffered(encoded)
+
             else:
                 time.sleep(0.05)
 

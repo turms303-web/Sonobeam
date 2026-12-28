@@ -56,11 +56,18 @@ class VoiceMixerConfig:
     duck_release_ms: float = 450.0
 
 
-def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
+def _atomic_write_json(path: str, payload: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fp:
-        fp.write(json.dumps(asdict(cfg), indent=2, ensure_ascii=False) + "\n")
-    # Propaga il monitor locale e il pattern sorgente verso sonobeam.conf per evitare conflitti al rilascio del bus
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fp:
+        fp.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(tmp_path, path)
+
+
+def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
+    _atomic_write_json(path, asdict(cfg))
     if os.path.exists(MAIN_CONFIG_PATH):
         try:
             with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
@@ -72,8 +79,7 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
                     brd["jack_client_name"] = cfg.capture_target_prefix.strip()
                 if cfg.monitor_target_prefix:
                     brd["jack_monitor_target"] = cfg.monitor_target_prefix.strip()
-                with open(MAIN_CONFIG_PATH, "w", encoding="utf-8") as fp:
-                    fp.write(json.dumps(main_raw, indent=2, ensure_ascii=False) + "\n")
+                _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
         except (OSError, ValueError, TypeError):
             pass
 
@@ -149,30 +155,26 @@ def get_jack_sample_rate() -> Optional[int]:
     return None
 
 def detect_usb_audio_devices() -> List[Tuple[str, str]]:
-    """Individua i dispositivi audio USB/cattura su NetBSD tramite audiocfg o /dev/audioN (incluso audio0)."""
+    """Individua i dispositivi audio USB/secondari su NetBSD (/dev/audio1..) escludendo audio0 di sistema."""
     found: List[Tuple[str, str]] = []
     acfg_bin = shutil.which("audiocfg")
     if acfg_bin:
         try:
             res = subprocess.run([acfg_bin, "list"], capture_output=True, text=True, timeout=2.0, check=False)
-            all_devs: List[Tuple[int, str, str]] = []
             for line in res.stdout.splitlines():
                 m = re.match(r"^\s*(\d+):\s*\[.\]\s*(.+)$", line)
                 if m:
                     idx = int(m.group(1))
                     desc = m.group(2).strip()
-                    all_devs.append((idx, f"/dev/audio{idx}", desc))
-            usb_first = [d for d in all_devs if "usb" in d[2].lower() or d[0] >= 1]
-            ordered = usb_first if usb_first else all_devs
-            for _idx, dev_path, desc in ordered:
-                found.append((dev_path, desc))
+                    if idx >= 1 or ("usb" in desc.lower() and idx != 0):
+                        found.append((f"/dev/audio{idx}", desc))
         except (OSError, subprocess.SubprocessError):
             pass
     if not found:
-        for idx in (1, 2, 3, 4, 0):
+        for idx in (1, 2, 3, 4):
             dev = f"/dev/audio{idx}"
             if os.path.exists(dev):
-                found.append((dev, f"Dispositivo Audio #{idx}"))
+                found.append((dev, f"Dispositivo Audio USB #{idx}"))
     return found
 
 def _port_sort_key(port_name: str) -> Tuple[int, str]:
@@ -277,6 +279,10 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool =
     out_links = 0
 
     if active:
+        if not bus_inputs or not bus_outputs:
+            _LAST_VOICE_JACK_SNAPSHOT = ""
+            return 0, 0
+
         # 1. Scollega qualsiasi cavo diretto Musica -> SonoBeam_Capture e Musica -> monitor per evitare doppio audio
         all_direct_sources = sorted(set(matched_music + music_sources), key=_port_sort_key)
         for m_src in all_direct_sources:
@@ -332,27 +338,38 @@ def route_voice_bus_in_series(cfg: VoiceMixerConfig, active: bool, force: bool =
     else:
         _LAST_VOICE_JACK_SNAPSHOT = ""
         _LAST_VOICE_JACK_COUNTS = (0, 0)
-        restore_monitor = cfg.local_monitor
+        restore_monitor = bool(cfg.local_monitor)
+
         if os.path.exists(MAIN_CONFIG_PATH):
             try:
                 with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
                     main_raw = json.load(fp)
                 brd = main_raw.get("broadcast")
-                if isinstance(brd, dict) and "jack_local_monitor" in brd:
-                    restore_monitor = bool(brd["jack_local_monitor"])
+                if isinstance(brd, dict) and bool(brd.get("jack_local_monitor")) != restore_monitor:
+                    brd["jack_local_monitor"] = restore_monitor
+                    _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
             except (OSError, ValueError, TypeError):
                 pass
-        # Ripristina collegamenti diretti Musica -> SonoBeam_Capture e Musica -> system:playback
+
+        # Ripristina collegamento diretto Musica -> SonoBeam_Capture
         if music_sources and cap_inputs:
             for idx, dst in enumerate(cap_inputs):
                 src = music_sources[idx % len(music_sources)]
                 if (src, dst) not in links:
                     subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-        if restore_monitor and music_sources and mon_inputs:
-            for idx, dst in enumerate(mon_inputs):
-                src = music_sources[idx % len(music_sources)]
-                if (src, dst) not in links:
-                    subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+
+        # Ripristina o scollega Musica -> system:playback in base allo stato reale di Monitor
+        if music_sources and mon_inputs:
+            if restore_monitor:
+                for idx, dst in enumerate(mon_inputs):
+                    src = music_sources[idx % len(music_sources)]
+                    if (src, dst) not in links:
+                        subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+            else:
+                for src in music_sources:
+                    for dst in mon_inputs:
+                        if (src, dst) in links:
+                            subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
 
     return in_links, out_links
 
@@ -774,6 +791,9 @@ class SonoBeamVoiceApp:
             duck_attack_ms=_safe_float(self.var_duck_att.get(), 20.0, 2.0, 250.0),
             duck_release_ms=_safe_float(self.var_duck_rel.get(), 450.0, 50.0, 3000.0),
         )
+        _sync_from_main_sonobeam_conf(cfg_now, preserve_runtime_monitor=True)
+        if jack_sr is not None:
+            cfg_now.sample_rate = jack_sr
         self.cfg = cfg_now
         return cfg_now
 
@@ -811,6 +831,11 @@ class SonoBeamVoiceApp:
 
     def _on_live_param_change(self):
         self._refresh_leds()
+        cfg = self._collect_cfg()
+        try:
+            save_voice_config(cfg)
+        except OSError:
+            pass
         if self.bus_active:
             with self.state_lock:
                 self.restart_requested = True
@@ -894,9 +919,16 @@ class SonoBeamVoiceApp:
                     if proc is None:
                         time.sleep(1.0)
                         continue
-                    time.sleep(0.20)
-                    in_l, out_l = route_voice_bus_in_series(cfg, active=True)
+                    in_l, out_l = 0, 0
+                    for _ in range(15):
+                        if stop_ev.is_set() or proc.poll() is not None:
+                            break
+                        in_l, out_l = route_voice_bus_in_series(cfg, active=True)
+                        if in_l > 0 or out_l > 0:
+                            break
+                        time.sleep(0.10)
                     last_route = time.monotonic()
+
                     with self.state_lock:
                         self.status_msg = f"{msg} | Porte JACK collegate: {in_l} IN, {out_l} OUT"
 
@@ -962,15 +994,16 @@ class SonoBeamVoiceApp:
                         pass
                 except OSError:
                     pass
+            cfg_end = self._collect_cfg()
+            route_voice_bus_in_series(cfg_end, active=False, force=True)
             try:
                 if os.path.lexists(VOICE_LOCK_PATH):
                     os.remove(VOICE_LOCK_PATH)
             except OSError:
                 pass
-            cfg_end = self._collect_cfg()
-            route_voice_bus_in_series(cfg_end, active=False, force=True)
 
             with self.state_lock:
+
                 self.active_proc = None
                 self.voice_peak_db = -60.0
                 self.status_msg = "Bus Voce disattivato — ripristinato percorso diretto Strawberry -> SonoBeam"
@@ -1016,9 +1049,12 @@ class SonoBeamVoiceApp:
             except OSError:
                 pass
         if was_running and self.worker_thread is not None:
-            self.worker_thread.join(timeout=2.0)
-        else:
-            route_voice_bus_in_series(self._collect_cfg(), active=False, force=True)
+            self.worker_thread.join(timeout=4.0)
+        try:
+            if os.path.lexists(VOICE_LOCK_PATH):
+                os.remove(VOICE_LOCK_PATH)
+        except OSError:
+            pass
         self.root.destroy()
 
 def main():
