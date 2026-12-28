@@ -677,10 +677,17 @@ class SonoBeamTkApp:
         )
         _add_tx_preset_button(
             f_tx_alt,
+            "tx_320_vorbis",
+            "320 kbps TX — Ogg Vorbis Q9.0 (Master Open / 48 kHz VHQ)",
+            lambda: self._apply_tx_preset("tx_320_vorbis", "tx_320", "vorbis", "48000", 28, "linear", "preset-tx-320", "320 kbps TX (Vorbis Q9.0)"),
+        )
+        _add_tx_preset_button(
+            f_tx_alt,
             "tx_192_mp3",
             "192 kbps TX — MP3 Joint Stereo 44.1 kHz (Compatibilità Legacy)",
             lambda: self._apply_tx_preset("tx_192_mp3", "tx_192", "mp3", "44100", 24, "linear", "preset-tx-192", "192 kbps TX (MP3 Joint Stereo)"),
         )
+
         _add_tx_preset_button(
             f_tx_alt,
             "tx_320_mp3",
@@ -764,9 +771,9 @@ class SonoBeamTkApp:
         r_k1 = ttk.Frame(f_clk)
         r_k1.pack(fill="x", padx=10, pady=4)
         ttk.Label(r_k1, text="Sample Rate Kernel (/dev/audio):", width=34).pack(side="left")
-        cb_rate = ttk.Combobox(r_k1, textvariable=self.var_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=10)
-        cb_rate.pack(side="left", padx=5)
-        cb_rate.bind("<<ComboboxSelected>>", lambda e: [self._sync_kernel_and_pad_silent(), self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")])
+        self.cb_kernel_rate = ttk.Combobox(r_k1, textvariable=self.var_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=10)
+        self.cb_kernel_rate.pack(side="left", padx=5)
+        self.cb_kernel_rate.bind("<<ComboboxSelected>>", self._on_kernel_rate_changed)
 
         ttk.Label(r_k1, text="Canali:", width=8).pack(side="left", padx=(15, 0))
         cb_ch = ttk.Combobox(r_k1, textvariable=self.var_channels, values=["1", "2"], state="readonly", width=5)
@@ -1037,8 +1044,22 @@ class SonoBeamTkApp:
         self.var_flac_rate.trace_add("write", _sync_codec_rate(self.var_flac_rate, "flac"))
         self.var_wav_rate.trace_add("write", _sync_codec_rate(self.var_wav_rate, "wav"))
 
+    def _on_kernel_rate_changed(self, event=None):
+        r_val = self.var_rate.get()
+        if r_val in ("44100", "48000", "96000"):
+            self._suppress_manual_tier_reset = True
+            try:
+                self.var_flac_rate.set(r_val)
+                self.var_wav_rate.set(r_val)
+            finally:
+                self._suppress_manual_tier_reset = False
+        self._sync_kernel_and_pad_silent()
+        self._refresh_leds_and_ui()
+        self._set_tech_detail("kernel-clock")
+
     def _on_kernel_channels_changed(self, event=None):
         ch = "1" if self.var_channels.get() == "1" else "2"
+
         c = self.var_codec.get().lower()
         self._suppress_manual_tier_reset = True
         try:
@@ -1086,7 +1107,7 @@ class SonoBeamTkApp:
                 self.var_rate.set("48000")
             elif c == "vorbis" and self.var_rate.get() not in ("22050", "44100", "48000"):
                 self.var_rate.set("48000")
-            elif c == "mp3" and tier == "custom":
+            elif c == "mp3":
                 self.var_rate.set("44100")
             elif c == "flac":
                 self.var_rate.set(self.var_flac_rate.get())
@@ -1094,7 +1115,10 @@ class SonoBeamTkApp:
                 self.var_rate.set(self.var_wav_rate.get())
 
             if c == "aac" and self.var_aac_profile.get() == "he_aac_v2":
-                self.var_aac_stereo.set("stereo")
+                if self.var_channels.get() == "1" or self.var_aac_stereo.get() == "mono":
+                    self.var_aac_profile.set("aac_lc")
+                else:
+                    self.var_aac_stereo.set("stereo")
             self.var_channels.set(self._expected_channels_for_codec(c))
 
         finally:
@@ -1329,6 +1353,25 @@ class SonoBeamTkApp:
             def _apply():
                 self._jack_probe_busy = False
                 self.jack_sample_rate_cached = sr
+                is_jack_be = (self.var_capture_backend.get().lower() == "jack")
+                if hasattr(self, "cb_kernel_rate"):
+                    if running and is_jack_be and sr is not None:
+                        sr_str = str(sr)
+                        if self.var_rate.get() != sr_str:
+                            self.var_rate.set(sr_str)
+                        if sr_str in ("44100", "48000", "96000"):
+                            self._suppress_manual_tier_reset = True
+                            try:
+                                if self.var_flac_rate.get() != sr_str:
+                                    self.var_flac_rate.set(sr_str)
+                                if self.var_wav_rate.get() != sr_str:
+                                    self.var_wav_rate.set(sr_str)
+                            finally:
+                                self._suppress_manual_tier_reset = False
+                        self.cb_kernel_rate.config(state="disabled")
+                    else:
+                        self.cb_kernel_rate.config(state="readonly")
+
                 if self.jack_running_cached != running:
                     self.jack_running_cached = running
                     if hasattr(self, "cv_jack_srv"):
@@ -1783,7 +1826,9 @@ class SonoBeamTkApp:
         def _open_rec_segment(base_path: str, part_idx: int):
             if not cfg.record_local or not base_path:
                 return None
-            target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
+            stem, ext = os.path.splitext(base_path)
+            target = base_path if (part_idx == 0 and not os.path.exists(base_path)) else f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}_part{part_idx}{ext}"
+
             try:
                 return open(target, "wb")
             except OSError:
@@ -1835,6 +1880,9 @@ class SonoBeamTkApp:
                     source_ready = False
                     if use_jack:
                         source_ready = is_jack_running()
+                        if source_ready and get_jack_sample_rate() is not None:
+                            cfg.sample_rate = get_jack_sample_rate()
+
                     else:
                         try:
                             _fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
@@ -2063,11 +2111,17 @@ class SonoBeamTkApp:
                         )
 
         finally:
+
             if enc_proc:
                 try:
                     enc_proc.terminate()
-                    enc_proc.wait(timeout=2)
+                    tail_data, _ = enc_proc.communicate(timeout=2)
+                    if tail_data:
+                        sender.send_buffered(tail_data)
+                        if rec_fp:
+                            rec_fp.write(tail_data)
                 except subprocess.TimeoutExpired:
+
                     enc_proc.kill()
                 except OSError:
                     pass
@@ -2097,7 +2151,7 @@ class SonoBeamTkApp:
             self._ui_voice_was_alive = voice_alive
             try:
                 mtime = os.path.getmtime(CONFIG_PATH)
-                if not voice_alive or mtime != getattr(self, "_last_conf_mtime", 0.0):
+                if mtime != getattr(self, "_last_conf_mtime", 0.0):
                     self._last_conf_mtime = mtime
                     reloaded = load_full_config(CONFIG_PATH)
                     if reloaded is not None:

@@ -245,8 +245,10 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
         out_ch = int(cfg.vorbis_channels)
         bitrate = int(cfg.vorbis_bitrate_kbps)
     elif codec == "aac":
-        if cfg.aac_stereo_mode == "mono":
+        if cfg.aac_stereo_mode == "mono" or int(cfg.channels) == 1:
             out_ch = 1
+            if cfg.aac_profile == "he_aac_v2":
+                cfg.aac_profile = "aac_lc"
         elif cfg.aac_profile == "he_aac_v2" or cfg.aac_stereo_mode in ("stereo", "joint_stereo"):
             out_ch = 2
         if cfg.aac_rate_mode == "vbr" and detect_ffmpeg_encoders().get("fdk_aac", False):
@@ -984,7 +986,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         if has_fdk:
 
             cmd += ["-c:a", "libfdk_aac"]
-            if cfg.aac_profile == "he_aac_v2":
+            if cfg.aac_profile == "he_aac_v2" and out_ch >= 2:
                 cmd += ["-profile:a", "aac_he_v2"]
             elif cfg.aac_profile == "he_aac":
                 cmd += ["-profile:a", "aac_he"]
@@ -1055,7 +1057,10 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         cmd += ["-f", "ogg"]
 
     elif codec == "flac":
-        cmd += ["-c:a", "flac", "-compression_level", str(cfg.flac_level), "-f", "flac"]
+        cmd += ["-c:a", "flac", "-compression_level", str(cfg.flac_level)]
+        if is_s24_out:
+            cmd += ["-bits_per_raw_sample", "24"]
+        cmd += ["-f", "flac"]
 
     elif codec == "wav":
         cmd += ["-c:a", cfg.wav_sample_fmt, "-f", "wav"]
@@ -1345,8 +1350,9 @@ class BroadcastSender:
         def _send_meta_worker():
             next_title = clean_title
             while next_title:
-                q_song = urllib.parse.quote(next_title)
+                q_song = urllib.parse.quote(next_title, encoding="latin-1", errors="replace")
                 ok = False
+
                 try:
                     with socket.create_connection((host, port), timeout=2.5) as ms:
                         ms.settimeout(2.5)
@@ -1807,10 +1813,11 @@ def main():
         cfg.song_title = args.title
 
     def _open_rec_segment(base_path: str, part_idx: int):
-
         if not cfg.record_local or not base_path:
             return None
-        target = base_path if part_idx == 0 else f"{os.path.splitext(base_path)[0]}_part{part_idx}{os.path.splitext(base_path)[1]}"
+        stem, ext = os.path.splitext(base_path)
+        target = base_path if (part_idx == 0 and not os.path.exists(base_path)) else f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}_part{part_idx}{ext}"
+
         try:
             return open(target, "wb")
         except OSError as exc:
@@ -1845,6 +1852,9 @@ def main():
     last_dbus_poll = 0.0
     last_dbus_track = ""
     pending_dbus_track: Optional[str] = None
+    dbus_lock = threading.Lock()
+    dbus_busy = False
+    dbus_result: Optional[str] = None
     last_jack_route = time.monotonic()
     last_fallback_probe = time.monotonic()
     last_ui_draw = 0.0
@@ -1889,15 +1899,35 @@ def main():
                     _rotate_rec_segment()
 
             if cfg.auto_dbus and (now - last_dbus_poll >= 1.5):
-                last_dbus_poll = now
-                dbus_song = poll_strawberry_dbus(last_dbus_track)
-                if dbus_song:
-                    if manual_cli_title and not last_dbus_track:
-                        last_dbus_track = dbus_song
-                    else:
-                        manual_cli_title = False
-                        last_dbus_track = dbus_song
-                        pending_dbus_track = dbus_song
+                with dbus_lock:
+                    can_start_dbus = not dbus_busy
+                    if can_start_dbus:
+                        dbus_busy = True
+                        last_dbus_poll = now
+                        prev_track_snap = last_dbus_track
+
+                if can_start_dbus:
+                    def _cli_dbus_worker(prev_tr: str):
+                        nonlocal dbus_busy, dbus_result
+                        song_found = poll_strawberry_dbus(prev_tr)
+                        with dbus_lock:
+                            if song_found:
+                                dbus_result = song_found
+                            dbus_busy = False
+
+                    threading.Thread(target=_cli_dbus_worker, args=(prev_track_snap,), daemon=True).start()
+
+            with dbus_lock:
+                dbus_song = dbus_result
+                dbus_result = None
+
+            if dbus_song:
+                if manual_cli_title and not last_dbus_track:
+                    last_dbus_track = dbus_song
+                else:
+                    manual_cli_title = False
+                    last_dbus_track = dbus_song
+                    pending_dbus_track = dbus_song
 
             if pending_dbus_track and sender.is_connected():
                 if sender.update_song_title(pending_dbus_track):
@@ -2041,8 +2071,13 @@ def main():
         if enc_proc:
             try:
                 enc_proc.terminate()
-                enc_proc.wait(timeout=2)
+                tail_data, _ = enc_proc.communicate(timeout=2)
+                if tail_data:
+                    sender.send_buffered(tail_data)
+                    if rec_fp:
+                        rec_fp.write(tail_data)
             except subprocess.TimeoutExpired:
+
                 enc_proc.kill()
             except OSError:
                 pass

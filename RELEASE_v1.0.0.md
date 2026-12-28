@@ -19,7 +19,7 @@ Prima release stabile di **SonoBeam Fortezza**, lo studio di trasmissione radiof
 
 * **Catena Audio 32-bit Float (`f32le`) & Bit-Transparent Bypass**: cattura diretta via **JACK Audio Server** (con avvio configurabile anche senza priorità `Real-Time (-R)`), ascolto locale simultaneo (`system:playback`) e instradamento senza troncamenti a 16-bit fino all'encoder (incluso **FLAC 24-bit** su JACK), oppure cattura nativa tramite kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`).
 * **Misurazione Professionale EBU R128**: analisi parallela su `stderr` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold) isolata dal flusso audio principale.
-* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: mixer separato a **2 microfoni USB** con compensazione anti-drift asincrona (`aresample=async=1`) e compressione sidechain intelligente (`highpass=f=85:poles=2` sul detector sidechain) che si inserisce in serie su JACK senza interrompere lo stream **ON AIR**.
+* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: mixer separato a **2 microfoni USB** con compensazione anti-drift asincrona (`aresample=async=1`), limiter dedicato sul solo bus vocale (`-1.0 dBFS` per preservare la musica 100% intonsa) e compressione sidechain intelligente (`highpass=f=85:poles=2` sul detector) che si inserisce in serie su JACK senza interrompere lo stream **ON AIR**.
 * **Gerarchia Codec & Preset TX Adattivi**: supporto completo per **Opus**, **Ogg Vorbis**, **AAC / HE-AAC**, **MP3 (LAME)**, **FLAC** e **WAV PCM**, con filtro polifase `libsoxr`, dithering e profili calibrati (`96`, `128`, `192`, `320` kbps).
 * **Streaming Icecast & Shoutcast + Metadati Live**: riconnessione automatica con rigenerazione pulita degli header Ogg/FLAC/WAV, registrazione locale allineata allo stream con rotazione automatica `_partN` e sincronizzazione titoli in tempo reale da **Strawberry** via D-Bus MPRIS.
 
@@ -28,9 +28,9 @@ Prima release stabile di **SonoBeam Fortezza**, lo studio di trasmissione radiof
 ## Miglioramenti di Stabilità (Uscita dalla Beta)
 
 * **Sicurezza concorrente sulle configurazioni**: introdotto file locking inter-processo (`fcntl.flock` su `.config.lock`) e preservazione dello stato originale di `jack_local_monitor` alla chiusura della Regia Voce (`SonoBeam_voice.py`).
-* **Gestione isolata del demone `jackd`**: tracciamento tramite PID dedicato (`.jackd.pid`) al posto di terminazioni globali, preservando eventuali server JACK esterni avviati dall'utente, con opzione **Real-Time (`-R`)** attivabile o disattivabile direttamente dalla GUI.
-* **Sincronizzazione deterministica delle porte JACK**: attesa attiva della deregistrazione dei client `SonoBeam_VoiceBus_*` durante il riavvio live dei parametri microfono/ducking e applicazione immediata delle modifiche su bus, sorgenti e microfoni.
-* **Trasmissione di rete anti-stall & isolamento D-Bus**: invio non bloccante tramite `select`, rigenerazione sincronizzata dei flussi con header e isolamento dei worker D-Bus tra sessioni di streaming consecutive.
+* **Gestione isolata del demone `jackd` & coerenza clock**: tracciamento tramite PID dedicato (`.jackd.pid`), opzione **Real-Time (`-R`)** configurabile e allineamento/blocco automatico del selettore *Sample Rate* nella GUI quando JACK è attivo.
+* **Sincronizzazione deterministica delle porte JACK & Downmix Mono**: attesa attiva della deregistrazione dei client `SonoBeam_VoiceBus_*` durante il riavvio live dei parametri microfono/ducking e downmix automatico stereo-to-mono quando lo stream è configurato a 1 canale.
+* **Trasmissione di rete anti-stall, FLAC 24-bit & isolamento D-Bus**: invio non bloccante tramite `select`, codifica reale a 24-bit (`-bits_per_raw_sample 24`) su FLAC via JACK, rigenerazione sincronizzata dei flussi con header e polling D-Bus asincrono non bloccante sia nella GUI sia nel client CLI.
 * **Chiusura pulita dei processi e validazione input**: gestori `SIGTERM`/`SIGINT` nella GUI principale, controllo preventivo su host/porta/protocollo e documentazione completa nel `README`.
 
 ---

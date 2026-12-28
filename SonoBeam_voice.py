@@ -99,13 +99,10 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
                 with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
                     main_raw = json.load(fp)
                 brd = main_raw.get("broadcast")
-                if isinstance(brd, dict):
+                if isinstance(brd, dict) and bool(brd.get("jack_local_monitor")) != bool(cfg.local_monitor):
                     brd["jack_local_monitor"] = bool(cfg.local_monitor)
-                    if cfg.capture_target_prefix:
-                        brd["jack_client_name"] = cfg.capture_target_prefix.strip()
-                    if cfg.monitor_target_prefix:
-                        brd["jack_monitor_target"] = cfg.monitor_target_prefix.strip()
                     _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
+
             except (OSError, ValueError, TypeError):
                 pass
 
@@ -182,7 +179,7 @@ def get_jack_sample_rate() -> Optional[int]:
     return None
 
 def detect_usb_audio_devices() -> List[Tuple[str, str]]:
-    """Individua i dispositivi audio USB/secondari su NetBSD (/dev/audio1..) escludendo audio0 di sistema."""
+    """Individua i dispositivi audio USB su NetBSD (/dev/audio1.. o /dev/audio0 se USB)."""
     found: List[Tuple[str, str]] = []
     acfg_bin = shutil.which("audiocfg")
     if acfg_bin:
@@ -193,7 +190,7 @@ def detect_usb_audio_devices() -> List[Tuple[str, str]]:
                 if m:
                     idx = int(m.group(1))
                     desc = m.group(2).strip()
-                    if idx >= 1 or ("usb" in desc.lower() and idx != 0):
+                    if idx >= 1 or ("usb" in desc.lower()):
                         found.append((f"/dev/audio{idx}", desc))
         except (OSError, subprocess.SubprocessError):
             pass
@@ -346,16 +343,29 @@ def route_voice_bus_in_series(
                 else:
                     in_links += 1
 
-        # 3. Collega SonoBeam_VoiceBus_Out -> SonoBeam_Capture
+        # 3. Collega SonoBeam_VoiceBus_Out -> SonoBeam_Capture (canale singolo se Capture è Mono per evitare +6 dB clipping)
         if bus_outputs and cap_inputs:
-            for idx, dst in enumerate(cap_inputs):
-                src = bus_outputs[idx % len(bus_outputs)]
-                if (src, dst) not in links:
-                    r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+            if len(cap_inputs) == 1 and len(bus_outputs) >= 2:
+                dst = cap_inputs[0]
+                primary_src = bus_outputs[0]
+                for extra_src in bus_outputs[1:]:
+                    if (extra_src, dst) in links:
+                        subprocess.run([disc_bin, extra_src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                if (primary_src, dst) not in links:
+                    r = subprocess.run([conn_bin, primary_src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
                     if r.returncode == 0:
                         out_links += 1
                 else:
                     out_links += 1
+            else:
+                for idx, dst in enumerate(cap_inputs):
+                    src = bus_outputs[idx % len(bus_outputs)]
+                    if (src, dst) not in links:
+                        r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        if r.returncode == 0:
+                            out_links += 1
+                    else:
+                        out_links += 1
 
         # 4. Invia il mix finale SonoBeam_VoiceBus_Out -> system:playback (o scollega se Monitor disattivo)
         if bus_outputs and mon_inputs:
@@ -375,11 +385,7 @@ def route_voice_bus_in_series(
     else:
         _LAST_VOICE_JACK_SNAPSHOT = ""
         _LAST_VOICE_JACK_COUNTS = (0, 0)
-        restore_monitor = (
-            bool(restore_monitor_override)
-            if restore_monitor_override is not None
-            else bool(cfg.local_monitor)
-        )
+        restore_monitor = bool(cfg.local_monitor)
 
         if os.path.exists(MAIN_CONFIG_PATH):
             try:
@@ -387,11 +393,17 @@ def route_voice_bus_in_series(
                     with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
                         main_raw = json.load(fp)
                     brd = main_raw.get("broadcast")
-                    if isinstance(brd, dict) and bool(brd.get("jack_local_monitor")) != restore_monitor:
-                        brd["jack_local_monitor"] = restore_monitor
-                        _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
+                    if isinstance(brd, dict):
+                        if "jack_local_monitor" in brd:
+                            restore_monitor = bool(brd["jack_local_monitor"])
+                        elif restore_monitor_override is not None:
+                            restore_monitor = bool(restore_monitor_override)
+                        if bool(brd.get("jack_local_monitor")) != restore_monitor:
+                            brd["jack_local_monitor"] = restore_monitor
+                            _atomic_write_json(MAIN_CONFIG_PATH, main_raw)
             except (OSError, ValueError, TypeError):
-                pass
+                if restore_monitor_override is not None:
+                    restore_monitor = bool(restore_monitor_override)
 
         # Ripristina collegamento diretto Musica -> SonoBeam_Capture
         if music_sources and cap_inputs:
@@ -502,14 +514,16 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
         except OSError:
             pass
 
-    fc: List[str] = [f"[0:a]aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo[music_f]"]
+    fc: List[str] = []
 
     if active_mics:
         mic_nodes: List[str] = []
+
         for idx_in, _label, gain_db in active_mics:
             node = f"[v{idx_in}]"
             filters = [
                 "aresample=async=1:first_pts=0",
+                f"aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=mono",
                 f"aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo",
             ]
             if abs(gain_db) >= 0.1:
@@ -527,6 +541,7 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
                 f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0,"
                 f"astats=metadata=1:reset=15:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
+
             )
 
         if cfg.duck_enable:
@@ -539,19 +554,18 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
 
             fc.append("[voice_bus]asplit=2[v_sc_raw][v_mix]")
             fc.append("[v_sc_raw]highpass=f=85:poles=2[v_sc]")
+            fc.append("[v_mix]alimiter=limit=0.891:attack=5.0:release=50.0:level=false[v_lim]")
             fc.append(
-                f"[music_f][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio=4.0:"
+
+                f"[0:a][v_sc]sidechaincompress=threshold={th_lin:.6f}:ratio=4.0:"
                 f"range={range_lin:.6f}:attack={att:.1f}:release={rel:.1f}:makeup=1[music_duck]"
             )
-            fc.append("[music_duck][v_mix]amix=inputs=2:duration=first:normalize=0[pre_lim]")
-
+            fc.append("[music_duck][v_lim]amix=inputs=2:duration=first:normalize=0[out_bus]")
         else:
-            fc.append("[music_f][voice_bus]amix=inputs=2:duration=first:normalize=0[pre_lim]")
-
-        fc.append("[pre_lim]alimiter=limit=0.944:attack=5.0:release=50.0:level=false[out_bus]")
-
+            fc.append("[voice_bus]alimiter=limit=0.891:attack=5.0:release=50.0:level=false[v_lim]")
+            fc.append("[0:a][v_lim]amix=inputs=2:duration=first:normalize=0[out_bus]")
     else:
-        fc.append("[music_f]anull[out_bus]")
+        fc.append("[0:a]anull[out_bus]")
 
     cmd += [
         "-filter_complex",
@@ -1134,7 +1148,7 @@ class SonoBeamVoiceApp:
                 cfg_end,
                 active=False,
                 force=True,
-                restore_monitor_override=bool(cfg_end.local_monitor),
+                restore_monitor_override=bool(self.initial_main_monitor),
             )
 
             try:

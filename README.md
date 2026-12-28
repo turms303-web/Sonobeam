@@ -25,9 +25,9 @@
 
 ## Architettura dei File
 
-* **`Sonobeam.py`**: motore core, rilevamento automatico binario `ffmpeg6` / `ffmpeg`, gestione connessione Icecast/Shoutcast con riconnessione automatica (inclusa rigenerazione pulita dell'header per flussi Ogg/FLAC/WAV) e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128`, gestione server `jackd`, routing stereo JACK deterministico e client CLI con backoff anti-loop e diagnostica errori.
+* **`Sonobeam.py`**: motore core, rilevamento automatico binario `ffmpeg6` / `ffmpeg`, gestione connessione Icecast/Shoutcast con riconnessione automatica (inclusa rigenerazione pulita dell'header per flussi Ogg/FLAC/WAV) e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128` e codifica **FLAC 24-bit** reale su JACK, gestione server `jackd`, routing stereo JACK deterministico, polling D-Bus asincrono non bloccante e client CLI con backoff anti-loop e diagnostica errori.
 * **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk compatta (`1180x650`) organizzata in **7 schede** con misuratore EBU R128 (Momentary LUFS, Integrated LUFS, True Peak), LED di stato e attivazione per codec/opzioni/preset TX, avvio diretto del pannello regia vocale (`Apri Regia Voce / Mic`) e riquadro condiviso di diagnostica live.
-* **`SonoBeam_voice.py`**: pannello grafico autonomo (`760x490`) per **2 microfoni USB** (`/dev/audio1`, `/dev/audio2`) e **Auto-Ducking (`sidechaincompress`)**. Crea un bus `ffmpeg` dedicato (`SonoBeam_VoiceBus`) che si inserisce in serie tra Strawberry e `SonoBeam_Capture` su JACK all'apertura (`--autostart`) e ripristina automaticamente il collegamento diretto alla chiusura.
+* **`SonoBeam_voice.py`**: pannello grafico autonomo (`760x490`) per **2 microfoni USB** (`/dev/audio1`, `/dev/audio2`) e **Auto-Ducking (`sidechaincompress`)**. Crea un bus `ffmpeg` dedicato (`SonoBeam_VoiceBus`) che si inserisce in serie tra Strawberry e `SonoBeam_Capture` su JACK all'apertura (`--autostart`, con downmix automatico stereo-to-mono se lo stream è impostato a 1 canale) e ripristina automaticamente il collegamento diretto e lo stato originale del monitor alla chiusura.
 * **`~/.config/sonobeam/`**: directory di configurazione persistente:
   * `sonobeam.conf`: configurazione attiva in formato JSON.
   * `sonobeam.conf.bak`: backup automatico di sicurezza.
@@ -51,7 +51,7 @@
 
 Installazione rapida tramite `pkgin`:
 ```sh
-pkgin install ffmpeg6 jack gst-plugins1-jack dbus
+pkgin install ffmpeg6 jack gst-plugins1-jack dbus py311-Tk
 ```
 
 ---
@@ -85,7 +85,7 @@ cd /dev && sh MAKEDEV pad
 
 ### 4. Server JACK (`jackd`) e priorità real-time (`-R`)
 * Se `jackd` termina immediatamente all'avvio dalla GUI con driver **`sun`**, assicurati che nessun altro programma (es. Firefox o player audio) stia bloccando `/dev/audio` in modalità esclusiva, oppure imposta un `Period` più ampio (`1024` o `2048`).
-* Se l'utente non ha privilegi per lo scheduling real-time (`-R`), deseleziona la casella **Real-Time (-R)** nella scheda **JACK & Ascolto Locale** prima di premere **Avvia Server JACK** (oppure avvia manualmente `jackd -d sun -d /dev/audio -r 48000 -p 1024`: SonoBeam rileverà automaticamente l'istanza attiva).
+* Se l'utente non ha privilegi per lo scheduling real-time (`-R`), deseleziona la casella **Real-Time (-R)** nella scheda **JACK & Ascolto Locale** prima di premere **Avvia Server JACK** (oppure avvia manualmente `jackd -d sun -d /dev/audio -r 48000 -p 1024 -n 2`: SonoBeam rileverà automaticamente l'istanza attiva).
 
 ### 5. Titoli brano da Strawberry non aggiornati (D-Bus)
 La sincronizzazione automatica dei metadati richiede una sessione D-Bus attiva. Se avvii il window manager tramite `~/.xinitrc`, assicurati di lanciare la sessione grafica con `dbus-launch`:
@@ -100,7 +100,7 @@ exec dbus-launch --exit-with-session startxfce4
 1. **Broadcast & Server**:
    * **Misuratore EBU R128 (LUFS / True Peak)** letto da `ffmpeg` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold) su ramo di analisi separato senza alterare lo stream `0:a` in uscita.
    * Invio manuale (prioritario rispetto al polling D-Bus finché non cambia brano) e sincronizzazione automatica dei titoli da **Strawberry** via D-Bus MPRIS (`org.mpris.MediaPlayer2.strawberry`).
-   * Registrazione locale simultanea su file (con rotazione automatica `_partN` in caso di riconnessione su flussi con header).
+   * Registrazione locale simultanea su file (con suffisso data/ora e rotazione automatica `_partN` per evitare sovrascritture accidentali tra sessioni o riconnessioni).
    * Configurazione completa server **Icecast** (`SOURCE` HTTP/1.0, tutti i codec) e **Shoutcast** (flussi raw **MP3** su connessione ICY standard).
 2. **Codec (Ordine Gerarchico)**:
    * **1. Opus** (Priorità massima, nativo 48 kHz, VBR/CBR/Constrained VBR, frame `2.5`–`60` ms, complessità `0`–`10`).
@@ -117,7 +117,7 @@ exec dbus-launch --exit-with-session startxfce4
    * **Dithering Bit-Perfect** (`none`, `rectangular`, `triangular`, `shibata`, `lipshitz`): applicato esclusivamente sulle uscite lossless intere (`FLAC` e `WAV pcm_s16le` / `pcm_s24le` con `out_sample_bits=24`) quando avviene un resampling o una riduzione di profondità bit (es. da ingresso JACK 32-bit float a 16/24-bit), restando sempre disattivato su `WAV pcm_f32le`, sui codec lossy e su sorgenti 16-bit già conformi.
    * **Fallback Diagnostico 440 Hz**: se all'avvio dello stream il device (`/dev/audio`, `/dev/pad0`) non è apribile o il server JACK è fermo, `ffmpeg` genera automaticamente un tono di test a 440 Hz (`[TEST 440Hz]`) mantenendo attivo il collegamento al server.
 5. **Kernel Clock & Loopback (pad)**:
-   * Configurazione diretta di `/dev/audio` tramite `audioctl` (`record.rate`, `record.channels`, `record.blk_ms`).
+   * Configurazione diretta di `/dev/audio` tramite `audioctl` (`record.rate`, `record.channels`, `record.blk_ms`). Quando il backend **JACK** è selezionato e `jackd` è attivo, il selettore del *Sample Rate* si allinea e si blocca automaticamente sul clock master del server JACK.
    * Attivazione/disattivazione rapida del profilo loopback virtuale **`pad(4)`** (`/dev/pad0`) per catturare player senza JACK.
 6. **JACK & Ascolto Locale**:
    * Selettore backend tra **NetBSD Kernel `audio(4)`/`pad(4)` [16-bit `s16le`]** e **JACK Audio Server [32-bit Float `f32le`]**.
@@ -148,7 +148,7 @@ Per alternare podcast/musica automatica a interventi dal vivo con uno o due micr
 1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py --autostart`; senza `--autostart` il pannello si apre in Standby e va attivato con **ATTIVA BUS VOCE**).
 2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
 3. Premi **Rileva USB** per individuare e assegnare automaticamente i microfoni collegati (`audiocfg` / `/dev/audio1`..), oppure configura manualmente **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
-4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*, con filtro passa-alto `highpass=f=85:poles=2` sul solo detector sidechain per evitare attivazioni accidentali da urti o respiri senza alterare la voce in onda e limiter finale anti-clipping `alimiter` a `-0.5 dBFS` sul bus mixato); durante l'uso del bus attivo, ogni modifica a **ON AIR / MUTED**, gain o ducking ricarica la pipeline `ffmpeg` del bus vocale senza interrompere la connessione di `SonoBeam_Capture` al server.
+4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*, con filtro passa-alto `highpass=f=85:poles=2` sul detector sidechain e limiter anti-clipping `alimiter` a `-1.0 dBFS` applicato esclusivamente al ramo microfoni, lasciando il flusso musicale completamente intonso); durante l'uso del bus attivo, ogni modifica a **ON AIR / MUTED**, gain o ducking ricarica la pipeline `ffmpeg` del bus vocale senza interrompere la connessione di `SonoBeam_Capture` al server.
 5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina automaticamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`, mantenendo sincronizzato in modo atomico anche lo stato del **Monitor** locale (`system:playback`) con la finestra principale.
 
 ---
