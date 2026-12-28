@@ -110,7 +110,7 @@ exec dbus-launch --exit-with-session startxfce4
    * **5. FLAC** (Lossless compresso, livelli `0`–`8`, `44.1`/`48`/`96` kHz; 16-bit nativo su backend NetBSD `s16le`, 24-bit su backend JACK `f32le`).
    * **6. WAV PCM** (`pcm_s16le`, `pcm_s24le`, `pcm_f32le`).
 3. **Preset Streaming (TX)**:
-   * Profili calibrati **96 kbps**, **128 kbps**, **192 kbps** e **320 kbps** (256 kbps VBR su Opus, 320 kbps su Vorbis/MP3/AAC) dotati di LED di stato/attivazione dedicati e adattamento automatico dei parametri se cambi codec dopo aver selezionato un tier.
+   * Profili calibrati **96 kbps**, **128 kbps**, **192 kbps** e **320 kbps** (256 kbps VBR su Opus, qualità `Q9.0` VBR su Ogg Vorbis e 320 kbps su MP3 Stereo / AAC) dotati di LED di stato/attivazione dedicati e adattamento automatico dei parametri se cambi codec dopo aver selezionato un tier.
 4. **DSP, Resampler & Dither**:
    * **Bypass Bit-Perfect** (`resample.disable = true`): quando sample rate di ingresso e uscita coincidono, il segnale viene mappato direttamente (`-map 0:a`) all'encoder senza passare attraverso alcun filtro DSP.
    * **Filtro polifase `libsoxr`**: attivo in caso di cambio sample rate o bypass disabilitato; precisione `16`–`28` bit, risposta di fase (`linear`, `intermediate`, `minimum` per zero pre-ringing) e cutoff roll-off configurabile.
@@ -148,7 +148,7 @@ Per alternare podcast/musica automatica a interventi dal vivo con uno o due micr
 1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py --autostart`; senza `--autostart` il pannello si apre in Standby e va attivato con **ATTIVA BUS VOCE**).
 2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
 3. Premi **Rileva USB** per individuare e assegnare automaticamente i microfoni collegati (`audiocfg` / `/dev/audio1`..), oppure configura manualmente **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
-4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*, con filtro passa-alto `highpass=f=85:poles=2` sul solo detector sidechain per evitare attivazioni accidentali da urti o respiri senza alterare la voce in onda); durante l'uso del bus attivo, ogni modifica a **ON AIR / MUTED**, gain o ducking ricarica la pipeline `ffmpeg` del bus vocale senza interrompere la connessione di `SonoBeam_Capture` al server.
+4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*, con filtro passa-alto `highpass=f=85:poles=2` sul solo detector sidechain per evitare attivazioni accidentali da urti o respiri senza alterare la voce in onda e limiter finale anti-clipping `alimiter` a `-0.5 dBFS` sul bus mixato); durante l'uso del bus attivo, ogni modifica a **ON AIR / MUTED**, gain o ducking ricarica la pipeline `ffmpeg` del bus vocale senza interrompere la connessione di `SonoBeam_Capture` al server.
 5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina automaticamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`, mantenendo sincronizzato in modo atomico anche lo stato del **Monitor** locale (`system:playback`) con la finestra principale.
 
 ---
@@ -174,7 +174,7 @@ python3 Sonobeam.py --backend netbsd --dev /dev/pad0 --rate 48000 --codec opus -
 | Opzione | Descrizione |
 | :--- | :--- |
 | `--config <path>` | Percorso file di configurazione JSON (default `~/.config/sonobeam/sonobeam.conf`) |
-| `--proto {icecast,shoutcast}` | Protocollo server di destinazione |
+| `--proto {icecast,shoutcast}` | Protocollo server di destinazione (`shoutcast` supporta esclusivamente il codec `mp3` su ICY) |
 | `--host <ip>` / `--port <n>` | Indirizzo e porta del server |
 | `--mount <path>` | Mountpoint Icecast (es. `/live.opus`) |
 | `--user <utente>` / `--pass <pwd>` | Credenziali di autenticazione al server |

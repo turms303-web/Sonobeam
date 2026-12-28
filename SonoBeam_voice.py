@@ -100,6 +100,7 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
                     main_raw = json.load(fp)
                 brd = main_raw.get("broadcast")
                 if isinstance(brd, dict):
+                    brd["jack_local_monitor"] = bool(cfg.local_monitor)
                     if cfg.capture_target_prefix:
                         brd["jack_client_name"] = cfg.capture_target_prefix.strip()
                     if cfg.monitor_target_prefix:
@@ -669,7 +670,17 @@ class SonoBeamVoiceApp:
         r_rt1 = ttk.Frame(f_rt)
         r_rt1.pack(fill="x", padx=8, pady=4)
         ttk.Label(r_rt1, text="Rate:").pack(side="left")
-        ttk.Combobox(r_rt1, textvariable=self.var_rate, values=["44100", "48000", "96000"], state="readonly", width=6).pack(side="left", padx=(3, 6))
+        jack_sr_init = get_jack_sample_rate()
+        if jack_sr_init is not None:
+            self.var_rate.set(str(jack_sr_init))
+        self.cb_rate = ttk.Combobox(
+            r_rt1,
+            textvariable=self.var_rate,
+            values=["44100", "48000", "96000"],
+            state="disabled" if jack_sr_init is not None else "readonly",
+            width=6,
+        )
+        self.cb_rate.pack(side="left", padx=(3, 6))
         ttk.Label(r_rt1, text="Bus:").pack(side="left")
         ent_bus = ttk.Entry(r_rt1, textvariable=self.var_bus_name, width=15)
         ent_bus.pack(side="left", padx=(3, 6))
@@ -947,9 +958,12 @@ class SonoBeamVoiceApp:
         proc_healthy = False
         err_rx = re.compile(
             r"(?:Error|Invalid|No such file|Permission denied|Conversion failed|"
-            r"Unable to|could not|failed|Unknown encoder|Decoder .* not found|No such filter)",
+            r"Unable to|could not|cannot connect|failed|Unknown encoder|Decoder .* not found|"
+            r"No such filter|Device busy|Resource temporarily unavailable|Operation not permitted|"
+            r"jack_client_open|server not running)",
             re.IGNORECASE,
         )
+
         os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
         try:
             with open(VOICE_LOCK_PATH, "w", encoding="utf-8") as fp:
@@ -1120,7 +1134,7 @@ class SonoBeamVoiceApp:
                 cfg_end,
                 active=False,
                 force=True,
-                restore_monitor_override=self.initial_main_monitor,
+                restore_monitor_override=bool(cfg_end.local_monitor),
             )
 
             try:

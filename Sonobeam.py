@@ -257,6 +257,8 @@ def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
             bitrate = int(cfg.aac_bitrate_kbps)
 
     elif codec == "mp3":
+        if out_rate > 48000:
+            out_rate = 48000
         out_ch = 1 if cfg.mp3_stereo_mode == "mono" else max(2, int(cfg.channels))
         bitrate = int(cfg.mp3_bitrate_kbps)
 
@@ -1191,7 +1193,7 @@ class BroadcastSender:
                     f"SOURCE {mount_path} HTTP/1.0\r\n"
                     f"Authorization: Basic {auth}\r\n"
                     f"Content-Type: {ctype}\r\n"
-                    f"User-Agent: Sonobeam/1.1 (NetBSD 11.1)\r\n"
+                    f"User-Agent: Sonobeam/1.0.0 (NetBSD 11.1)\r\n"
                     f"ice-name: {self.srv.name}\r\n"
                     f"ice-genre: {self.srv.genre}\r\n"
                     f"ice-url: {self.srv.url}\r\n"
@@ -1325,12 +1327,14 @@ class BroadcastSender:
         if not clean_title:
             return False
         self.cfg.song_title = clean_title
-        if not force and clean_title == self.last_title:
+        if not force and clean_title == self.last_title and not getattr(self, "_queued_title", ""):
             return True
         if getattr(self, "_meta_busy", False):
-            return False
+            self._queued_title = clean_title
+            return True
 
         self._meta_busy = True
+        self._queued_title = ""
         proto = self.srv.proto.lower()
         host = self.srv.host
         port = self.srv.port
@@ -1339,51 +1343,60 @@ class BroadcastSender:
         password = self.srv.password
 
         def _send_meta_worker():
-            q_song = urllib.parse.quote(clean_title)
-            ok = False
-            try:
-                with socket.create_connection((host, port), timeout=2.5) as ms:
-                    ms.settimeout(2.5)
-                    if proto == "icecast":
-                        q_mount = urllib.parse.quote(mount)
-                        auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
-                        req = (
-                            f"GET /admin/metadata?mount={q_mount}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
-                            f"Host: {host}:{port}\r\n"
-                            f"Authorization: Basic {auth}\r\n"
-                            f"User-Agent: Sonobeam/1.1 (NetBSD 11.1)\r\n"
-                            f"\r\n"
-                        )
-                    else:
-                        q_pass = urllib.parse.quote(password)
-                        req = (
-                            f"GET /admin.cgi?pass={q_pass}&sid=1&mode=updinfo&song={q_song} HTTP/1.0\r\n"
-                            f"Host: {host}:{port}\r\n"
-                            f"User-Agent: Mozilla/5.0 (Sonobeam/1.1; NetBSD 11.1)\r\n"
-                            f"\r\n"
-                        )
-                    ms.sendall(req.encode("latin-1", errors="replace"))
-                    resp_meta = ms.recv(1024).decode("latin-1", errors="ignore")
-                    if proto != "icecast" and "200" not in resp_meta:
-                        with socket.create_connection((host, port), timeout=2.5) as ms_v1:
-                            ms_v1.settimeout(2.5)
-                            req_v1 = (
-                                f"GET /admin.cgi?pass={q_pass}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+            next_title = clean_title
+            while next_title:
+                q_song = urllib.parse.quote(next_title)
+                ok = False
+                try:
+                    with socket.create_connection((host, port), timeout=2.5) as ms:
+                        ms.settimeout(2.5)
+                        if proto == "icecast":
+                            q_mount = urllib.parse.quote(mount)
+                            auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+                            req = (
+                                f"GET /admin/metadata?mount={q_mount}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
                                 f"Host: {host}:{port}\r\n"
-                                f"User-Agent: Mozilla/5.0 (Sonobeam/1.1; NetBSD 11.1)\r\n"
+                                f"Authorization: Basic {auth}\r\n"
+                                f"User-Agent: Sonobeam/1.0.0 (NetBSD 11.1)\r\n"
                                 f"\r\n"
                             )
-                            ms_v1.sendall(req_v1.encode("latin-1", errors="replace"))
-                            _ = ms_v1.recv(1024)
+                        else:
+                            q_pass = urllib.parse.quote(password)
+                            req = (
+                                f"GET /admin.cgi?pass={q_pass}&sid=1&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                                f"Host: {host}:{port}\r\n"
+                                f"User-Agent: Mozilla/5.0 (Sonobeam/1.0.0; NetBSD 11.1)\r\n"
+                                f"\r\n"
+                            )
+                        ms.sendall(req.encode("latin-1", errors="replace"))
+                        resp_meta = ms.recv(1024).decode("latin-1", errors="ignore")
+                        if proto != "icecast" and "200" not in resp_meta:
+                            with socket.create_connection((host, port), timeout=2.5) as ms_v1:
+                                ms_v1.settimeout(2.5)
+                                req_v1 = (
+                                    f"GET /admin.cgi?pass={q_pass}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
+                                    f"Host: {host}:{port}\r\n"
+                                    f"User-Agent: Mozilla/5.0 (Sonobeam/1.0.0; NetBSD 11.1)\r\n"
+                                    f"\r\n"
+                                )
 
-                ok = True
-            except OSError:
-                ok = False
-            finally:
+                                ms_v1.sendall(req_v1.encode("latin-1", errors="replace"))
+                                _ = ms_v1.recv(1024)
+
+                    ok = True
+                except OSError:
+                    ok = False
+
                 with self._lock:
                     if ok:
-                        self.last_title = clean_title
-                    self._meta_busy = False
+                        self.last_title = next_title
+                    queued = getattr(self, "_queued_title", "")
+                    self._queued_title = ""
+                    if queued and queued != self.last_title:
+                        next_title = queued
+                    else:
+                        next_title = ""
+                        self._meta_busy = False
 
         threading.Thread(target=_send_meta_worker, daemon=True).start()
         return True
