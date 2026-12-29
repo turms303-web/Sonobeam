@@ -894,13 +894,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             src_tag = " [TEST 440Hz f32]"
     else:
         configure_netbsd_audio(cfg.audio_dev, in_rate, in_ch, blk_ms=cfg.kernel_blk_ms)
-        can_open_dev = False
-        try:
-            test_fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
-            os.close(test_fd)
-            can_open_dev = True
-        except OSError:
-            can_open_dev = False
+        can_open_dev = os.path.exists(cfg.audio_dev) and os.access(cfg.audio_dev, os.R_OK)
 
         if can_open_dev:
             cmd += [
@@ -926,7 +920,8 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     is_s24_out = (codec == "wav" and cfg.wav_sample_fmt == "pcm_s24le") or (codec == "flac" and use_jack)
     is_integer_lossless = is_lossless and not is_float_out
     reduces_bit_depth = use_jack and is_integer_lossless
-    has_dither = (cfg.dither_method != "none") and is_integer_lossless and (rate_differs or reduces_bit_depth)
+    dither_target_ok = use_jack or (not is_s24_out)
+    has_dither = (cfg.dither_method != "none") and is_integer_lossless and dither_target_ok and (rate_differs or reduces_bit_depth)
     needs_fmt_convert = use_jack and is_integer_lossless
 
     out_chain: List[str] = []
@@ -1376,7 +1371,9 @@ class BroadcastSender:
                             )
                         ms.sendall(req.encode("latin-1", errors="replace"))
                         resp_meta = ms.recv(1024).decode("latin-1", errors="ignore")
-                        if proto != "icecast" and "200" not in resp_meta:
+                        if "200" in resp_meta:
+                            ok = True
+                        elif proto != "icecast":
                             with socket.create_connection((host, port), timeout=2.5) as ms_v1:
                                 ms_v1.settimeout(2.5)
                                 req_v1 = (
@@ -1385,11 +1382,9 @@ class BroadcastSender:
                                     f"User-Agent: Mozilla/5.0 (Sonobeam/1.0.0; NetBSD 11.1)\r\n"
                                     f"\r\n"
                                 )
-
                                 ms_v1.sendall(req_v1.encode("latin-1", errors="replace"))
-                                _ = ms_v1.recv(1024)
-
-                    ok = True
+                                resp_v1 = ms_v1.recv(1024).decode("latin-1", errors="ignore")
+                                ok = "200" in resp_v1
                 except OSError:
                     ok = False
 
@@ -1879,12 +1874,7 @@ def main():
                 if use_jack:
                     source_ready = is_jack_running()
                 else:
-                    try:
-                        _fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
-                        os.close(_fd)
-                        source_ready = True
-                    except OSError:
-                        source_ready = False
+                    source_ready = os.path.exists(cfg.audio_dev) and os.access(cfg.audio_dev, os.R_OK)
                 if source_ready:
                     try:
                         enc_proc.terminate()
@@ -1963,6 +1953,19 @@ def main():
                 _rotate_rec_segment()
 
             if enc_proc is not None and enc_proc.poll() is not None:
+                if enc_proc.stderr is not None:
+                    try:
+                        rem_err = os.read(enc_proc.stderr.fileno(), 16384)
+                        if rem_err:
+                            stderr_buf += rem_err.decode("utf-8", errors="ignore")
+                            for ln in re.split(r"[\r\n]+", stderr_buf):
+                                if not parse_ebur128_stderr_line(vu, ln):
+                                    err_msg = extract_ffmpeg_error_line(ln)
+                                    if err_msg:
+                                        last_ffmpeg_err = err_msg
+                            stderr_buf = ""
+                    except (BlockingIOError, OSError):
+                        pass
                 if not enc_produced_data:
                     next_enc_retry = now + enc_backoff_sec
                     enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)

@@ -178,8 +178,25 @@ def get_jack_sample_rate() -> Optional[int]:
         pass
     return None
 
+def _device_supports_capture(dev_path: str) -> bool:
+    audioctl_bin = shutil.which("audioctl")
+    if not audioctl_bin:
+        return os.path.exists(dev_path)
+    try:
+        res = subprocess.run(
+            [audioctl_bin, "-d", dev_path, "props"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        return res.returncode == 0 and ("capture" in res.stdout.lower())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def detect_usb_audio_devices() -> List[Tuple[str, str]]:
-    """Individua i dispositivi audio USB su NetBSD (/dev/audio1.. o /dev/audio0 se USB)."""
+    """Individua i dispositivi audio USB con capacità di registrazione su NetBSD (escludendo HDMI/play-only)."""
     found: List[Tuple[str, str]] = []
     acfg_bin = shutil.which("audiocfg")
     if acfg_bin:
@@ -190,14 +207,18 @@ def detect_usb_audio_devices() -> List[Tuple[str, str]]:
                 if m:
                     idx = int(m.group(1))
                     desc = m.group(2).strip()
-                    if idx >= 1 or ("usb" in desc.lower()):
-                        found.append((f"/dev/audio{idx}", desc))
+                    low = desc.lower()
+                    if "play only" in low or "hdmi" in low or "displayport" in low:
+                        continue
+                    dev_path = f"/dev/audio{idx}"
+                    if (idx >= 1 or "usb" in low) and ("rec" in low or _device_supports_capture(dev_path)):
+                        found.append((dev_path, desc))
         except (OSError, subprocess.SubprocessError):
             pass
     if not found:
         for idx in (1, 2, 3, 4):
             dev = f"/dev/audio{idx}"
-            if os.path.exists(dev):
+            if os.path.exists(dev) and _device_supports_capture(dev):
                 found.append((dev, f"Dispositivo Audio USB #{idx}"))
     return found
 
@@ -567,11 +588,29 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
     else:
         fc.append("[0:a]anull[out_bus]")
 
+    target_ch = 2
+    if os.path.exists(MAIN_CONFIG_PATH):
+        try:
+            with _config_file_lock():
+                with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                    main_raw = json.load(fp)
+            brd = main_raw.get("broadcast", {})
+            if isinstance(brd, dict) and int(brd.get("channels", 2)) == 1:
+                target_ch = 1
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if target_ch == 1:
+        fc.append("[out_bus]pan=mono|c0=0.5*c0+0.5*c1[out_final]")
+        final_pad = "[out_final]"
+    else:
+        final_pad = "[out_bus]"
+
     cmd += [
         "-filter_complex",
         ";".join(fc),
         "-map",
-        "[out_bus]",
+        final_pad,
         "-f",
         "jack",
         bus_out_name,

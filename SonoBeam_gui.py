@@ -671,6 +671,12 @@ class SonoBeamTkApp:
         )
         _add_tx_preset_button(
             f_tx_alt,
+            "tx_128_vorbis",
+            "128 kbps TX — Ogg Vorbis Q4.0 (Standard Open / 48 kHz)",
+            lambda: self._apply_tx_preset("tx_128_vorbis", "tx_128", "vorbis", "48000", 20, "linear", "preset-tx-128", "128 kbps TX (Vorbis Q4.0)"),
+        )
+        _add_tx_preset_button(
+            f_tx_alt,
             "tx_192_vorbis",
             "192 kbps TX — Ogg Vorbis Q6.0 (Broadcast Open / 48 kHz)",
             lambda: self._apply_tx_preset("tx_192_vorbis", "tx_192", "vorbis", "48000", 24, "linear", "preset-tx-192", "192 kbps TX (Vorbis Q6.0)"),
@@ -683,10 +689,17 @@ class SonoBeamTkApp:
         )
         _add_tx_preset_button(
             f_tx_alt,
+            "tx_128_mp3",
+            "128 kbps TX — MP3 Joint Stereo 44.1 kHz (Compatibilità Standard)",
+            lambda: self._apply_tx_preset("tx_128_mp3", "tx_128", "mp3", "44100", 20, "linear", "preset-tx-128", "128 kbps TX (MP3 Joint Stereo)"),
+        )
+        _add_tx_preset_button(
+            f_tx_alt,
             "tx_192_mp3",
             "192 kbps TX — MP3 Joint Stereo 44.1 kHz (Compatibilità Legacy)",
             lambda: self._apply_tx_preset("tx_192_mp3", "tx_192", "mp3", "44100", 24, "linear", "preset-tx-192", "192 kbps TX (MP3 Joint Stereo)"),
         )
+
 
         _add_tx_preset_button(
             f_tx_alt,
@@ -1007,8 +1020,6 @@ class SonoBeamTkApp:
             def _cb(*_args):
                 if self._suppress_manual_tier_reset:
                     return
-                if self.var_active_tier.get() != "custom":
-                    self.var_active_tier.set("custom")
                 if self.var_codec.get().lower() == target_codec:
                     self.var_channels.set(self._expected_channels_for_codec(target_codec))
                     self._sync_kernel_and_pad_silent()
@@ -1032,8 +1043,6 @@ class SonoBeamTkApp:
             def _cb(*_args):
                 if self._suppress_manual_tier_reset:
                     return
-                if self.var_active_tier.get() != "custom":
-                    self.var_active_tier.set("custom")
                 if self.var_codec.get().lower() == target_codec:
                     self.var_rate.set(var_rate_codec.get())
                     self._sync_kernel_and_pad_silent()
@@ -1170,12 +1179,13 @@ class SonoBeamTkApp:
             self.var_active_tx_preset_id.set(preset_id)
             self.var_active_tier.set(tier)
             self.var_rate.set(rate_hz)
-            self.var_res_bypass.set(prec_bits <= 20 and phase_mode == "linear")
+            self.var_res_bypass.set(True)
             self.var_res_precision.set(str(prec_bits))
             self.var_res_phase.set(phase_mode)
             self.var_res_cutoff.set("0.00")
             self.var_dither_method.set("none")
             self.var_codec.set(codec_name)
+
         finally:
             self._suppress_manual_tier_reset = False
         self._on_codec_changed()
@@ -1211,13 +1221,15 @@ class SonoBeamTkApp:
             is_jack_be = (self.var_capture_backend.get().lower() == "jack")
             in_r = str(self.jack_sample_rate_cached or self.var_rate.get()) if is_jack_be else self.var_rate.get()
             out_r = self.var_flac_rate.get() if active_c == "flac" else (self.var_wav_rate.get() if active_c == "wav" else in_r)
+            is_s24 = (active_c == "wav" and self.var_wav_fmt.get() == "pcm_s24le") or (active_c == "flac" and is_jack_be)
             is_int_lossless = (active_c == "flac") or (
                 active_c == "wav" and self.var_wav_fmt.get() != "pcm_f32le"
             )
-            dith_eligible = is_int_lossless and ((in_r != out_r) or is_jack_be)
+            dith_eligible = is_int_lossless and (is_jack_be or not is_s24) and ((in_r != out_r) or is_jack_be)
             if not dith_eligible and self.var_dither_method.get() != "none":
                 self.var_dither_method.set("none")
             self.cb_dith.config(state="readonly" if dith_eligible else "disabled")
+
 
         if hasattr(self, "cv_dbus"):
             self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
@@ -1882,14 +1894,8 @@ class SonoBeamTkApp:
                         source_ready = is_jack_running()
                         if source_ready and get_jack_sample_rate() is not None:
                             cfg.sample_rate = get_jack_sample_rate()
-
                     else:
-                        try:
-                            _fd = os.open(cfg.audio_dev, os.O_RDONLY | os.O_NONBLOCK)
-                            os.close(_fd)
-                            source_ready = True
-                        except OSError:
-                            source_ready = False
+                        source_ready = os.path.exists(cfg.audio_dev) and os.access(cfg.audio_dev, os.R_OK)
                     if source_ready:
                         try:
                             enc_proc.terminate()
@@ -1950,6 +1956,19 @@ class SonoBeamTkApp:
                     _rotate_rec_segment()
 
                 if enc_proc is not None and enc_proc.poll() is not None:
+                    if enc_proc.stderr is not None:
+                        try:
+                            rem_err = os.read(enc_proc.stderr.fileno(), 16384)
+                            if rem_err:
+                                stderr_buf += rem_err.decode("utf-8", errors="ignore")
+                                for ln in re.split(r"[\r\n]+", stderr_buf):
+                                    if not parse_ebur128_stderr_line(local_vu, ln):
+                                        err_msg = extract_ffmpeg_error_line(ln)
+                                        if err_msg:
+                                            last_ffmpeg_err = err_msg[:80]
+                                stderr_buf = ""
+                        except (BlockingIOError, OSError):
+                            pass
                     if not enc_produced_data:
                         next_enc_retry = now + enc_backoff_sec
                         enc_backoff_sec = min(4.0, enc_backoff_sec * 1.5)
@@ -2192,9 +2211,15 @@ class SonoBeamTkApp:
             out_r = "48000" if c_act == "opus" else (self.var_flac_rate.get() if c_act == "flac" else (self.var_wav_rate.get() if c_act == "wav" else in_r))
             rate_diff = (in_r != out_r)
             soxr_active = rate_diff or (not self.var_res_bypass.get())
+            is_s24 = (c_act == "wav" and self.var_wav_fmt.get() == "pcm_s24le") or (c_act == "flac" and is_jack_be)
             is_int_lossless = (c_act == "flac") or (c_act == "wav" and self.var_wav_fmt.get() != "pcm_f32le")
             reduces_bits = is_jack_be and is_int_lossless
-            dith_active = (self.var_dither_method.get() != "none") and is_int_lossless and (rate_diff or reduces_bits)
+            dith_active = (
+                (self.var_dither_method.get() != "none")
+                and is_int_lossless
+                and (is_jack_be or not is_s24)
+                and (rate_diff or reduces_bits)
+            )
             if soxr_active and dith_active:
                 path_tag = "DSP SoXR + Dither Active"
             elif soxr_active:
@@ -2202,7 +2227,7 @@ class SonoBeamTkApp:
             elif dith_active:
                 path_tag = "Bit-Depth Dither Active"
             elif reduces_bits:
-                path_tag = "Bit-Depth Convert (24-bit)" if c_act == "flac" else "Bit-Depth Convert"
+                path_tag = "Bit-Depth Convert (24-bit)" if is_s24 else "Bit-Depth Convert (16-bit)"
             else:
                 path_tag = "Bit-Transparent Bypass"
 
