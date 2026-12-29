@@ -1,5 +1,7 @@
 # SonoBeam Fortezza v1.1.1 — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
+![Release](https://shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen) ![License](https://shields.io/badge/license-BSD--2--Clause-blue) ![OS](https://shields.io/badge/OS-NetBSD%2011.1-orange) ![Python](https://shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white) ![Audio](https://shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2) ![Loudness](https://shields.io/badge/metering-EBU%20R128-success)
+
 Release di manutenzione e consolidamento finale (**v1.1.1**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**.
 
 ---
