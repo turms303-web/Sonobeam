@@ -1,24 +1,11 @@
-<img width="220" height="220" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/c30a1924-4ccb-4a3d-8d38-1f79e1c298a3" />
-
 # SonoBeam Fortezza — Audio Control Center & Broadcast Studio (NetBSD 11.1)
 
-<p align="left">
-  
-![Release](https://shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen)
-![License](https://shields.io/badge/license-BSD--2--Clause-blue)
-![OS](https://shields.io/badge/OS-NetBSD%2011.1-orange)
-![Python](https://shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
-![Audio](https://shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2)
-![Loudness](https://shields.io/badge/metering-EBU%20R128-success)
-
-</p>
-
-**SonoBeam** è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`) e un equalizzatore parametrico standalone a 32 bande (`SonoBeam_eq.py`):
+**SonoBeam** (v1.1.1) è uno studio di trasmissione radiofonica e centro di controllo audio progettato specificamente per **NetBSD 11.1**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`), un equalizzatore parametrico standalone a 32 bande (`SonoBeam_eq.py`) e un modulo condiviso per configurazioni sicure e routing JACK (`sonobeam_common.py`):
 
 * **Pipeline di cattura, metering e codifica**: un singolo processo `ffmpeg` (`ffmpeg6` / `ffmpeg`) acquisisce direttamente dalla sorgente audio, invia il flusso nativo `0:a` all'encoder di rete (senza `asplit` in modalità bypass) e alimenta in parallelo il misuratore **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e `True Peak`) su `stderr`.
 * **Catena Studio 32-bit Float (`f32le`) via JACK Audio Server** con **ascolto locale simultaneo** (casse/cuffie + streaming) senza alcun troncamento a 16 bit.
 * **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: elaborazione DSP interna a **64-bit float (`dblp`)** con grafico logaritmico in tempo reale, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** (con solo Mid/Side) e **3 sessioni separate e auto-collegate** per **Musica**, **Mic 1** e **Mic 2**.
-* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: modulo separato "clicca e vai" per dirette e podcast con **2 microfoni USB indipendenti** (Conduttore + Ospite), compensazione anti-drift asincrona (`aresample=async=1`) e attenuazione automatica della musica (`sidechaincompress` pilotato da filtro passa-alto `highpass=f=85:poles=2` anti-pop sul solo ramo sidechain) che si inserisce in serie via JACK senza interrompere lo stream.
+* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: modulo separato "clicca e vai" per dirette e podcast con **2 microfoni USB indipendenti** (Conduttore + Ospite), compensazione anti-drift asincrona (`aresample=async=1`), uscita monitor dedicata senza ritorno voce (`SonoBeam_VoiceBus_Mon` / `No Voce Mon`) e attenuazione automatica della musica (`sidechaincompress` pilotato da filtro passa-alto `highpass=f=85:poles=2` anti-pop sul solo ramo sidechain) che si inserisce in serie via JACK senza interrompere lo stream.
 * **Backend nativo kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`)** con controllo diretto tramite `audioctl`.
 * **Gerarchia qualitativa codec** (`Opus -> Ogg Vorbis -> AAC -> MP3 -> FLAC -> WAV`), preset TX adattivi con LED di attivazione, resampler polifase `libsoxr`, dithering e sincronizzazione metadati in tempo reale con **Strawberry** (D-Bus MPRIS + ICY).
 
@@ -26,14 +13,15 @@
 
 ## Architettura dei File
 
-* **`Sonobeam.py`**: motore core, rilevamento automatico binario `ffmpeg6` / `ffmpeg`, gestione connessione Icecast/Shoutcast con riconnessione automatica (inclusa rigenerazione pulita dell'header per flussi Ogg/FLAC/WAV) e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128` e codifica **FLAC 24-bit** reale su JACK, gestione server `jackd`, routing stereo JACK deterministico (compatibile con `SonoBeam_VoiceBus` e `SonoBeam_EQ_Music`), polling D-Bus asincrono non bloccante e client CLI con backoff anti-loop e diagnostica errori.
+* **`sonobeam_common.py`**: modulo condiviso per percorsi di configurazione (`0700`), lock inter-processo (`fcntl.flock`), scrittura atomica con permessi stretti `0600`, detection con cache di `ffmpeg` e lettura unificata del grafo `jack_lsp -c -p`.
+* **`Sonobeam.py`**: motore core, gestione connessione Icecast/Shoutcast con riconnessione automatica (inclusa rigenerazione pulita dell'header per flussi Ogg/FLAC/WAV) e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128` e codifica **FLAC 24-bit** reale su JACK, gestione server `jackd`, routing stereo JACK deterministico (compatibile con `SonoBeam_VoiceBus` e `SonoBeam_EQ_Music`), polling D-Bus asincrono non bloccante e client CLI con backoff anti-loop e diagnostica errori.
 * **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk compatta (`1180x650`) organizzata in **7 schede** con misuratore EBU R128 (Momentary LUFS, Integrated LUFS, True Peak), LED di stato e attivazione per codec/opzioni/preset TX, avvio diretto del pannello regia vocale (`Apri Regia Voce / Mic`) e dell'equalizzatore (`Apri Equalizzatore / DSP`), oltre al riquadro condiviso di diagnostica live.
-* **`SonoBeam_voice.py`**: pannello grafico autonomo (`760x490`) per **2 microfoni USB** (`/dev/audio1`, `/dev/audio2`) e **Auto-Ducking (`sidechaincompress`)**. Crea un bus `ffmpeg` dedicato (`SonoBeam_VoiceBus`) che si inserisce in serie tra Strawberry (o `SonoBeam_EQ_Music_Out`) e `SonoBeam_Capture` su JACK all'apertura (`--autostart`, con downmix automatico stereo-to-mono se lo stream è impostato a 1 canale) e ripristina automaticamente il collegamento diretto e lo stato originale del monitor alla chiusura.
-* **`SonoBeam_eq.py`**: equalizzatore parametrico standalone a **32 bande ISO** (`1230x625`) con motore DSP a **64-bit float (`dblp`)**, filtri RBJ (`peaking`, `lowshelf`, `highshelf`, `highpass`, `lowpass`, `notch` con pendenza `6`–`24 dB/oct`), limiter di uscita opzionale e **3 sessioni indipendenti** (`Musica`, `Mic 1`, `Mic 2`) con auto-attivazione e auto-cablaggio JACK/USB.
-* **`~/.config/sonobeam/`**: directory di configurazione persistente:
+* **`SonoBeam_voice.py`**: pannello grafico autonomo (`760x490`) per **2 microfoni USB** (`/dev/audio1`, `/dev/audio2`) e **Auto-Ducking (`sidechaincompress`)**. Crea un bus `ffmpeg` dedicato con doppia uscita JACK (`SonoBeam_VoiceBus_Out` per lo stream completo `Musica + Voce` verso `SonoBeam_Capture`, e `SonoBeam_VoiceBus_Mon` per il solo monitoraggio musicale senza ritorno voce verso `system:playback` quando **No Voce Mon** è attivo), sincronizzandosi dinamicamente anche con gli EQ microfonici `SonoBeam_EQ_Mic1_Out` e `SonoBeam_EQ_Mic2_Out` e ripristinando automaticamente il collegamento diretto alla chiusura.
+* **`SonoBeam_eq.py`**: equalizzatore parametrico standalone a **32 bande ISO** (`1230x625`) con motore DSP a **64-bit float (`dblp`)**, filtri RBJ (`peaking`, `lowshelf`, `highshelf`, `highpass`, `lowpass`, `notch` con pendenza `6`–`24 dB/oct`), limiter di uscita opzionale e **3 sessioni indipendenti** (`Musica`, `Mic 1`, `Mic 2`) con auto-attivazione, riallineamento automatico al cambio stato del Bus Voce e auto-cablaggio JACK/USB.
+* **`~/.config/sonobeam/`** *(permessi `0700`, file `0600`)*: directory di configurazione persistente:
   * `sonobeam.conf`: configurazione attiva in formato JSON.
   * `sonobeam.conf.bak`: backup automatico di sicurezza.
-  * `voice_mixer.conf`: impostazioni salvate della regia microfoni e auto-ducking.
+  * `voice_mixer.conf`: impostazioni salvate della regia microfoni, monitor senza voce e auto-ducking.
   * `eq_music.conf`, `eq_mic1.conf`, `eq_mic2.conf`: configurazioni indipendenti per ciascuna sessione EQ.
   * `10-pad-loopback.conf` / `10-pad-loopback.disable`: profilo loopback virtuale `pad(4)`.
   * `presets.d/` & `eq_presets.d/`: cartelle per i preset personalizzati dell'utente.
@@ -149,7 +137,9 @@ exec dbus-launch --exit-with-session startxfce4
 Per alternare podcast/musica automatica a interventi dal vivo con uno o due microfoni USB senza rischio di deriva di clock (*drift*):
 
 1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py --autostart`; senza `--autostart` il pannello si apre in Standby e va attivato con **ATTIVA BUS VOCE**).
-2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming.
+2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming:
+   * **`SonoBeam_VoiceBus_Out` -> `SonoBeam_Capture`**: invia in onda il mix completo **Musica (con ducking) + Mic 1 + Mic 2**.
+   * **`SonoBeam_VoiceBus_Mon` -> `system:playback`**: con la spunta **No Voce Mon** attiva (default), invia in cuffia/casse **solo la musica** (già attenuata dal ducking quando parli) senza alcun ritorno della tua voce e senza rischio di feedback; deselezionando **No Voce Mon** si ascolta invece il mix completo anche in cuffia.
 3. Premi **Rileva USB** per individuare e assegnare automaticamente i microfoni collegati (`audiocfg` / `/dev/audio1`..), oppure configura manualmente **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
 4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*, con filtro passa-alto `highpass=f=85:poles=2` sul detector sidechain e limiter anti-clipping `alimiter` a `-1.0 dBFS` applicato esclusivamente al ramo microfoni, lasciando il flusso musicale completamente intonso); durante l'uso del bus attivo, ogni modifica a **ON AIR / MUTED**, gain o ducking ricarica la pipeline `ffmpeg` del bus vocale senza interrompere la connessione di `SonoBeam_Capture` al server.
 5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina automaticamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`, mantenendo sincronizzato in modo atomico anche lo stato del **Monitor** locale (`system:playback`) con la finestra principale.
@@ -168,7 +158,7 @@ Per alternare podcast/musica automatica a interventi dal vivo con uno o due micr
      * `python3 SonoBeam_eq.py --all` (apre contemporaneamente le **3 finestre distinte**: Musica + Mic 1 + Mic 2)
 2. **Auto-Attivazione & Auto-Cablaggio**:
    * La sessione **Musica** si inserisce automaticamente in serie tra Strawberry/GStreamer e `SonoBeam_VoiceBus` (se attivo) oppure `SonoBeam_Capture` / monitor.
-   * Le sessioni **Mic 1** e **Mic 2** rilevano automaticamente gli eventuali microfoni USB (`/dev/audio1`, `/dev/audio2`) con compensazione anti-drift `aresample=async=1` (oppure le porte JACK `system:capture_1/2`) e inviano l'uscita equalizzata a `SonoBeam_Capture` / monitor.
+   * Le sessioni **Mic 1** e **Mic 2** rilevano automaticamente gli eventuali microfoni USB (`/dev/audio1`, `/dev/audio2`) con compensazione anti-drift `aresample=async=1` (oppure le porte JACK `system:capture_1/2`) e inviano l'uscita equalizzata a `SonoBeam_VoiceBus_Mic1/2_In` (se la Regia Voce è attiva) oppure direttamente a `SonoBeam_Capture`, riallineandosi istantaneamente all'accensione o allo spegnimento del Bus Voce.
    * Dalla barra superiore di qualsiasi finestra EQ puoi aprire al volo le altre sessioni tramite i pulsanti **`+ Musica`**, **`+ Mic 1`**, **`+ Mic 2`** oppure **`Apri Tutti (Musica + Mic 1 + Mic 2)`**.
 3. **Controlli DSP & Chiusura Pulita**:
    * Scegli tra elaborazione **Stereo (Linked)**, **Dual-Mono (Left/Right)** o **Mid/Side** (con ascolto isolato `both` / `mid` / `side`), regola le 32 bande tramite slider o *Inspector Parametrico* oppure applica i preset inclusi (*Broadcast Warmth*, *Voice Presence & De-Ess*, *Loudness / Night Radio*, *Subsonic Cut 30Hz*, *Air & Sheen*).
@@ -214,4 +204,3 @@ python3 Sonobeam.py --backend netbsd --dev /dev/pad0 --rate 48000 --codec opus -
 | `--bitrate <kbps>` | Bitrate target in kbps |
 | `--record <file>` | Salva una copia locale dello stream codificato |
 | `--title "<Artista - Brano>"` | Imposta il titolo iniziale dello stream |
-

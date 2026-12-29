@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""
+sonobeam_common.py - Utility condivise per SonoBeam Fortezza (NetBSD 11.1)
+Gestisce percorsi, lock inter-processo, scritture atomiche con permessi 0600,
+rilevamento binario ffmpeg e ispezione unificata del grafo JACK.
+"""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+from typing import Dict, List, Optional, Set, Tuple
+
+BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
+PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "presets.d")
+EQ_PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "eq_presets.d")
+
+CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
+BACKUP_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf.bak")
+VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
+
+INIT_MARKER_PATH = os.path.join(BASE_CONFIG_DIR, ".sonobeam-initialized")
+PAD_ACTIVE_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.conf")
+PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
+VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
+CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
+JACK_PID_PATH = os.path.join(BASE_CONFIG_DIR, ".jackd.pid")
+
+_FFMPEG_BIN_CACHE: Optional[str] = None
+_FFMPEG_CHECKED: bool = False
+
+
+def remove_if_exists(path: str) -> None:
+    if os.path.lexists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def ensure_secure_config_dir() -> None:
+    os.makedirs(BASE_CONFIG_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(BASE_CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+
+
+@contextmanager
+def config_file_lock():
+    """Lock inter-processo esclusivo per accesso sicuro ai file .conf."""
+    ensure_secure_config_dir()
+    fd = os.open(CONFIG_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
+    """Scrittura atomica su filesystem con permessi restrittivi (default 0600)."""
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    finally:
+        remove_if_exists(tmp_path)
+
+
+def atomic_write_json(path: str, payload: Dict, mode: int = 0o600) -> None:
+    """Serializza e scrive un dizionario JSON in modo atomico con permessi 0600."""
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text(path, text, mode=mode)
+
+
+def is_pid_lock_alive(lock_path: str) -> bool:
+    """Verifica se un file lock contenente un PID appartiene a un processo attivo."""
+    if not os.path.lexists(lock_path):
+        return False
+    try:
+        with open(lock_path, "r", encoding="utf-8") as fp:
+            pid = int(fp.read().strip())
+        if pid <= 0:
+            raise ValueError("PID non valido")
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        remove_if_exists(lock_path)
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        remove_if_exists(lock_path)
+        return False
+
+
+def is_voice_lock_alive() -> bool:
+    return is_pid_lock_alive(VOICE_LOCK_PATH)
+
+
+def find_ffmpeg_bin() -> Optional[str]:
+    """Individua e memorizza in cache il binario ffmpeg disponibile su NetBSD."""
+    global _FFMPEG_BIN_CACHE, _FFMPEG_CHECKED
+    if _FFMPEG_CHECKED:
+        return _FFMPEG_BIN_CACHE
+    for candidate in ("ffmpeg6", "ffmpeg", "ffmpeg4"):
+        path = shutil.which(candidate)
+        if path:
+            _FFMPEG_BIN_CACHE = path
+            break
+    _FFMPEG_CHECKED = True
+    return _FFMPEG_BIN_CACHE
+
+
+def is_jack_running() -> bool:
+    lsp_bin = shutil.which("jack_lsp")
+    if not lsp_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [lsp_bin],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def get_jack_sample_rate() -> Optional[int]:
+    sr_bin = shutil.which("jack_samplerate")
+    if not sr_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [sr_bin],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0:
+            val = int(res.stdout.strip())
+            if 8000 <= val <= 192000:
+                return val
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def jack_port_sort_key(port_name: str) -> Tuple[int, str]:
+    """Ordina le porte JACK preservando L (1/FL) prima di R (2/FR)."""
+    low = port_name.lower()
+    m = re.search(r"(\d+)$", low)
+    if m:
+        return (int(m.group(1)), low)
+    if low.endswith(("_fl", ":fl", "_l", ":l", "left")):
+        return (1, low)
+    if low.endswith(("_fr", ":fr", "_r", ":r", "right")):
+        return (2, low)
+    return (99, low)
+
+
+def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str, str]]]]:
+    """
+    Interroga jack_lsp -c -p una sola volta e restituisce:
+    (raw_stdout, output_ports, input_ports, bidirectional_links).
+    """
+    lsp_bin = shutil.which("jack_lsp")
+    if not lsp_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [lsp_bin, "-c", "-p"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    out_ports: List[str] = []
+    in_ports: List[str] = []
+    links: Set[Tuple[str, str]] = set()
+    cur: Optional[str] = None
+
+    for raw in res.stdout.splitlines():
+        if not raw.startswith((" ", "\t")):
+            cur = raw.strip()
+        elif cur:
+            st = raw.strip()
+            if st.startswith("properties:"):
+                props = st.split(":", 1)[1]
+                if "output" in props:
+                    out_ports.append(cur)
+                if "input" in props:
+                    in_ports.append(cur)
+            elif ":" in st:
+                links.add((cur, st))
+                links.add((st, cur))
+
+    return res.stdout, out_ports, in_ports, links

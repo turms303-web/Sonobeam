@@ -1,0 +1,33 @@
+# SonoBeam Fortezza v1.1.1 — Audio Control Center & Broadcast Studio (NetBSD 11.1)
+
+Release di manutenzione e consolidamento finale (**v1.1.1**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**.
+
+---
+
+## Novità e Miglioramenti (v1.1.1)
+
+* **Uscita Monitor Locale Dedicata senza Ritorno Voce (`SonoBeam_VoiceBus_Mon` / `No Voce Mon`)**: aggiunta nella Regia Vocale (`SonoBeam_voice.py`) una seconda uscita JACK indipendente (`SonoBeam_VoiceBus_Mon`) che invia verso `system:playback` **solo il segnale musicale** (già attenuato dall'Auto-Ducking quando parli), lasciando il mix completo `Musica + Mic 1 + Mic 2` esclusivamente su `SonoBeam_VoiceBus_Out` -> `SonoBeam_Capture`. Elimina completamente il ritorno in cuffia della propria voce e qualsiasi rischio di feedback/Larsen.
+* **Modulo Condiviso Unificato (`sonobeam_common.py`)**: centralizzate in un unico modulo le primitive di file locking inter-processo (`fcntl.flock`), le scritture atomiche su filesystem, il rilevamento con cache del binario `ffmpeg`, l'ordinamento delle porte stereo JACK (`L/R`) e il parsing unificato del grafo `jack_lsp -c -p`.
+* **Sicurezza e Permessi Restrittivi (`0600` / `0700`)**: la directory `~/.config/sonobeam/` viene inizializzata con permessi `0700` e tutti i file di configurazione (`sonobeam.conf`, `.bak`, `voice_mixer.conf`, `eq_*.conf`, profili `pad(4)`) vengono salvati in modo atomico con permessi esclusivi `0600` per proteggere credenziali e parametri del server.
+* **Routing Incrociato Deterministico (`SonoBeam_eq.py` <-> `SonoBeam_voice.py`)**:
+  * Ri-sincronizzazione immediata e forzata dei rami microfonici `Mic 1` / `Mic 2` all'accensione o allo spegnimento a caldo della Regia Voce (`SonoBeam_voice.py`), indipendentemente dall'ordine di avvio dei pannelli.
+  * Rimozione automatica dei collegamenti obsoleti verso `SonoBeam_Capture` o `system:playback` al cambio di stato del bus voce, evitando doppi rientri audio o cavi residui sul grafo JACK.
+
+---
+
+## Riepilogo Funzionalità Suite (v1.1.x)
+
+* **Catena Audio 32-bit Float (`f32le`) & Bit-Transparent Bypass**: cattura diretta via **JACK Audio Server** (con avvio configurabile anche senza priorità `Real-Time (-R)`), ascolto locale simultaneo (`system:playback`) e instradamento senza troncamenti a 16-bit fino all'encoder (incluso **FLAC 24-bit** su JACK), oppure cattura nativa tramite kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`).
+* **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: motore DSP a **64-bit float (`dblp`)** con grafico logaritmico live, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** (con solo Mid/Side) e **3 sessioni separate e auto-collegate** (`Musica`, `Mic 1`, `Mic 2`) avviabili singolarmente o insieme (`--all`) con configurazioni dedicate (`eq_music.conf`, `eq_mic1.conf`, `eq_mic2.conf`).
+* **Misurazione Professionale EBU R128**: analisi parallela su `stderr` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold) isolata dal flusso audio principale.
+* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: mixer separato a **2 microfoni USB** con compensazione anti-drift asincrona (`aresample=async=1`), limiter dedicato sul solo bus vocale (`-1.0 dBFS` per preservare la musica 100% intonsa), uscita monitor separata senza voce (`SonoBeam_VoiceBus_Mon`) e compressione sidechain intelligente (`highpass=f=85:poles=2` sul detector) che si inserisce in serie su JACK senza interrompere lo stream **ON AIR**.
+* **Gerarchia Codec & Preset TX Adattivi**: supporto completo per **Opus**, **Ogg Vorbis**, **AAC / HE-AAC**, **MP3 (LAME)**, **FLAC** e **WAV PCM**, con filtro polifase `libsoxr`, dithering e profili calibrati (`96`, `128`, `192`, `320` kbps).
+* **Streaming Icecast & Shoutcast + Metadati Live**: riconnessione automatica con rigenerazione pulita degli header Ogg/FLAC/WAV, registrazione locale allineata allo stream con rotazione automatica `_partN` e sincronizzazione titoli in tempo reale da **Strawberry** via D-Bus MPRIS.
+
+---
+
+## Requisiti Rapidi (NetBSD 11.1)
+
+```sh
+pkgin install ffmpeg6 jack gst-plugins1-jack dbus py311-Tk
+```

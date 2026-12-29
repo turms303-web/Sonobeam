@@ -8,9 +8,7 @@ gestisce Content-Type corretti e permette di configurare la qualità per codec/p
 import argparse
 import base64
 from collections import deque
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-import fcntl
 import json
 import os
 import re
@@ -25,54 +23,32 @@ import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 import urllib.parse
 
+from sonobeam_common import (
+    BACKUP_PATH,
+    BASE_CONFIG_DIR,
+    CONFIG_LOCK_PATH,
+    CONFIG_PATH,
+    INIT_MARKER_PATH,
+    JACK_PID_PATH,
+    PAD_ACTIVE_PATH,
+    PAD_DISABLED_PATH,
+    PRESETS_DIR,
+    VOICE_CONFIG_PATH,
+    VOICE_LOCK_PATH,
+    atomic_write_text,
+    config_file_lock,
+    ensure_secure_config_dir,
+    find_ffmpeg_bin,
+    get_jack_sample_rate,
+    is_jack_running,
+    is_voice_lock_alive,
+    jack_port_sort_key,
+    read_jack_graph,
+    remove_if_exists,
+)
+
 RUNNING = True
 
-# Percorsi di configurazione in stile Aggro Fortezza per NetBSD
-BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
-PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "presets.d")
-CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
-BACKUP_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf.bak")
-VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
-INIT_MARKER_PATH = os.path.join(BASE_CONFIG_DIR, ".sonobeam-initialized")
-PAD_ACTIVE_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.conf")
-PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
-VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
-CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
-JACK_PID_PATH = os.path.join(BASE_CONFIG_DIR, ".jackd.pid")
-
-@contextmanager
-def config_file_lock():
-    """Lock inter-processo per operazioni atomiche read-modify-write sui file di configurazione."""
-    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
-    fd = os.open(CONFIG_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-def is_voice_lock_alive() -> bool:
-    """Verifica che il lock del Bus Voce appartenga a un processo realmente attivo."""
-    if not os.path.lexists(VOICE_LOCK_PATH):
-        return False
-    try:
-        with open(VOICE_LOCK_PATH, "r", encoding="utf-8") as fp:
-            pid = int(fp.read().strip())
-        if pid <= 0:
-            raise ValueError("PID non valido")
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        remove_if_exists(VOICE_LOCK_PATH)
-        return False
-    except PermissionError:
-        return True
-    except (OSError, ValueError):
-        remove_if_exists(VOICE_LOCK_PATH)
-        return False
 
 def get_active_voice_bus_name() -> str:
     """Legge il nome configurato per il bus voce da voice_mixer.conf (default SonoBeam_VoiceBus)."""
@@ -87,14 +63,10 @@ def get_active_voice_bus_name() -> str:
             pass
     return "SonoBeam_VoiceBus"
 
+
 def handle_sig(signum, frame):
     global RUNNING
     RUNNING = False
-
-
-def remove_if_exists(path: str) -> None:
-    if os.path.lexists(path):
-        os.remove(path)
 
 
 def is_pad_loopback_active() -> bool:
@@ -427,16 +399,6 @@ def read_netbsd_audio_status(audio_dev: str = "/dev/audio") -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         return f"Errore interrogazione audioctl ({audio_dev}): {exc}"
 
-
-def find_ffmpeg_bin() -> Optional[str]:
-    """Individua il binario ffmpeg disponibile su NetBSD (ffmpeg6, ffmpeg, ffmpeg4)."""
-    for candidate in ("ffmpeg6", "ffmpeg", "ffmpeg4"):
-        path = shutil.which(candidate)
-        if path:
-            return path
-    return None
-
-
 _ENCODERS_CACHE: Dict[str, Dict[str, bool]] = {}
 
 
@@ -497,46 +459,6 @@ def detect_ffmpeg_jack_input() -> bool:
         return bool(re.search(r"\bjack\b", res.stdout))
     except (OSError, subprocess.SubprocessError):
         return False
-
-
-def is_jack_running() -> bool:
-    """Controlla se il server JACK risponde tramite jack_lsp."""
-    lsp_bin = shutil.which("jack_lsp")
-    if not lsp_bin:
-        return False
-    try:
-        res = subprocess.run(
-            [lsp_bin],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.5,
-            check=False,
-        )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def get_jack_sample_rate() -> Optional[int]:
-    """Legge il sample rate attivo del server JACK tramite jack_samplerate."""
-    sr_bin = shutil.which("jack_samplerate")
-    if not sr_bin:
-        return None
-    try:
-        res = subprocess.run(
-            [sr_bin],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if res.returncode == 0:
-            val = int(res.stdout.strip())
-            if 8000 <= val <= 192000:
-                return val
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
 
 def read_jack_status() -> str:
     """Restituisce l'elenco porte e connessioni attive del server JACK (jack_lsp -c)."""
@@ -654,19 +576,6 @@ def stop_jack_server(proc: Optional[subprocess.Popen] = None) -> str:
         return "Server JACK esterno attivo (non avviato da SonoBeam)."
     return "Nessun server JACK attivo da fermare."
 
-def _jack_port_sort_key(port_name: str) -> Tuple[int, str]:
-    """Ordina le porte JACK preservando L (1/FL) prima di R (2/FR)."""
-    low = port_name.lower()
-    m = re.search(r"(\d+)$", low)
-    if m:
-        return (int(m.group(1)), low)
-    if low.endswith(("_fl", ":fl", "_l", ":l", "left")):
-        return (1, low)
-    if low.endswith(("_fr", ":fr", "_r", ":r", "right")):
-        return (2, low)
-    return (99, low)
-
-
 _LAST_JACK_GRAPH_SNAPSHOT: str = ""
 _LAST_JACK_COUNTS: Tuple[int, int] = (0, 0)
 
@@ -681,7 +590,7 @@ def _select_primary_jack_client(matched_ports: List[str]) -> List[str]:
         if c not in clients:
             clients.append(c)
     chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0])
-    return sorted([p for p in matched_ports if p.startswith(chosen)], key=_jack_port_sort_key)
+    return sorted([p for p in matched_ports if p.startswith(chosen)], key=jack_port_sort_key)
 
 
 def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, int]:
@@ -693,43 +602,22 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     """
     global _LAST_JACK_GRAPH_SNAPSHOT, _LAST_JACK_COUNTS
 
-    lsp_bin = shutil.which("jack_lsp")
     conn_bin = shutil.which("jack_connect")
     disc_bin = shutil.which("jack_disconnect")
-    if not lsp_bin or not conn_bin:
+    if not conn_bin:
         return 0, 0
 
-    try:
-        res = subprocess.run([lsp_bin, "-c", "-p"], capture_output=True, text=True, timeout=1.5, check=False)
-        if res.returncode != 0:
-            _LAST_JACK_GRAPH_SNAPSHOT = ""
-            return 0, 0
-    except (OSError, subprocess.SubprocessError):
+    graph = read_jack_graph()
+    if graph is None:
+        _LAST_JACK_GRAPH_SNAPSHOT = ""
         return 0, 0
+
+    raw_stdout, output_ports, input_ports, existing_links = graph
 
     bus_base = get_active_voice_bus_name()
-    state_sig = f"{res.stdout}|{cfg.jack_client_name}|{cfg.jack_source_pattern}|{cfg.jack_auto_connect_source}|{cfg.jack_local_monitor}|{cfg.jack_monitor_target}|{bus_base}"
+    state_sig = f"{raw_stdout}|{cfg.jack_client_name}|{cfg.jack_source_pattern}|{cfg.jack_auto_connect_source}|{cfg.jack_local_monitor}|{cfg.jack_monitor_target}|{bus_base}"
     if not force and state_sig == _LAST_JACK_GRAPH_SNAPSHOT:
         return _LAST_JACK_COUNTS
-
-    output_ports: List[str] = []
-    input_ports: List[str] = []
-    existing_links: set[Tuple[str, str]] = set()
-    cur_port: Optional[str] = None
-    for raw_line in res.stdout.splitlines():
-        if not raw_line.startswith((" ", "\t")):
-            cur_port = raw_line.strip()
-        elif cur_port:
-            stripped = raw_line.strip()
-            if stripped.startswith("properties:"):
-                props = stripped.split(":", 1)[1]
-                if "output" in props:
-                    output_ports.append(cur_port)
-                if "input" in props:
-                    input_ports.append(cur_port)
-            elif ":" in stripped:
-                existing_links.add((cur_port, stripped))
-                existing_links.add((stripped, cur_port))
 
     pat_raw = (cfg.jack_source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
     try:
@@ -751,9 +639,9 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
         or any(p.startswith(bus_in_prefix) for p in input_ports)
     )
 
-    cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=_jack_port_sort_key)
+    cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=jack_port_sort_key)
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
-    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=_jack_port_sort_key)
+    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
 
     # Se il Bus Voce è attivo, delega il cablaggio al modulo dedicato
     # ed invalida lo snapshot per il futuro ripristino diretto.
@@ -770,8 +658,9 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
 
     eq_music_outs = sorted(
         [p for p in candidate_outputs if p.startswith("SonoBeam_EQ_Music_Out:")],
-        key=_jack_port_sort_key,
+        key=jack_port_sort_key,
     )
+
     if eq_music_outs:
         matched_sources = eq_music_outs
     else:
@@ -1572,22 +1461,8 @@ def serialize_full_config(srv: ServerConfig, cfg: BroadcastConfig) -> str:
 
 
 def save_full_config(srv: ServerConfig, cfg: BroadcastConfig, path: str = CONFIG_PATH) -> None:
-    target_dir = os.path.dirname(os.path.abspath(path))
-    os.makedirs(target_dir, exist_ok=True)
     with config_file_lock():
-        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as fp:
-                fp.write(serialize_full_config(srv, cfg))
-                fp.flush()
-                os.fsync(fp.fileno())
-            os.replace(tmp_path, path)
-        finally:
-            if os.path.lexists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        atomic_write_text(path, serialize_full_config(srv, cfg), mode=0o600)
 
 def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, BroadcastConfig]]:
     if not os.path.exists(path):
@@ -1612,8 +1487,8 @@ def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, Br
 
 
 def initialize_config_env() -> None:
-    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
-    os.makedirs(PRESETS_DIR, exist_ok=True)
+    ensure_secure_config_dir()
+    os.makedirs(PRESETS_DIR, mode=0o700, exist_ok=True)
     default_srv = ServerConfig(mount="/live.opus")
     default_cfg = BroadcastConfig()
     if not os.path.exists(BACKUP_PATH):
@@ -1622,10 +1497,8 @@ def initialize_config_env() -> None:
         if not os.path.exists(CONFIG_PATH):
             save_full_config(default_srv, default_cfg, CONFIG_PATH)
         if not os.path.exists(PAD_ACTIVE_PATH) and not os.path.exists(PAD_DISABLED_PATH):
-            with open(PAD_DISABLED_PATH, "w", encoding="utf-8") as fp:
-                fp.write(generate_pad_loopback_content())
-        with open(INIT_MARKER_PATH, "w", encoding="utf-8") as fp:
-            fp.write("initialized\n")
+            atomic_write_text(PAD_DISABLED_PATH, generate_pad_loopback_content(), mode=0o600)
+        atomic_write_text(INIT_MARKER_PATH, "initialized\n", mode=0o600)
 
 
 def restore_config_from_backup() -> Tuple[ServerConfig, BroadcastConfig, bool]:
@@ -1641,18 +1514,15 @@ def restore_config_from_backup() -> Tuple[ServerConfig, BroadcastConfig, bool]:
 
 
 def set_pad_loopback_state(active: bool, pad_dev: str = "/dev/pad0", sample_rate: int = 48000, channels: int = 2) -> str:
-    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+    ensure_secure_config_dir()
     content = generate_pad_loopback_content(pad_dev=pad_dev, sample_rate=sample_rate, channels=channels)
     if active:
         remove_if_exists(PAD_DISABLED_PATH)
-        with open(PAD_ACTIVE_PATH, "w", encoding="utf-8") as fp:
-            fp.write(content)
+        atomic_write_text(PAD_ACTIVE_PATH, content, mode=0o600)
         return PAD_ACTIVE_PATH
     remove_if_exists(PAD_ACTIVE_PATH)
-    with open(PAD_DISABLED_PATH, "w", encoding="utf-8") as fp:
-        fp.write(content)
+    atomic_write_text(PAD_DISABLED_PATH, content, mode=0o600)
     return PAD_DISABLED_PATH
-
 
 def poll_strawberry_dbus(last_track: str) -> Optional[str]:
     try:

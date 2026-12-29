@@ -5,9 +5,7 @@ Supporta modalità Stereo (Linked), Dual-Mono (Left/Right) e Mid/Side con elabor
 interna a 64-bit float (dblp) e inserimento modulare su Musica, Voce, Master o Doppio Bus.
 """
 
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-import fcntl
 import json
 import math
 import os
@@ -23,12 +21,23 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
-BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
-EQ_PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "eq_presets.d")
-MAIN_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
-VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
-CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
-
+from sonobeam_common import (
+    BASE_CONFIG_DIR,
+    CONFIG_LOCK_PATH,
+    CONFIG_PATH as MAIN_CONFIG_PATH,
+    EQ_PRESETS_DIR,
+    VOICE_CONFIG_PATH,
+    atomic_write_json,
+    config_file_lock,
+    ensure_secure_config_dir,
+    find_ffmpeg_bin,
+    get_jack_sample_rate,
+    is_jack_running,
+    is_voice_lock_alive,
+    jack_port_sort_key,
+    read_jack_graph,
+    remove_if_exists,
+)
 
 def normalize_eq_role(role: str) -> str:
     r = str(role).strip().lower()
@@ -58,21 +67,6 @@ ISO_32_FREQS: List[float] = [
     800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
     5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 14000.0, 16000.0, 20000.0,
 ]
-
-
-@contextmanager
-def _config_file_lock():
-    os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
-    fd = os.open(CONFIG_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
 
 @dataclass
 class EQBandConfig:
@@ -113,24 +107,6 @@ class EQMixerConfig:
     global_bypass: bool = False
     bus_name: str = "SonoBeam_EQ_Music"
     bank: EQChannelBankConfig = field(default_factory=EQChannelBankConfig)
-
-
-def _atomic_write_json(path: str, payload: dict) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fp:
-            fp.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.lexists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
 
 def _parse_band_list(raw_list: object) -> List[EQBandConfig]:
     defaults = _default_32_bands()
@@ -173,8 +149,8 @@ def _parse_bank(raw_bank: object) -> EQChannelBankConfig:
 
 def save_eq_config(cfg: EQMixerConfig, path: Optional[str] = None) -> None:
     target = path or get_eq_config_path(cfg.role)
-    with _config_file_lock():
-        _atomic_write_json(target, asdict(cfg))
+    with config_file_lock():
+        atomic_write_json(target, asdict(cfg), mode=0o600)
 
 
 def load_eq_config(role: str = "music", path: Optional[str] = None) -> EQMixerConfig:
@@ -183,7 +159,7 @@ def load_eq_config(role: str = "music", path: Optional[str] = None) -> EQMixerCo
     cfg = EQMixerConfig(role=clean_role, bus_name=default_bus_name_for_role(clean_role))
     if os.path.exists(target):
         try:
-            with _config_file_lock():
+            with config_file_lock():
                 with open(target, "r", encoding="utf-8") as fp:
                     raw = json.load(fp)
             if isinstance(raw, dict):
@@ -204,40 +180,6 @@ def load_eq_config(role: str = "music", path: Optional[str] = None) -> EQMixerCo
     if jack_sr is not None:
         cfg.sample_rate = jack_sr
     return cfg
-
-def find_ffmpeg_bin() -> Optional[str]:
-    for candidate in ("ffmpeg6", "ffmpeg", "ffmpeg4"):
-        path = shutil.which(candidate)
-        if path:
-            return path
-    return None
-
-
-def is_jack_running() -> bool:
-    lsp_bin = shutil.which("jack_lsp")
-    if not lsp_bin:
-        return False
-    try:
-        res = subprocess.run([lsp_bin], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def get_jack_sample_rate() -> Optional[int]:
-    sr_bin = shutil.which("jack_samplerate")
-    if not sr_bin:
-        return None
-    try:
-        res = subprocess.run([sr_bin], capture_output=True, text=True, timeout=1.5, check=False)
-        if res.returncode == 0:
-            val = int(res.stdout.strip())
-            if 8000 <= val <= 192000:
-                return val
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
-
 
 def _biquad_coeffs_rbj(band: EQBandConfig, sample_rate: float) -> Tuple[float, float, float, float, float, float]:
     """Calcola i coefficienti biquad normalizzati (b0, b1, b2, a0, a1, a2) secondo RBJ Cookbook."""
@@ -382,24 +324,6 @@ def _build_band_chain_str(bands: List[EQBandConfig], sample_rate: int) -> str:
         items.extend(_band_to_ffmpeg_filters(b, sample_rate))
     return ",".join(items) if items else "anull"
 
-
-def _is_voice_mixer_running() -> bool:
-    lock_p = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
-    if not os.path.lexists(lock_p):
-        return False
-    try:
-        with open(lock_p, "r", encoding="utf-8") as fp:
-            pid = int(fp.read().strip())
-        if pid <= 0:
-            return False
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except (OSError, ValueError):
-        return False
-
-
 def _probe_usb_mic_for_role(role: str, sample_rate: int) -> Optional[Tuple[str, int]]:
     """Individua l'eventuale device USB (/dev/audio1 o /dev/audio2) configurato per mic1/mic2."""
     clean = normalize_eq_role(role)
@@ -463,10 +387,9 @@ def _probe_usb_mic_for_role(role: str, sample_rate: int) -> Optional[Tuple[str, 
         os.close(fd)
         return dev, ch
     except OSError:
-        if _is_voice_mixer_running():
+        if is_voice_lock_alive():
             return "BUSY", ch
         return None
-
 
 def build_eq_bus_pipeline(
     bank: EQChannelBankConfig,
@@ -644,62 +567,17 @@ def apply_factory_eq_preset(bank: EQChannelBankConfig, preset_name: str, target_
         bank.bands_side = bands
     else:
         bank.bands_stereo = bands
-def _eq_port_sort_key(port_name: str) -> Tuple[int, str]:
-    low = port_name.lower()
-    m = re.search(r"(\d+)$", low)
-    if m:
-        return (int(m.group(1)), low)
-    if low.endswith(("_fl", ":fl", "_l", ":l", "left")):
-        return (1, low)
-    if low.endswith(("_fr", ":fr", "_r", ":r", "right")):
-        return (2, low)
-    return (99, low)
-
-
-def _read_jack_graph() -> Optional[Tuple[List[str], List[str], set[Tuple[str, str]]]]:
-    lsp_bin = shutil.which("jack_lsp")
-    if not lsp_bin:
-        return None
-    try:
-        res = subprocess.run([lsp_bin, "-c", "-p"], capture_output=True, text=True, timeout=1.5, check=False)
-        if res.returncode != 0:
-            return None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    out_ports: List[str] = []
-    in_ports: List[str] = []
-    links: set[Tuple[str, str]] = set()
-    cur: Optional[str] = None
-    for raw in res.stdout.splitlines():
-        if not raw.startswith((" ", "\t")):
-            cur = raw.strip()
-        elif cur:
-            st = raw.strip()
-            if st.startswith("properties:"):
-                props = st.split(":", 1)[1]
-                if "output" in props:
-                    out_ports.append(cur)
-                if "input" in props:
-                    in_ports.append(cur)
-            elif ":" in st:
-                links.add((cur, st))
-                links.add((st, cur))
-    return out_ports, in_ports, links
-
-
 def list_own_jack_ports(bus_base_name: str) -> Tuple[List[str], List[str]]:
     """Elenca esclusivamente le porte JACK di questa sessione EQ."""
-    graph = _read_jack_graph()
+    graph = read_jack_graph()
     if graph is None:
         return [], []
-    out_ports, in_ports, _ = graph
+    _, out_ports, in_ports, _ = graph
     in_prefix = f"{bus_base_name}_In:"
     out_prefix = f"{bus_base_name}_Out:"
-    in_p = sorted([p for p in in_ports if p.startswith(in_prefix)], key=_eq_port_sort_key)
-    out_p = sorted([p for p in out_ports if p.startswith(out_prefix)], key=_eq_port_sort_key)
+    in_p = sorted([p for p in in_ports if p.startswith(in_prefix)], key=jack_port_sort_key)
+    out_p = sorted([p for p in out_ports if p.startswith(out_prefix)], key=jack_port_sort_key)
     return in_p, out_p
-
 
 def _read_runtime_routing_prefs() -> Tuple[str, str, str, bool, str]:
     music_pat = "strawberry|gst-launch|jackaudiosink"
@@ -789,20 +667,20 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     """
     conn_bin = shutil.which("jack_connect")
     disc_bin = shutil.which("jack_disconnect")
-    graph = _read_jack_graph()
+    graph = read_jack_graph()
     if not conn_bin or not disc_bin or graph is None:
         return 0, 0
 
-    out_ports, in_ports, links = graph
+    _, out_ports, in_ports, links = graph
     role = normalize_eq_role(cfg.role)
     bus_base = cfg.bus_name.strip() or default_bus_name_for_role(role)
-    eq_in = sorted([p for p in in_ports if p.startswith(f"{bus_base}_In:")], key=_eq_port_sort_key)
-    eq_out = sorted([p for p in out_ports if p.startswith(f"{bus_base}_Out:")], key=_eq_port_sort_key)
+    eq_in = sorted([p for p in in_ports if p.startswith(f"{bus_base}_In:")], key=jack_port_sort_key)
+    eq_out = sorted([p for p in out_ports if p.startswith(f"{bus_base}_Out:")], key=jack_port_sort_key)
 
     music_pat, cap_name, mon_name, local_mon, voice_bus = _read_runtime_routing_prefs()
-    cap_in = sorted([p for p in in_ports if p.startswith(f"{cap_name}:")], key=_eq_port_sort_key)
-    mon_in = sorted([p for p in in_ports if p.startswith(f"{mon_name}:")], key=_eq_port_sort_key)
-    vmix_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_In:")], key=_eq_port_sort_key)
+    cap_in = sorted([p for p in in_ports if p.startswith(f"{cap_name}:")], key=jack_port_sort_key)
+    mon_in = sorted([p for p in in_ports if p.startswith(f"{mon_name}:")], key=jack_port_sort_key)
+    vmix_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_In:")], key=jack_port_sort_key)
 
     if role == "music":
         try:
@@ -819,21 +697,21 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
             if c not in clients:
                 clients.append(c)
         chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0] if clients else "")
-        src_ports = sorted([p for p in cand if p.startswith(chosen)], key=_eq_port_sort_key) if chosen else []
+        src_ports = sorted([p for p in cand if p.startswith(chosen)], key=jack_port_sort_key) if chosen else []
         downstream_in = vmix_in if vmix_in else cap_in
         downstream_mon = [] if vmix_in else (mon_in if local_mon else [])
     else:
         if uses_usb:
             src_ports = []
         else:
-            sys_caps = sorted([p for p in out_ports if p.startswith("system:capture")], key=_eq_port_sort_key)
+            sys_caps = sorted([p for p in out_ports if p.startswith("system:capture")], key=jack_port_sort_key)
             if role == "mic1":
                 src_ports = [sys_caps[0]] if len(sys_caps) >= 1 else []
             else:
                 src_ports = [sys_caps[1]] if len(sys_caps) >= 2 else ([sys_caps[0]] if len(sys_caps) == 1 else [])
-        if _is_voice_mixer_running():
+        if is_voice_lock_alive():
             mic_tag = "Mic1" if role == "mic1" else "Mic2"
-            vmix_mic_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_{mic_tag}_In:")], key=_eq_port_sort_key)
+            vmix_mic_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_{mic_tag}_In:")], key=jack_port_sort_key)
             downstream_in = vmix_mic_in
         else:
             downstream_in = cap_in
@@ -861,6 +739,13 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     for s in src_ports:
         for d in downstream_in + downstream_mon:
             if (s, d) in links:
+                subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+
+    # Scollega eventuali uscite EQ rimaste attaccate a destinazioni obsolete (es. cambio stato Bus Voce)
+    allowed_dsts = set(downstream_in + downstream_mon)
+    for s in eq_out:
+        for d in in_ports:
+            if d not in allowed_dsts and (s, d) in links:
                 subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
 
     is_music = (role == "music")
@@ -1624,7 +1509,9 @@ class SonoBeamEQApp:
         uses_usb = False
         last_route = 0.0
         last_ffmpeg_err = ""
+        last_voice_state: Optional[bool] = None
         mic_flag_path: Optional[str] = None
+
         if self.role in ("mic1", "mic2"):
             os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
             mic_flag_path = os.path.join(BASE_CONFIG_DIR, f".eq-{self.role}-active")
@@ -1721,9 +1608,19 @@ class SonoBeamEQApp:
                     time.sleep(0.10)
 
                 now = time.monotonic()
-                if now - last_route >= 0.45:
+                cur_voice_state = is_voice_lock_alive()
+                if last_voice_state is None:
+                    last_voice_state = cur_voice_state
+                voice_changed = (cur_voice_state != last_voice_state)
+                if voice_changed or (now - last_route >= 0.45):
+                    last_voice_state = cur_voice_state
                     last_route = now
-                    sync_eq_role_routing(self.cfg, active=True, uses_usb=uses_usb)
+                    in_l, out_l = sync_eq_role_routing(self.cfg, active=True, uses_usb=uses_usb)
+                    if voice_changed:
+                        with self.state_lock:
+                            self.status_msg = (
+                                f"{self.cfg.bus_name} riallineato ({self.role_label}): {in_l} IN, {out_l} OUT"
+                            )
 
         finally:
             if mic_flag_path and os.path.lexists(mic_flag_path):
