@@ -926,6 +926,7 @@ class SonoBeamTkApp:
         ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=22).pack(side="left", padx=4)
         ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left", padx=10)
         ttk.Button(r_jr2, text="Apri Regia Voce / Mic", command=self._launch_voice_panel).pack(side="left", padx=6)
+        ttk.Button(r_jr2, text="Apri Equalizzatore / DSP", command=self._launch_eq_panel).pack(side="left", padx=6)
 
         # --- TAB 7: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
         tab_ctrl = ttk.Frame(self.notebook)
@@ -1481,6 +1482,24 @@ class SonoBeamTkApp:
             self.voice_panel_proc = subprocess.Popen([sys.executable, voice_script, "--autostart"])
         except OSError as exc:
             messagebox.showerror("Errore Avvio Regia Voce", f"Impossibile avviare SonoBeam_voice.py:\n{exc}")
+
+    def _launch_eq_panel(self):
+        existing = getattr(self, "eq_panel_proc", None)
+        if existing is not None and existing.poll() is None:
+            messagebox.showinfo("Equalizzatore Già Attivo", "Il pannello SonoBeam EQ è già aperto.")
+            return
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        eq_script = os.path.join(script_dir, "SonoBeam_eq.py")
+        if not os.path.exists(eq_script):
+            messagebox.showerror(
+                "Equalizzatore Non Trovato",
+                f"File non trovato:\n{eq_script}\n\nAssicurati che SonoBeam_eq.py sia nella stessa cartella di SonoBeam_gui.py.",
+            )
+            return
+        try:
+            self.eq_panel_proc = subprocess.Popen([sys.executable, eq_script])
+        except OSError as exc:
+            messagebox.showerror("Errore Avvio Equalizzatore", f"Impossibile avviare SonoBeam_eq.py:\n{exc}")
 
     def _build_server_config(self) -> ServerConfig:
         codec = self.var_codec.get().lower()
@@ -2278,6 +2297,21 @@ class SonoBeamTkApp:
             except OSError:
                 pass
         self.voice_panel_proc = None
+
+        eq_proc = getattr(self, "eq_panel_proc", None)
+        if eq_proc is not None and eq_proc.poll() is None:
+            try:
+                eq_proc.terminate()
+                eq_proc.wait(timeout=6.0)
+            except subprocess.TimeoutExpired:
+                eq_proc.kill()
+                try:
+                    eq_proc.wait(timeout=0.5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
+        self.eq_panel_proc = None
 
         if self.jack_server_proc is not None and not is_voice_lock_alive():
             stop_jack_server(self.jack_server_proc)

@@ -40,7 +40,6 @@ VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
 CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
 JACK_PID_PATH = os.path.join(BASE_CONFIG_DIR, ".jackd.pid")
 
-
 @contextmanager
 def config_file_lock():
     """Lock inter-processo per operazioni atomiche read-modify-write sui file di configurazione."""
@@ -756,23 +755,30 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
     mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=_jack_port_sort_key)
 
-    # Se il Bus Voce è attivo, SonoBeam_voice.py è l'unico master del grafo JACK:
-    # evita qualsiasi jack_connect/disconnect concorrente e invalida lo snapshot per il futuro ripristino.
+    # Se il Bus Voce è attivo, delega il cablaggio al modulo dedicato
+    # ed invalida lo snapshot per il futuro ripristino diretto.
     if voice_bus_active:
         cap_links = sum(
-            1 for dst in cap_inputs if any((src, dst) in existing_links for src in voice_bus_ports)
+            1 for dst in cap_inputs if any((src, dst) in existing_links for src in output_ports)
         )
         mon_links = sum(
-            1 for dst in mon_inputs if any((src, dst) in existing_links for src in voice_bus_ports)
+            1 for dst in mon_inputs if any((src, dst) in existing_links for src in output_ports)
         )
         _LAST_JACK_GRAPH_SNAPSHOT = ""
         _LAST_JACK_COUNTS = (cap_links, mon_links)
         return cap_links, mon_links
 
-    matched_all = [p for p in candidate_outputs if src_rx.search(p)]
-    if not matched_all and "system:capture" not in pat_raw.lower():
-        matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
-    matched_sources = _select_primary_jack_client(matched_all)
+    eq_music_outs = sorted(
+        [p for p in candidate_outputs if p.startswith("SonoBeam_EQ_Music_Out:")],
+        key=_jack_port_sort_key,
+    )
+    if eq_music_outs:
+        matched_sources = eq_music_outs
+    else:
+        matched_all = [p for p in candidate_outputs if src_rx.search(p)]
+        if not matched_all and "system:capture" not in pat_raw.lower():
+            matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
+        matched_sources = _select_primary_jack_client(matched_all)
 
     cap_links = 0
     mon_links = 0
