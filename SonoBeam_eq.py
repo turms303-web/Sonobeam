@@ -1634,16 +1634,15 @@ class SonoBeamEQApp:
             if p_proc is not None and p_proc.poll() is None:
                 try:
                     p_proc.terminate()
-                    p_proc.wait(timeout=2.0)
+                    p_proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     p_proc.kill()
                 except OSError:
                     pass
         self.peer_procs.clear()
         if was_running and self.worker_thread is not None:
-            self.worker_thread.join(timeout=3.0)
+            self.worker_thread.join(timeout=2.0)
         self.root.destroy()
-
 
 def main():
     role = "music"

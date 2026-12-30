@@ -30,6 +30,9 @@ typedef int (*JackProcessCallback)(jack_nframes_t nframes, void *arg);
 #define JACK_PORT_IS_OUTPUT  0x2
 #define JACK_DEFAULT_AUDIO_TYPE "32 bit float mono audio"
 
+#include <pthread.h>
+#include <time.h>
+
 typedef jack_client_t *(*fn_client_open)(const char *, int, int *, ...);
 typedef int (*fn_client_close)(jack_client_t *);
 typedef int (*fn_set_process_cb)(jack_client_t *, JackProcessCallback, void *);
@@ -38,8 +41,15 @@ typedef void *(*fn_port_get_buffer)(jack_port_t *, jack_nframes_t);
 typedef int (*fn_activate)(jack_client_t *);
 typedef int (*fn_deactivate)(jack_client_t *);
 typedef jack_nframes_t (*fn_get_sample_rate)(jack_client_t *);
+typedef const char **(*fn_get_ports)(jack_client_t *, const char *, const char *, unsigned long);
+typedef jack_port_t *(*fn_port_by_name)(jack_client_t *, const char *);
+typedef int (*fn_port_flags)(const jack_port_t *);
+typedef const char **(*fn_port_get_all_connections)(const jack_client_t *, const jack_port_t *);
+typedef void (*fn_free)(void *);
+typedef int (*fn_connect)(jack_client_t *, const char *, const char *);
+typedef int (*fn_disconnect)(jack_client_t *, const char *, const char *);
 
-typedef struct {
+typedef struct sb_jack_ctx {
     void *dl_handle;
     fn_client_open p_open;
     fn_client_close p_close;
@@ -66,8 +76,31 @@ typedef struct {
     volatile size_t out_w;
     volatile size_t out_r;
 
+    pthread_mutex_t wake_mtx;
+    pthread_cond_t wake_cond;
+
     volatile int running;
+    struct sb_jack_ctx *next;
 } sb_jack_ctx_t;
+
+static pthread_mutex_t g_ctx_list_mtx = PTHREAD_MUTEX_INITIALIZER;
+static sb_jack_ctx_t *g_ctx_list = NULL;
+static int g_atexit_registered = 0;
+
+static void sb_cleanup_all_atexit(void) {
+    pthread_mutex_lock(&g_ctx_list_mtx);
+    sb_jack_ctx_t *cur = g_ctx_list;
+    while (cur) {
+        cur->running = 0;
+        if (cur->client) {
+            cur->p_deact(cur->client);
+            cur->p_close(cur->client);
+            cur->client = NULL;
+        }
+        cur = cur->next;
+    }
+    pthread_mutex_unlock(&g_ctx_list_mtx);
+}
 
 static int rt_process_cb(jack_nframes_t nframes, void *arg) {
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)arg;
@@ -92,6 +125,10 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
                 }
             }
             ctx->in_w = w;
+            if (pthread_mutex_trylock(&ctx->wake_mtx) == 0) {
+                pthread_cond_signal(&ctx->wake_cond);
+                pthread_mutex_unlock(&ctx->wake_mtx);
+            }
         }
     }
 
@@ -123,6 +160,33 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
     return 0;
 }
 
+#include <stdio.h>
+
+static void sb_register_ctx(sb_jack_ctx_t *ctx) {
+    pthread_mutex_lock(&g_ctx_list_mtx);
+    if (!g_atexit_registered) {
+        atexit(sb_cleanup_all_atexit);
+        g_atexit_registered = 1;
+    }
+    ctx->next = g_ctx_list;
+    g_ctx_list = ctx;
+    pthread_mutex_unlock(&g_ctx_list_mtx);
+}
+
+static void sb_unregister_ctx(sb_jack_ctx_t *ctx) {
+    pthread_mutex_lock(&g_ctx_list_mtx);
+    sb_jack_ctx_t **pp = &g_ctx_list;
+    while (*pp) {
+        if (*pp == ctx) {
+            *pp = ctx->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    ctx->next = NULL;
+    pthread_mutex_unlock(&g_ctx_list_mtx);
+}
+
 void *sb_jack_create(const char *lib_path, const char *client_name,
                      const char **in_names, int n_in,
                      const char **out_names, int n_out,
@@ -134,6 +198,8 @@ void *sb_jack_create(const char *lib_path, const char *client_name,
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)calloc(1, sizeof(sb_jack_ctx_t));
     if (!ctx) { dlclose(dl); return NULL; }
     ctx->dl_handle = dl;
+    pthread_mutex_init(&ctx->wake_mtx, NULL);
+    pthread_cond_init(&ctx->wake_cond, NULL);
 
     ctx->p_open  = (fn_client_open)dlsym(dl, "jack_client_open");
     ctx->p_close = (fn_client_close)dlsym(dl, "jack_client_close");
@@ -145,12 +211,18 @@ void *sb_jack_create(const char *lib_path, const char *client_name,
     ctx->p_sr    = (fn_get_sample_rate)dlsym(dl, "jack_get_sample_rate");
 
     if (!ctx->p_open || !ctx->p_close || !ctx->p_set_cb || !ctx->p_reg || !ctx->p_buf || !ctx->p_act || !ctx->p_deact || !ctx->p_sr) {
+        pthread_cond_destroy(&ctx->wake_cond);
+        pthread_mutex_destroy(&ctx->wake_mtx);
         dlclose(dl); free(ctx); return NULL;
     }
 
     int status = 0;
     ctx->client = ctx->p_open(client_name, JACK_NO_START_SERVER, &status);
-    if (!ctx->client) { dlclose(dl); free(ctx); return NULL; }
+    if (!ctx->client) {
+        pthread_cond_destroy(&ctx->wake_cond);
+        pthread_mutex_destroy(&ctx->wake_mtx);
+        dlclose(dl); free(ctx); return NULL;
+    }
 
     int sr = (int)ctx->p_sr(ctx->client);
     if (out_sr) *out_sr = sr;
@@ -176,27 +248,49 @@ void *sb_jack_create(const char *lib_path, const char *client_name,
     }
 
     ctx->running = 1;
+    sb_register_ctx(ctx);
     ctx->p_set_cb(ctx->client, rt_process_cb, ctx);
     if (ctx->p_act(ctx->client) != 0) goto fail;
     return ctx;
 
 fail:
     ctx->running = 0;
+    sb_unregister_ctx(ctx);
     ctx->p_close(ctx->client);
     free(ctx->in_ring);
     free(ctx->out_ring);
+    pthread_cond_destroy(&ctx->wake_cond);
+    pthread_mutex_destroy(&ctx->wake_mtx);
     dlclose(dl);
     free(ctx);
     return NULL;
 }
 
-size_t sb_jack_read(void *ptr, float *dst, size_t max_floats) {
+size_t sb_jack_read_wait(void *ptr, float *dst, size_t max_floats, int timeout_ms) {
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)ptr;
     if (!ctx || !ctx->running || !ctx->in_ring || max_floats == 0) return 0;
     size_t cap = ctx->in_cap;
     size_t w = ctx->in_w;
     size_t r = ctx->in_r;
     size_t avail = (w >= r) ? (w - r) : (cap - r + w);
+    if (avail == 0 && timeout_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (long)timeout_ms * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += ts.tv_nsec / 1000000000L;
+            ts.tv_nsec %= 1000000000L;
+        }
+        pthread_mutex_lock(&ctx->wake_mtx);
+        if (ctx->running && ctx->in_w == ctx->in_r) {
+            pthread_cond_timedwait(&ctx->wake_cond, &ctx->wake_mtx, &ts);
+        }
+        pthread_mutex_unlock(&ctx->wake_mtx);
+        if (!ctx->running) return 0;
+        w = ctx->in_w;
+        r = ctx->in_r;
+        avail = (w >= r) ? (w - r) : (cap - r + w);
+    }
     if (avail == 0) return 0;
     size_t to_read = (avail < max_floats) ? avail : max_floats;
     for (size_t i = 0; i < to_read; i++) {
@@ -224,21 +318,92 @@ size_t sb_jack_write(void *ptr, const float *src, size_t count_floats) {
     return to_write;
 }
 
-void sb_jack_destroy(void *ptr) {
+void sb_jack_stop_client(void *ptr) {
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)ptr;
     if (!ctx) return;
     ctx->running = 0;
+    pthread_mutex_lock(&ctx->wake_mtx);
+    pthread_cond_broadcast(&ctx->wake_cond);
+    pthread_mutex_unlock(&ctx->wake_mtx);
+    sb_unregister_ctx(ctx);
     if (ctx->client) {
         ctx->p_deact(ctx->client);
         ctx->p_close(ctx->client);
         ctx->client = NULL;
     }
+}
+
+void sb_jack_destroy(void *ptr) {
+    sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)ptr;
+    if (!ctx) return;
+    sb_jack_stop_client(ctx);
     free(ctx->in_ring);
     free(ctx->out_ring);
+    pthread_cond_destroy(&ctx->wake_cond);
+    pthread_mutex_destroy(&ctx->wake_mtx);
     if (ctx->dl_handle) dlclose(ctx->dl_handle);
     free(ctx);
 }
+
+int sb_jack_query_graph(const char *lib_path, const char *probe_name,
+                        char *out_buf, size_t out_buf_sz, int *out_sr) {
+    if (!out_buf || out_buf_sz == 0) return -1;
+    out_buf[0] = '\0';
+    void *dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) return -1;
+
+    fn_client_open p_open = (fn_client_open)dlsym(dl, "jack_client_open");
+    fn_client_close p_close = (fn_client_close)dlsym(dl, "jack_client_close");
+    fn_get_sample_rate p_sr = (fn_get_sample_rate)dlsym(dl, "jack_get_sample_rate");
+    fn_get_ports p_ports = (fn_get_ports)dlsym(dl, "jack_get_ports");
+    fn_port_by_name p_by_name = (fn_port_by_name)dlsym(dl, "jack_port_by_name");
+    fn_port_flags p_flags = (fn_port_flags)dlsym(dl, "jack_port_flags");
+    fn_port_get_all_connections p_conns = (fn_port_get_all_connections)dlsym(dl, "jack_port_get_all_connections");
+    fn_free p_free = (fn_free)dlsym(dl, "jack_free");
+
+    if (!p_open || !p_close || !p_sr || !p_ports || !p_by_name || !p_flags || !p_conns) {
+        dlclose(dl);
+        return -1;
+    }
+
+    int status = 0;
+    jack_client_t *cli = p_open(probe_name, JACK_NO_START_SERVER, &status);
+    if (!cli) {
+        dlclose(dl);
+        return -1;
+    }
+
+    if (out_sr) *out_sr = (int)p_sr(cli);
+    const char **ports = p_ports(cli, NULL, JACK_DEFAULT_AUDIO_TYPE, 0);
+    size_t pos = 0;
+    if (ports) {
+        for (size_t i = 0; ports[i] != NULL && pos + 64 < out_buf_sz; i++) {
+            jack_port_t *jp = p_by_name(cli, ports[i]);
+            if (!jp) continue;
+            int fl = p_flags(jp);
+            char dir = (fl & JACK_PORT_IS_OUTPUT) ? 'O' : ((fl & JACK_PORT_IS_INPUT) ? 'I' : '?');
+            int n = snprintf(out_buf + pos, out_buf_sz - pos, "P\t%c\t%s\n", dir, ports[i]);
+            if (n > 0) pos += (size_t)n;
+            if (dir == 'O') {
+                const char **cs = p_conns(cli, jp);
+                if (cs) {
+                    for (size_t j = 0; cs[j] != NULL && pos + 64 < out_buf_sz; j++) {
+                        int m = snprintf(out_buf + pos, out_buf_sz - pos, "L\t%s\t%s\n", ports[i], cs[j]);
+                        if (m > 0) pos += (size_t)m;
+                    }
+                    if (p_free) p_free((void *)cs);
+                }
+            }
+        }
+        if (p_free) p_free((void *)ports);
+    }
+
+    p_close(cli);
+    dlclose(dl);
+    return 0;
+}
 """
+
 _HELPER_LIB: Optional[ctypes.CDLL] = None
 _HELPER_LOCK = threading.Lock()
 
@@ -287,10 +452,10 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
             try:
                 with open(c_path, "w", encoding="utf-8") as fp:
                     fp.write(_C_HELPER_SRC)
-                cmd = [cc, "-O2", "-shared", "-fPIC", c_path, "-o", tmp_so, "-ldl"]
+                cmd = [cc, "-O2", "-shared", "-fPIC", "-pthread", c_path, "-o", tmp_so, "-ldl"]
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
                 if res.returncode != 0:
-                    cmd_no_dl = [cc, "-O2", "-shared", "-fPIC", c_path, "-o", tmp_so]
+                    cmd_no_dl = [cc, "-O2", "-shared", "-fPIC", "-pthread", c_path, "-o", tmp_so]
                     res = subprocess.run(cmd_no_dl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
                 if res.returncode == 0 and os.path.exists(tmp_so):
                     os.replace(tmp_so, so_path)
@@ -314,12 +479,20 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                 ctypes.POINTER(ctypes.c_int),
             ]
             lib.sb_jack_create.restype = ctypes.c_void_p
-            lib.sb_jack_read.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
-            lib.sb_jack_read.restype = ctypes.c_size_t
+            lib.sb_jack_read_wait.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_int]
+            lib.sb_jack_read_wait.restype = ctypes.c_size_t
             lib.sb_jack_write.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
             lib.sb_jack_write.restype = ctypes.c_size_t
+            lib.sb_jack_stop_client.argtypes = [ctypes.c_void_p]
+            lib.sb_jack_stop_client.restype = None
             lib.sb_jack_destroy.argtypes = [ctypes.c_void_p]
             lib.sb_jack_destroy.restype = None
+            lib.sb_jack_query_graph.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p,
+                ctypes.c_char_p, ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.sb_jack_query_graph.restype = ctypes.c_int
             _HELPER_LIB = lib
             return lib
         except OSError:
@@ -329,6 +502,39 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
 def is_native_libjack_available() -> bool:
     return (_find_libjack_path() is not None) and (_get_c_helper() is not None)
 
+
+def query_native_jack_graph():
+    """Legge porte, connessioni e sample rate JACK direttamente in C senza lanciare sottoprocessi."""
+    lib_path = _find_libjack_path()
+    helper = _get_c_helper()
+    if not lib_path or helper is None:
+        return None
+    buf = ctypes.create_string_buffer(65536)
+    sr_out = ctypes.c_int(0)
+    rc = int(helper.sb_jack_query_graph(
+        lib_path.encode("utf-8"),
+        f"SonoBeam_Probe_{os.getpid()}".encode("utf-8"),
+        buf,
+        len(buf),
+        ctypes.byref(sr_out),
+    ))
+    if rc != 0:
+        return None
+    raw = buf.value.decode("utf-8", errors="ignore")
+    out_ports: List[str] = []
+    in_ports: List[str] = []
+    links = set()
+    for line in raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0] == "P":
+            if parts[1] == "O":
+                out_ports.append(parts[2])
+            elif parts[1] == "I":
+                in_ports.append(parts[2])
+        elif len(parts) == 3 and parts[0] == "L":
+            links.add((parts[1], parts[2]))
+            links.add((parts[2], parts[1]))
+    return raw, out_ports, in_ports, links, int(sr_out.value)
 
 def _open_c_ctx(client_name: str, in_names: List[str], out_names: List[str]) -> Tuple[ctypes.CDLL, int, int]:
     lib_path = _find_libjack_path()
@@ -372,15 +578,15 @@ class JackCaptureFeeder:
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
         while not self._closed and self._ctx and self.target_stdin is not None:
-            got = int(self._helper.sb_jack_read(ctypes.c_void_p(self._ctx), buf, max_floats))
+            got = int(self._helper.sb_jack_read_wait(ctypes.c_void_p(self._ctx), buf, max_floats, 40))
+            if self._closed:
+                break
             if got > 0:
                 try:
                     os.write(self.target_stdin.fileno(), ctypes.string_at(buf, got * 4))
                 except (OSError, ValueError):
                     self._closed = True
                     break
-            else:
-                time.sleep(0.004)
 
     def close(self) -> None:
         with self._lock:
@@ -389,15 +595,19 @@ class JackCaptureFeeder:
             self._closed = True
             ctx = self._ctx
             self._ctx = 0
-        if self._pump_thread.is_alive() and threading.current_thread() is not self._pump_thread:
-            self._pump_thread.join(timeout=0.5)
+        # 1. Disattiva subito client JACK e chiude la pipe per sbloccare istantaneamente os.write()
         if ctx:
-            self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
+            self._helper.sb_jack_stop_client(ctypes.c_void_p(ctx))
         if self.target_stdin is not None:
             try:
                 self.target_stdin.close()
             except (OSError, ValueError):
                 pass
+        # 2. Attende uscita pulita del thread prima di liberare i ring buffer
+        if self._pump_thread.is_alive() and threading.current_thread() is not self._pump_thread:
+            self._pump_thread.join(timeout=1.0)
+        if ctx:
+            self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
 
 
 class JackDuplexBridge:
@@ -435,14 +645,14 @@ class JackDuplexBridge:
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
         while not self._closed and self._ctx and self.proc.stdin is not None:
-            got = int(self._helper.sb_jack_read(ctypes.c_void_p(self._ctx), buf, max_floats))
+            got = int(self._helper.sb_jack_read_wait(ctypes.c_void_p(self._ctx), buf, max_floats, 40))
+            if self._closed:
+                break
             if got > 0:
                 try:
                     os.write(self.proc.stdin.fileno(), ctypes.string_at(buf, got * 4))
                 except (OSError, ValueError):
                     break
-            else:
-                time.sleep(0.004)
 
     def _out_loop(self) -> None:
         pending = bytearray()
@@ -460,7 +670,9 @@ class JackDuplexBridge:
                     if written > 0:
                         del pending[: written * 4]
             except (BlockingIOError, OSError, ValueError):
-                time.sleep(0.004)
+                if self._closed:
+                    break
+                time.sleep(0.008)
 
     def close(self) -> None:
         with self._lock:
@@ -469,13 +681,19 @@ class JackDuplexBridge:
             self._closed = True
             ctx = self._ctx
             self._ctx = 0
+        # 1. Disattiva subito client JACK e chiude stdin/stdout per sbloccare os.write/os.read
+        if ctx:
+            self._helper.sb_jack_stop_client(ctypes.c_void_p(ctx))
+        for pipe_obj in (self.proc.stdin, self.proc.stdout):
+            if pipe_obj is not None:
+                try:
+                    pipe_obj.close()
+                except (OSError, ValueError):
+                    pass
+        # 2. Attende uscita pulita dei thread prima di liberare memoria
         for th in (self._in_thread, self._out_thread):
             if th.is_alive() and threading.current_thread() is not th:
-                th.join(timeout=0.5)
+                th.join(timeout=1.0)
         if ctx:
             self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
-        if self.proc.stdin is not None:
-            try:
-                self.proc.stdin.close()
-            except (OSError, ValueError):
-                pass
+

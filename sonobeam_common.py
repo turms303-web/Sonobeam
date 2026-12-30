@@ -128,7 +128,18 @@ def find_ffmpeg_bin() -> Optional[str]:
     return _FFMPEG_BIN_CACHE
 
 
+def _query_c_jack_snapshot():
+    try:
+        from sonobeam_jack import query_native_jack_graph
+        return query_native_jack_graph()
+    except Exception:
+        return None
+
+
 def is_jack_running() -> bool:
+    c_snap = _query_c_jack_snapshot()
+    if c_snap is not None:
+        return True
     lsp_bin = shutil.which("jack_lsp")
     if lsp_bin:
         try:
@@ -146,6 +157,11 @@ def is_jack_running() -> bool:
 
 
 def get_jack_sample_rate() -> Optional[int]:
+    c_snap = _query_c_jack_snapshot()
+    if c_snap is not None:
+        sr = int(c_snap[4])
+        if 8000 <= sr <= 192000:
+            return sr
     sr_bin = shutil.which("jack_samplerate")
     if sr_bin:
         try:
@@ -183,9 +199,14 @@ def jack_port_sort_key(port_name: str) -> Tuple[int, str]:
 
 def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str, str]]]]:
     """
-    Interroga jack_lsp -c -p (oppure il backend nativo PipeWire pw-link) e restituisce:
-    (raw_stdout, output_ports, input_ports, bidirectional_links).
+    Interroga direttamente libjack in C (zero sottoprocessi) e solo in fallback usa
+    pw-link o jack_lsp -c -p. Restituisce (raw_stdout, output_ports, input_ports, bidirectional_links).
     """
+    c_snap = _query_c_jack_snapshot()
+    if c_snap is not None:
+        raw_c, out_c, in_c, links_c, _ = c_snap
+        return raw_c, out_c, in_c, links_c
+
     native_graph = HAL.read_native_jack_graph()
     if native_graph is not None:
         return native_graph
@@ -228,3 +249,4 @@ def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str
                 links.add((st, cur))
 
     return res.stdout, out_ports, in_ports, links
+

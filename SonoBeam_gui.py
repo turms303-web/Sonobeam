@@ -316,6 +316,7 @@ class SonoBeamTkApp:
         self.var_user = tk.StringVar(value="source")
         self.var_pass = tk.StringVar(value="hackme")
         self.var_srv_name = tk.StringVar(value="SonoBeam Live Radio")
+        self.var_srv_desc = tk.StringVar(value="SonoBeam Broadcast Stream")
         self.var_srv_genre = tk.StringVar(value="Live")
         self.var_srv_url = tk.StringVar(value="https://github.com")
 
@@ -463,7 +464,7 @@ class SonoBeamTkApp:
         ttk.Entry(r0, textvariable=self.var_dev, width=14).pack(side="left")
 
         r1 = ttk.Frame(srv_frame)
-        r1.pack(fill="x", padx=8, pady=(2, 6))
+        r1.pack(fill="x", padx=8, pady=2)
         ttk.Label(r1, text="Utente:", width=11).pack(side="left")
         ttk.Entry(r1, textvariable=self.var_user, width=11).pack(side="left", padx=(0, 8))
         ttk.Label(r1, text="Password:", width=9).pack(side="left")
@@ -474,6 +475,11 @@ class SonoBeamTkApp:
         ttk.Entry(r1, textvariable=self.var_srv_genre, width=10).pack(side="left", padx=(0, 8))
         ttk.Label(r1, text="URL / OS:", width=8).pack(side="left")
         ttk.Entry(r1, textvariable=self.var_srv_url, width=18).pack(side="left")
+
+        r2 = ttk.Frame(srv_frame)
+        r2.pack(fill="x", padx=8, pady=(2, 6))
+        ttk.Label(r2, text="Descrizione:", width=11).pack(side="left")
+        ttk.Entry(r2, textvariable=self.var_srv_desc, width=96).pack(side="left", fill="x", expand=True)
 
         # --- TAB 2: CODEC IMPILATI IN ORDINE GERARCHICO ---
         tab_codecs = ttk.Frame(self.notebook)
@@ -1601,6 +1607,7 @@ class SonoBeamTkApp:
             shoutcast_use_vbr=use_vbr,
         )
         srv_name = self.var_srv_name.get().replace("\r", "").replace("\n", "").strip() or "NetBSD Strawberry Radio"
+        srv_desc = self.var_srv_desc.get().replace("\r", "").replace("\n", "").strip() or "SonoBeam Broadcast Stream"
         srv_genre = self.var_srv_genre.get().replace("\r", "").replace("\n", "").strip() or "Live"
         srv_url = self.var_srv_url.get().replace("\r", "").replace("\n", "").strip() or "https://netbsd.org"
         raw_mount = self.var_mount.get().strip() or "/live.opus"
@@ -1610,6 +1617,7 @@ class SonoBeamTkApp:
 
         return ServerConfig(
             name=srv_name,
+            description=srv_desc,
             genre=srv_genre,
             url=srv_url,
             proto=self.var_proto.get(),
@@ -1766,6 +1774,7 @@ class SonoBeamTkApp:
         self.var_user.set(srv.user)
         self.var_pass.set(srv.password)
         self.var_srv_name.set(srv.name)
+        self.var_srv_desc.set(getattr(srv, "description", "SonoBeam Broadcast Stream"))
         self.var_srv_genre.set(srv.genre)
         self.var_srv_url.set(srv.url or "https://netbsd.org")
 
@@ -1891,9 +1900,21 @@ class SonoBeamTkApp:
                 )
                 return
 
-            if self.worker_thread and self.worker_thread.is_alive():
+            prev_thread = self.worker_thread
+            if prev_thread is not None and prev_thread.is_alive():
+                self.stop_event.set()
+                with self.state_lock:
+                    old_sender = self.active_sender
+                    old_enc = self.active_enc_proc
+                if old_sender is not None:
+                    old_sender.close()
+                if old_enc is not None:
+                    stop_encoder_process(old_enc, timeout=0.5)
+                with self.state_lock:
+                    self.status_text = "Chiusura sessione precedente..."
+                self.root.after(150, self.toggle_stream)
+                return
 
-                self.worker_thread.join(timeout=2.5)
             self.stop_event = threading.Event()
             ev = self.stop_event
             self.streaming = True
@@ -1902,6 +1923,13 @@ class SonoBeamTkApp:
             self.worker_thread.start()
         else:
             self.stop_event.set()
+            with self.state_lock:
+                cur_sender = self.active_sender
+                cur_enc = self.active_enc_proc
+            if cur_sender is not None:
+                cur_sender.close()
+            if cur_enc is not None:
+                stop_encoder_process(cur_enc, timeout=0.5)
             self.streaming = False
             self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700")
 
@@ -1976,13 +2004,7 @@ class SonoBeamTkApp:
                         source_ready = HAL.is_device_available(cfg.audio_dev)
 
                     if source_ready:
-                        try:
-                            enc_proc.terminate()
-                            enc_proc.wait(timeout=1.5)
-                        except subprocess.TimeoutExpired:
-                            enc_proc.kill()
-                        except OSError:
-                            pass
+                        stop_encoder_process(enc_proc)
                         enc_proc = None
                         with self.state_lock:
                             self.active_enc_proc = None
@@ -2206,28 +2228,9 @@ class SonoBeamTkApp:
                         )
 
         finally:
-
             if enc_proc:
-                feeder = getattr(enc_proc, "_jack_feeder", None)
-                if feeder is not None:
-                    try:
-                        feeder.close()
-                    except Exception:
-                        pass
-                    setattr(enc_proc, "_jack_feeder", None)
-                try:
-                    enc_proc.terminate()
-                    tail_data, _ = enc_proc.communicate(timeout=2)
-                    if tail_data:
-                        sender.send_buffered(tail_data)
-                        if rec_fp:
-                            rec_fp.write(tail_data)
-                except subprocess.TimeoutExpired:
-
-                    enc_proc.kill()
-                except OSError:
-                    pass
-
+                stop_encoder_process(enc_proc)
+                enc_proc = None
 
             if rec_fp:
                 try:
@@ -2334,20 +2337,15 @@ class SonoBeamTkApp:
             enc = self.active_enc_proc
         if sender is not None:
             sender.close()
-        if enc is not None and enc.poll() is None:
-            try:
-                enc.terminate()
-            except OSError:
-                pass
+        if enc is not None:
+            stop_encoder_process(enc, timeout=1.0)
         if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.5)
+            self.worker_thread.join(timeout=1.5)
         with self.state_lock:
             enc_left = self.active_enc_proc
-        if enc_left is not None and enc_left.poll() is None:
-            try:
-                enc_left.kill()
-            except OSError:
-                pass
+        if enc_left is not None:
+            stop_encoder_process(enc_left, timeout=0.5)
+
         voice_proc = getattr(self, "voice_panel_proc", None)
         if voice_proc is not None and voice_proc.poll() is None:
             try:

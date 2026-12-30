@@ -1201,16 +1201,21 @@ class SonoBeamVoiceApp:
         self.stop_event.set()
         with self.state_lock:
             p = self.active_proc
-        if p is not None and p.poll() is None:
-            try:
-                p.terminate()
-                p.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-            except OSError:
-                pass
+        if p is not None:
+            bridge = getattr(p, "_jack_bridge", None)
+            if bridge is not None:
+                bridge.close()
+                setattr(p, "_jack_bridge", None)
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                except OSError:
+                    pass
         if was_running and self.worker_thread is not None:
-            self.worker_thread.join(timeout=4.0)
+            self.worker_thread.join(timeout=3.0)
         try:
             if os.path.lexists(VOICE_LOCK_PATH):
                 os.remove(VOICE_LOCK_PATH)

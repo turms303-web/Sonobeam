@@ -393,28 +393,36 @@ class LinuxHAL(BaseAudioHAL):
             return None
         try:
             res_o = subprocess.run([pw_link, "-o"], capture_output=True, text=True, timeout=1.5, check=False)
-            res_i = subprocess.run([pw_link, "-i"], capture_output=True, text=True, timeout=1.5, check=False)
-            res_l = subprocess.run([pw_link, "-l"], capture_output=True, text=True, timeout=1.5, check=False)
-            if res_o.returncode != 0 or res_i.returncode != 0:
+            if res_o.returncode != 0:
+                return None
+            res_il = subprocess.run([pw_link, "-il"], capture_output=True, text=True, timeout=1.5, check=False)
+            if res_il.returncode != 0:
                 return None
         except (OSError, subprocess.SubprocessError):
             return None
 
         out_ports = [ln.strip() for ln in res_o.stdout.splitlines() if ln.strip() and "midi" not in ln.lower()]
-        in_ports = [ln.strip() for ln in res_i.stdout.splitlines() if ln.strip() and "midi" not in ln.lower()]
+        in_ports: List[str] = []
         links = set()
-        cur_src = None
-        for raw in res_l.stdout.splitlines():
+        cur_port = None
+        for raw in res_il.stdout.splitlines():
             if not raw.startswith((" ", "\t")):
-                cur_src = raw.strip()
-            elif cur_src:
+                cur_port = raw.strip()
+                if cur_port and "midi" not in cur_port.lower():
+                    in_ports.append(cur_port)
+            elif cur_port:
                 st = raw.strip()
-                if st.startswith("|->"):
+                if st.startswith("|<-"):
+                    src = st[3:].strip()
+                    if src:
+                        links.add((src, cur_port))
+                        links.add((cur_port, src))
+                elif st.startswith("|->"):
                     dst = st[3:].strip()
                     if dst:
-                        links.add((cur_src, dst))
-                        links.add((dst, cur_src))
-        raw_sig = "\n".join(out_ports) + "\n" + "\n".join(in_ports) + "\n" + res_l.stdout
+                        links.add((cur_port, dst))
+                        links.add((dst, cur_port))
+        raw_sig = "\n".join(out_ports) + "\n" + "\n".join(in_ports) + "\n" + res_il.stdout
         return raw_sig, out_ports, in_ports, links
 
     def get_native_jack_sample_rate(self):

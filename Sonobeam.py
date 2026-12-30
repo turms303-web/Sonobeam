@@ -99,6 +99,7 @@ class ProtocolQualityConfig:
 @dataclass
 class ServerConfig:
     name: str = "SonoBeam Live Radio"
+    description: str = "SonoBeam Broadcast Stream"
     genre: str = "Live"
     url: str = "https://github.com"
     proto: str = "icecast"  # "icecast" | "shoutcast"
@@ -978,6 +979,8 @@ class BroadcastSender:
         self._backoff_sec: float = 1.0
         self._next_retry_at: float = 0.0
         self._ever_connected: bool = False
+        self._closed: bool = False
+        self._connecting_sock: Optional[socket.socket] = None
         self.needs_encoder_restart: bool = False
         self.last_conn_error: str = ""
 
@@ -1009,22 +1012,64 @@ class BroadcastSender:
         return self.srv.quality.icecast_bitrate_kbps if proto == "icecast" else self.srv.quality.shoutcast_bitrate_kbps
 
     def _open_socket(self) -> Optional[socket.socket]:
-        s = socket.create_connection((self.srv.host, self.srv.port), timeout=4.0)
-        s.settimeout(4.0)
-        try:
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        except OSError:
-            pass
-        return s
+        if self._closed:
+            return None
+        infos = socket.getaddrinfo(self.srv.host, self.srv.port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        last_err: Optional[OSError] = None
+        for af, socktype, proto, _canonname, sa in infos:
+            if self._closed:
+                return None
+            s: Optional[socket.socket] = None
+            try:
+                s = socket.socket(af, socktype, proto)
+                s.setblocking(False)
+                self._connecting_sock = s
+                err = s.connect_ex(sa)
+                if err != 0:
+                    deadline = time.monotonic() + 2.0
+                    while not self._closed:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("Timeout connessione server")
+                        _, wlist, _ = select.select([], [s], [], min(0.15, rem))
+                        if wlist:
+                            so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            if so_err != 0:
+                                raise OSError(so_err, os.strerror(so_err))
+                            break
+                if self._closed:
+                    s.close()
+                    return None
+                s.setblocking(True)
+                s.settimeout(2.0)
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                except OSError:
+                    pass
+                return s
+            except OSError as exc:
+                last_err = exc
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            finally:
+                self._connecting_sock = None
+        if last_err is not None:
+            raise last_err
+        return None
 
     def is_connected(self) -> bool:
         with self._lock:
-            return self.sock is not None
+            return self.sock is not None and not self._closed
 
     def ensure_connected(self, force: bool = False) -> bool:
         """Connette o riconnette rispettando il backoff progressivo."""
         with self._lock:
+            if self._closed:
+                return False
             if self.sock is not None:
                 return True
             now = time.monotonic()
@@ -1074,6 +1119,7 @@ class BroadcastSender:
                     f"Content-Type: {ctype}\r\n"
                     f"User-Agent: Sonobeam/1.0.0 (NetBSD 11.1)\r\n"
                     f"ice-name: {self.srv.name}\r\n"
+                    f"ice-description: {self.srv.description}\r\n"
                     f"ice-genre: {self.srv.genre}\r\n"
                     f"ice-url: {self.srv.url}\r\n"
                     f"ice-public: {pub_flag}\r\n"
@@ -1286,6 +1332,13 @@ class BroadcastSender:
         return ok
 
     def close(self):
+        self._closed = True
+        conn_ref = self._connecting_sock
+        if conn_ref is not None:
+            try:
+                conn_ref.close()
+            except OSError:
+                pass
         with self._lock:
             sock_ref = self.sock
             self.sock = None
@@ -1312,7 +1365,6 @@ class BroadcastSender:
             except OSError:
                 pass
             self.sock = None
-
 
 def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
     """
@@ -1550,6 +1602,7 @@ def main():
     parser.add_argument("--user", default=None)
     parser.add_argument("--pass", dest="password", default=None)
     parser.add_argument("--name", default=None)
+    parser.add_argument("--description", default=None)
     parser.add_argument("--genre", default=None)
     parser.add_argument("--url", default=None)
     parser.add_argument("--backend", default=None, choices=["netbsd", "jack"])
@@ -1592,11 +1645,12 @@ def main():
         srv.password = args.password
     if args.name is not None:
         srv.name = args.name.replace("\r", "").replace("\n", "").strip() or srv.name
+    if args.description is not None:
+        srv.description = args.description.replace("\r", "").replace("\n", "").strip() or srv.description
     if args.genre is not None:
         srv.genre = args.genre.replace("\r", "").replace("\n", "").strip() or srv.genre
     if args.url is not None:
         srv.url = args.url.strip() or srv.url
-
     if args.backend is not None:
         cfg.capture_backend = args.backend
     if args.jack_client is not None:
@@ -1737,13 +1791,7 @@ def main():
                     source_ready = HAL.is_device_available(cfg.audio_dev)
 
                 if source_ready:
-                    try:
-                        enc_proc.terminate()
-                        enc_proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        enc_proc.kill()
-                    except OSError:
-                        pass
+                    stop_encoder_process(enc_proc)
                     enc_proc = None
                     stderr_buf = ""
                     next_enc_retry = 0.0
@@ -1801,13 +1849,7 @@ def main():
 
             if sender.consume_encoder_restart():
                 if enc_proc is not None:
-                    try:
-                        enc_proc.terminate()
-                        enc_proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        enc_proc.kill()
-                    except OSError:
-                        pass
+                    stop_encoder_process(enc_proc)
                     enc_proc = None
                 stderr_buf = ""
                 next_enc_retry = 0.0
@@ -1933,19 +1975,8 @@ def main():
                 sys.stdout.flush()
     finally:
         if enc_proc:
-            try:
-                enc_proc.terminate()
-                tail_data, _ = enc_proc.communicate(timeout=2)
-                if tail_data:
-                    sender.send_buffered(tail_data)
-                    if rec_fp:
-                        rec_fp.write(tail_data)
-            except subprocess.TimeoutExpired:
-
-                enc_proc.kill()
-            except OSError:
-                pass
-
+            stop_encoder_process(enc_proc)
+            enc_proc = None
 
         if rec_fp:
             try:
