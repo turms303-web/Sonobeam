@@ -202,8 +202,8 @@ def resolve_raw_player_ports(
     source_pattern: str,
     excluded_prefixes: Tuple[str, ...],
 ) -> Tuple[List[str], List[str]]:
-    """Individua esclusivamente le porte del player esterno (es. Strawberry) escludendo Hub, bus interni e hardware."""
-    pat_raw = (source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
+    """Individua esclusivamente le porte del player esterno escludendo Hub, bus interni e hardware."""
+    pat_raw = (source_pattern or "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink").strip()
     allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
 
     clock_monitors = sorted(

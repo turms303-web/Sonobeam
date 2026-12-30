@@ -11,7 +11,7 @@
 * **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: elaborazione DSP interna a **64-bit float (`dblp`)** con grafico logaritmico in tempo reale, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** (con solo Mid/Side) e **3 sessioni separate e auto-collegate** per **Musica**, **Mic 1** e **Mic 2**.
 * **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: modulo separato "clicca e vai" per dirette e podcast con **2 microfoni USB indipendenti** (Conduttore + Ospite), compensazione anti-drift asincrona (`aresample=async=1`), uscita monitor dedicata senza ritorno voce (`SonoBeam_VoiceBus_Mon` / `No Voce Mon`) e attenuazione automatica della musica (`sidechaincompress` pilotato da filtro passa-alto `highpass=f=85:poles=2` anti-pop sul solo ramo sidechain) che si inserisce in serie via JACK senza interrompere lo stream.
 * **Backend nativo kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`)** con controllo diretto tramite `audioctl`.
-* **Gerarchia qualitativa codec** (`Opus -> Ogg Vorbis -> AAC -> MP3 -> FLAC -> WAV`), preset TX adattivi con LED di attivazione, resampler polifase `libsoxr`, dithering e sincronizzazione metadati in tempo reale con **Strawberry** (D-Bus MPRIS + ICY).
+* **Gerarchia qualitativa codec** (`Opus -> Ogg Vorbis -> AAC -> MP3 -> FLAC -> WAV`), preset TX adattivi con LED di attivazione, resampler polifase `libsoxr`, dithering e sincronizzazione metadati in tempo reale da **qualsiasi player o browser compatibile D-Bus MPRIS** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, browser web + ICY).
 
 ---
 
@@ -39,8 +39,8 @@
 ### Dipendenze comuni
 * **Python 3.10+** con modulo `tkinter`
 * **`ffmpeg`** (`ffmpeg6` / `ffmpeg`) compilato con `libopus`, `libvorbis`, `libmp3lame`, `aac`, `libsoxr`, `sidechaincompress`, `ebur128` e demuxer/muxer `-f jack`
-* **`dbus`** (per l'acquisizione automatica dei titoli da Strawberry via MPRIS)
-* **Strumenti JACK** (`jack_lsp`, `jack_connect`, `jack_disconnect`, `jack_samplerate`) e plugin GStreamer JACK per Strawberry
+* **`dbus`** (per l'acquisizione automatica dei titoli da qualsiasi player o browser attivo via D-Bus MPRIS)
+* **Strumenti JACK** (`jack_lsp`, `jack_connect`, `jack_disconnect`, `jack_samplerate`) e plugin GStreamer JACK per i player basati su GStreamer (Strawberry, Rhythmbox, Clementine, Elisa, ecc.)
 
 ### 1. NetBSD 11.1 (`audio(4)` / `pad(4)` / `jackd -d sun`)
 ```sh
@@ -53,7 +53,7 @@ Su **Kubuntu** (22.10 / 24.04 / 26.04 LTS), PipeWire e la libreria client `libja
 sudo apt update
 sudo apt install ffmpeg gcc python3-tk dbus-x11 alsa-utils
 ```
-Avviando normalmente `python3 SonoBeam_gui.py`, su Kubuntu è attivo di default il backend **`PipeWire / JACK Nativo [32-bit Float f32le]`** nella scheda *JACK & Ascolto Locale*: il patchbay persistente **`SonoBeam_Hub`** aggancia automaticamente **Strawberry** (anche se lasciato sull'uscita predefinita di sistema), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
+Avviando normalmente `python3 SonoBeam_gui.py`, su Kubuntu è attivo di default il backend **`PipeWire / JACK Nativo [32-bit Float f32le]`** nella scheda *JACK & Ascolto Locale*: il patchbay persistente **`SonoBeam_Hub`** aggancia automaticamente **qualsiasi player audio o browser attivo** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave, anche se lasciati sull'uscita predefinita di sistema, dando precedenza automatica a Strawberry solo se sono aperti più player contemporaneamente), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
 
 ### 3. FreeBSD (`OSS /dev/dsp` / `jackd -d oss`)
 ```sh
@@ -98,8 +98,8 @@ cd /dev && sh MAKEDEV pad
 * Se `jackd` termina immediatamente all'avvio dalla GUI con driver **`sun`**, assicurati che nessun altro programma (es. Firefox o player audio) stia bloccando `/dev/audio` in modalità esclusiva, oppure imposta un `Period` più ampio (`1024` o `2048`).
 * Se l'utente non ha privilegi per lo scheduling real-time (`-R`), deseleziona la casella **Real-Time (-R)** nella scheda **JACK & Ascolto Locale** prima di premere **Avvia Server JACK** (oppure avvia manualmente `jackd -d sun -d /dev/audio -r 48000 -p 1024 -n 2`: SonoBeam rileverà automaticamente l'istanza attiva).
 
-### 5. Titoli brano da Strawberry non aggiornati (D-Bus)
-La sincronizzazione automatica dei metadati richiede una sessione D-Bus attiva. Se avvii il window manager tramite `~/.xinitrc`, assicurati di lanciare la sessione grafica con `dbus-launch`:
+### 5. Titoli brano dai player non aggiornati (D-Bus MPRIS)
+La sincronizzazione automatica dei metadati interroga qualsiasi player o browser attivo sul bus `org.mpris.MediaPlayer2.*` (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, browser web) e richiede una sessione D-Bus attiva. Se avvii il window manager tramite `~/.xinitrc`, assicurati di lanciare la sessione grafica con `dbus-launch`:
 ```sh
 exec dbus-launch --exit-with-session startxfce4
 ```
@@ -110,7 +110,7 @@ exec dbus-launch --exit-with-session startxfce4
 
 1. **Broadcast & Server**:
    * **Misuratore EBU R128 (LUFS / True Peak)** letto da `ffmpeg` (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold) su ramo di analisi separato senza alterare lo stream `0:a` in uscita.
-   * Invio manuale (prioritario rispetto al polling D-Bus finché non cambia brano) e sincronizzazione automatica dei titoli da **Strawberry** via D-Bus MPRIS (`org.mpris.MediaPlayer2.strawberry`).
+   * Invio manuale (prioritario rispetto al polling D-Bus finché non cambia brano) e sincronizzazione automatica dei titoli da **qualsiasi player attivo** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, browser web) via D-Bus MPRIS (`org.mpris.MediaPlayer2.*`).
    * Registrazione locale simultanea su file (con suffisso data/ora e rotazione automatica `_partN` per evitare sovrascritture accidentali tra sessioni o riconnessioni).
    * Configurazione completa server **Icecast** (`SOURCE` HTTP/1.0, tutti i codec) e **Shoutcast** (flussi raw **MP3** su connessione ICY standard).
 2. **Codec (Ordine Gerarchico)**:
@@ -133,22 +133,23 @@ exec dbus-launch --exit-with-session startxfce4
 6. **JACK & Ascolto Locale**:
    * Selettore backend tra **NetBSD Kernel `audio(4)`/`pad(4)` [16-bit `s16le`]** e **JACK Audio Server [32-bit Float `f32le`]**.
    * Avvio, arresto e ispezione (`jack_lsp -c`) del demone `jackd` con driver **`sun`** (scheda audio NetBSD per ascolto locale + broadcast) o **`dummy`** (regia silenziosa).
-   * **Router Audio automatico**: collega le porte di uscita di Strawberry/GStreamer contemporaneamente a `SonoBeam_Capture` (32-bit float -> `ffmpeg`) e a `system:playback` (casse/cuffie locali) preservando l'ordine stereo L/R.
+   * **Router Audio automatico**: rileva e collega le porte di uscita di **qualsiasi player audio o browser attivo** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave, GStreamer, con priorità automatica a Strawberry solo se presenti più sorgenti) contemporaneamente a `SonoBeam_Capture` (32-bit float -> `ffmpeg`) e a `system:playback` (casse/cuffie locali) preservando l'ordine stereo L/R.
    * Pulsanti **Apri Regia Voce / Mic** e **Apri Equalizzatore / DSP**: avviano rispettivamente `SonoBeam_voice.py` e l'equalizzatore parametrico standalone `SonoBeam_eq.py`.
 7. **Salvataggio & Diagnostica**:
    * Salvataggio/ripristino di `sonobeam.conf` e `.bak`, gestione preset in `presets.d/` e snapshot live del kernel (`audioctl -a`).
 
 ---
 
-## Guida Rapida: Catena 32-bit Float con Strawberry + Ascolto Locale
+## Guida Rapida: Catena 32-bit Float con Qualsiasi Player + Ascolto Locale
 
 1. Apri la scheda **JACK & Ascolto Locale** in `SonoBeam_gui.py`.
 2. Seleziona il backend **PipeWire / JACK Audio Server [32-bit Float f32le]** (su Kubuntu/Linux è già attivo di default; su BSD seleziona il driver `sun`, `oss` o `sndio` e clicca su **Avvia Server JACK**).
 3. Spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**.
-4. In **Strawberry**, su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit** (su BSD seleziona **JACK Audio Connection Kit**); lascia disattivati ReplayGain/EBU R128 ed equalizzatore in Strawberry per un percorso **100% bit-transparent** fino all'encoder.
-5. Avvia la riproduzione in Strawberry e clicca su **AVVIA STREAM** in SonoBeam:
+4. Nel tuo **player audio o browser** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave): su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit**; su BSD seleziona **JACK Audio Connection Kit** (oppure usa `/dev/pad0` su NetBSD per player privi di JACK). Lascia disattivati ReplayGain/EBU R128 ed equalizzatore del player per un percorso **100% bit-transparent** fino all'encoder.
+5. Avvia la riproduzione nel player e clicca su **AVVIA STREAM** in SonoBeam:
    * L'audio viaggia a **32-bit float** attraverso il patchbay persistente **`SonoBeam_Hub`** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
    * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali (`system:playback` / `alsa_output.*`).
+
 ---
 
 ## Guida Rapida: Dirette con 2 Microfoni & Auto-Ducking (`SonoBeam_voice.py`)
@@ -156,12 +157,12 @@ exec dbus-launch --exit-with-session startxfce4
 Per alternare podcast/musica automatica a interventi dal vivo con uno o due microfoni USB senza rischio di deriva di clock (*drift*):
 
 1. Con il server **JACK** attivo (e anche mentre `SonoBeam` è già **ON AIR**), clicca su **Apri Regia Voce / Mic** nella scheda **JACK & Ascolto Locale** di `SonoBeam_gui.py` (oppure avvia `python3 SonoBeam_voice.py --autostart`; senza `--autostart` il pannello si apre in Standby e va attivato con **ATTIVA BUS VOCE**).
-2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra Strawberry e `SonoBeam_Capture` senza interrompere lo streaming:
+2. All'attivazione, **SonoBeam Voice** avvia il bus `SonoBeam_VoiceBus` e lo inserisce **in serie** tra il player sorgente (`SonoBeam_Hub` / player attivo) e `SonoBeam_Capture` senza interrompere lo streaming:
    * **`SonoBeam_VoiceBus_Out` -> `SonoBeam_Capture`**: invia in onda il mix completo **Musica (con ducking) + Mic 1 + Mic 2**.
    * **`SonoBeam_VoiceBus_Mon` -> `system:playback`**: con la spunta **No Voce Mon** attiva (default), invia in cuffia/casse **solo la musica** (già attenuata dal ducking quando parli) senza alcun ritorno della tua voce e senza rischio di feedback; deselezionando **No Voce Mon** si ascolta invece il mix completo anche in cuffia.
 3. Premi **Rileva USB** per individuare e assegnare automaticamente i microfoni collegati (`audiocfg` / `/dev/audio1`..), oppure configura manualmente **Mic 1 (Conduttore)** e **Mic 2 (Ospite)** (canali `1` o `2`, *Gain Trim* in dB): ciascun ingresso applica `aresample=async=1:first_pts=0` per riallineare dinamicamente i quarzi USB al clock master di JACK.
 4. Controlla il misuratore in tempo reale **`VOCE PEAK` (dBFS)** per tarare il *Gain Trim* e la *Soglia Voce* dell'**Auto-Ducking** (*Attenuazione Musica*, *Attacco* e *Rilascio*, con filtro passa-alto `highpass=f=85:poles=2` sul detector sidechain e limiter anti-clipping `alimiter` a `-1.0 dBFS` applicato esclusivamente al ramo microfoni, lasciando il flusso musicale completamente intonso); durante l'uso del bus attivo, ogni modifica a **ON AIR / MUTED**, gain o ducking ricarica la pipeline `ffmpeg` del bus vocale senza interrompere la connessione di `SonoBeam_Capture` al server.
-5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina automaticamente il collegamento diretto **100% bit-transparent** `Strawberry -> SonoBeam_Capture`, mantenendo sincronizzato in modo atomico anche lo stato del **Monitor** locale (`system:playback`) con la finestra principale.
+5. Quando chiudi la finestra **SonoBeam Voice** (o clicchi su **DISATTIVA BUS VOCE**), il routing ripristina automaticamente il collegamento diretto **100% bit-transparent** `Player Sorgente -> SonoBeam_Capture`, mantenendo sincronizzato in modo atomico anche lo stato del **Monitor** locale (`system:playback`) con la finestra principale.
 
 ---
 
@@ -176,7 +177,7 @@ Per alternare podcast/musica automatica a interventi dal vivo con uno o due micr
      * `python3 SonoBeam_eq.py --mic2` (apre la sessione **Mic 2** — bus `SonoBeam_EQ_Mic2`)
      * `python3 SonoBeam_eq.py --all` (apre contemporaneamente le **3 finestre distinte**: Musica + Mic 1 + Mic 2)
 2. **Auto-Attivazione & Auto-Cablaggio**:
-   * La sessione **Musica** si inserisce automaticamente in serie tra Strawberry/GStreamer e `SonoBeam_VoiceBus` (se attivo) oppure `SonoBeam_Capture` / monitor.
+   * La sessione **Musica** si inserisce automaticamente in serie tra il player sorgente (`SonoBeam_Hub` / player attivo) e `SonoBeam_VoiceBus` (se attivo) oppure `SonoBeam_Capture` / monitor.
    * Le sessioni **Mic 1** e **Mic 2** rilevano automaticamente gli eventuali microfoni USB (`/dev/audio1`, `/dev/audio2`) con compensazione anti-drift `aresample=async=1` (oppure le porte JACK `system:capture_1/2`) e inviano l'uscita equalizzata a `SonoBeam_VoiceBus_Mic1/2_In` (se la Regia Voce è attiva) oppure direttamente a `SonoBeam_Capture`, riallineandosi istantaneamente all'accensione o allo spegnimento del Bus Voce.
    * Dalla barra superiore di qualsiasi finestra EQ puoi aprire al volo le altre sessioni tramite i pulsanti **`+ Musica`**, **`+ Mic 1`**, **`+ Mic 2`** oppure **`Apri Tutti (Musica + Mic 1 + Mic 2)`**.
 3. **Controlli DSP & Chiusura Pulita**:

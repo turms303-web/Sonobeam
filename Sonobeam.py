@@ -178,7 +178,7 @@ class BroadcastConfig:
     jack_nperiods: int = 2
     jack_realtime: bool = True
     jack_auto_connect_source: bool = True
-    jack_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
+    jack_source_pattern: str = "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink"
     jack_local_monitor: bool = False
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
@@ -1677,16 +1677,15 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
 
 def poll_strawberry_dbus(last_track: str) -> Optional[str]:
     try:
-        out = subprocess.check_output(
+        services_out = subprocess.check_output(
             [
                 "dbus-send",
                 "--session",
+                "--dest=org.freedesktop.DBus",
+                "--type=method_call",
                 "--print-reply",
-                "--dest=org.mpris.MediaPlayer2.strawberry",
-                "/org/mpris/MediaPlayer2",
-                "org.freedesktop.DBus.Properties.Get",
-                "string:org.mpris.MediaPlayer2.Player",
-                "string:Metadata",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.ListNames",
             ],
             stderr=subprocess.DEVNULL,
             text=True,
@@ -1694,13 +1693,40 @@ def poll_strawberry_dbus(last_track: str) -> Optional[str]:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out)
-    artist_m = re.search(r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out)
-    title = title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if title_m else ""
-    artist = artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if artist_m else ""
-    track = f"{artist} - {title}" if (artist and title) else (title or artist)
-    return track if (track and track != last_track) else None
 
+    mpris_players = re.findall(r'"(org\.mpris\.MediaPlayer2\.[^"]+)"', services_out)
+    if not mpris_players:
+        return None
+    mpris_players.sort(key=lambda s: 0 if "strawberry" in s else 1)
+
+    for dest in mpris_players:
+        try:
+            out = subprocess.check_output(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply",
+                    f"--dest={dest}",
+                    "/org/mpris/MediaPlayer2",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "string:org.mpris.MediaPlayer2.Player",
+                    "string:Metadata",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+            )
+            title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out)
+            artist_m = re.search(r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out)
+            title = title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if title_m else ""
+            artist = artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if artist_m else ""
+            track = f"{artist} - {title}" if (artist and title) else (title or artist)
+            if track:
+                return track if track != last_track else None
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    return None
 
 def main():
     signal.signal(signal.SIGINT, handle_sig)

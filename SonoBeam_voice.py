@@ -50,7 +50,7 @@ from sonobeam_hal import HAL
 class VoiceMixerConfig:
     sample_rate: int = 48000
     jack_bus_name: str = "SonoBeam_VoiceBus"
-    music_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
+    music_source_pattern: str = "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink"
     capture_target_prefix: str = "SonoBeam_Capture"
     local_monitor: bool = True
     monitor_exclude_voice: bool = True

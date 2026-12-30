@@ -233,9 +233,9 @@ class SonoBeamTkApp:
         self.active_enc_proc: subprocess.Popen | None = None
         self.live_auto_dbus: bool = True
         self.live_clock_source: str = "audio"
-        self.live_jack_auto_src: bool = True
-        self.live_jack_src_pattern: str = "strawberry|gst-launch|jackaudiosink"
-        self.live_jack_local_mon: bool = True
+        self.var_jack_auto_src = tk.BooleanVar(value=True)
+        self.var_jack_src_pattern = tk.StringVar(value="strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink")
+        self.var_jack_local_mon = tk.BooleanVar(value=False)
         self.live_jack_mon_target: str = "system:playback"
         # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
         self.var_dev = tk.StringVar(value=HAL.default_device)
@@ -310,9 +310,6 @@ class SonoBeamTkApp:
         self.var_jack_period = tk.StringVar(value="1024")
         self.var_jack_nperiods = tk.StringVar(value="2")
         self.var_jack_realtime = tk.BooleanVar(value=True)
-        self.var_jack_auto_src = tk.BooleanVar(value=True)
-        self.var_jack_src_pattern = tk.StringVar(value="strawberry|gst-launch|jackaudiosink")
-        self.var_jack_local_mon = tk.BooleanVar(value=False)
         self.var_jack_mon_target = tk.StringVar(value="system:playback")
 
         # Server & Protocollo
@@ -441,7 +438,7 @@ class SonoBeamTkApp:
 
         self.cv_dbus, self.led_dbus, _ = self._make_led_check(
             meta_frame,
-            "Sincronizza automaticamente titolo da Strawberry (D-Bus MPRIS)",
+            "Sincronizza automaticamente titolo da Player Attivo (D-Bus MPRIS)",
             self.var_auto_dbus,
             "",
         )
@@ -1002,7 +999,7 @@ class SonoBeamTkApp:
 
         self.cv_jack_src, self.led_jack_src, _ = self._make_led_check(
             f_jr,
-            "Auto-connetti Sorgente (Strawberry / GStreamer) -> SonoBeam_Capture (32-bit float)",
+            "Auto-connetti Sorgente (Player Audio / Browser) -> SonoBeam_Capture (32-bit float)",
             self.var_jack_auto_src,
             "jack-32bit",
         )
@@ -1801,7 +1798,7 @@ class SonoBeamTkApp:
             jack_nperiods=_safe_int(self.var_jack_nperiods.get(), 2, 2, 8),
             jack_realtime=bool(self.var_jack_realtime.get()),
             jack_auto_connect_source=bool(self.var_jack_auto_src.get()),
-            jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|gst-launch|jackaudiosink",
+            jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink",
             jack_local_monitor=bool(self.var_jack_local_mon.get()),
             jack_monitor_target=self.var_jack_mon_target.get().strip() or "system:playback",
             active_tx_tier=self.var_active_tier.get(),
