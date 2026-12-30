@@ -46,6 +46,7 @@ from sonobeam_common import (
     read_jack_graph,
     remove_if_exists,
 )
+from sonobeam_hal import HAL
 
 RUNNING = True
 
@@ -112,8 +113,9 @@ class ServerConfig:
 
 @dataclass
 class BroadcastConfig:
-    audio_dev: str = "/dev/audio"
+    audio_dev: str = field(default_factory=lambda: HAL.default_device)
     sample_rate: int = 48000
+
     channels: int = 2
     # Gerarchia qualitativa: 1. opus -> 2. vorbis -> 3. aac -> 4. mp3 -> 5. flac -> 6. wav
     codec: str = "opus"
@@ -156,14 +158,14 @@ class BroadcastConfig:
     resample_phase: str = "linear"    # "linear" | "minimum" (zero pre-ringing) | "intermediate"
     resample_cutoff: float = 0.0      # 0.00 = automatico, oppure 0.80 .. 0.99
     dither_method: str = "none"       # "none" | "rectangular" | "triangular" | "shibata" | "lipshitz"
-    # Kernel NetBSD audioctl & Loopback pad(4)
-    kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel NetBSD in ms
-    pad_device: str = "/dev/pad0"
+    # Kernel Audio & Loopback
+    kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel in ms
+    pad_device: str = field(default_factory=lambda: HAL.default_loopback)
     # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
-    capture_backend: str = "netbsd"   # "netbsd" (16-bit s16le) | "jack" (32-bit float f32le)
+    capture_backend: str = "netbsd"   # "netbsd" (kernel nativo) | "jack" (32-bit float f32le)
     jack_client_name: str = "SonoBeam_Capture"
-    jack_driver: str = "sun"          # "sun" (hardware + ascolto locale) | "dummy" (regia silenziosa)
-    jack_device: str = "/dev/audio"
+    jack_driver: str = field(default_factory=lambda: HAL.jack_drivers[0])
+    jack_device: str = field(default_factory=lambda: HAL.default_device)
     jack_period: int = 1024
     jack_nperiods: int = 2
     jack_realtime: bool = True
@@ -339,65 +341,14 @@ def render_vu_bar(label: str, rms_db: float, peak_hold_db: float) -> str:
     return f"  {label} [{''.join(bar)}] M {rms_db:5.1f} LUFS | TPK {peak_hold_db:5.1f} dBTP"
 
 def configure_netbsd_audio(audio_dev: str, sample_rate: int, channels: int, blk_ms: int = 20) -> bool:
-    """Imposta formato record slinear_le 16-bit, rate e blk_ms su NetBSD se audioctl è disponibile."""
-    audioctl_bin = shutil.which("audioctl")
-    if not audioctl_bin:
-        return False
-    safe_blk = max(5, min(200, int(blk_ms)))
-    cmd = [
-        audioctl_bin,
-        "-d",
-        audio_dev,
-        "-w",
-        f"record.rate={int(sample_rate)}",
-        f"record.channels={int(channels)}",
-        "record.precision=16",
-        "record.encoding=slinear_le",
-        f"record.blk_ms={safe_blk}",
-    ]
-    try:
-        res = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-            check=False,
-        )
-        if res.returncode != 0:
-            # Fallback se il driver specifico non supporta record.blk_ms
-            cmd_fallback = cmd[:-1]
-            res = subprocess.run(
-                cmd_fallback,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    """Delega all'HAL la configurazione del dispositivo audio di sistema."""
+    return HAL.prepare_capture_device(audio_dev, sample_rate, channels, blk_ms=blk_ms)
 
 
-def read_netbsd_audio_status(audio_dev: str = "/dev/audio") -> str:
-    """Legge lo stato live del kernel audio(4) tramite audioctl -a (equivalente pw-top)."""
-    audioctl_bin = shutil.which("audioctl")
-    if not audioctl_bin:
-        return f"audioctl non trovato nel sistema (dispositivo configurato: {audio_dev})."
-    try:
-        res = subprocess.run(
-            [audioctl_bin, "-d", audio_dev, "-a"],
-            capture_output=True,
-            text=True,
-            timeout=2.5,
-            check=False,
-        )
-        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if not lines:
-            err = res.stderr.strip()
-            return f"Nessun dato da audioctl su {audio_dev}" + (f": {err}" if err else ".")
-        return "\n".join(lines[:28])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"Errore interrogazione audioctl ({audio_dev}): {exc}"
+def read_netbsd_audio_status(audio_dev: str = "") -> str:
+    """Delega all'HAL la lettura diagnostica del sottosistema audio."""
+    target = audio_dev or HAL.default_device
+    return HAL.read_device_status(target)
 
 _ENCODERS_CACHE: Dict[str, Dict[str, bool]] = {}
 
@@ -461,13 +412,16 @@ def detect_ffmpeg_jack_input() -> bool:
         return False
 
 def read_jack_status() -> str:
-    """Restituisce l'elenco porte e connessioni attive del server JACK (jack_lsp -c)."""
+    """Restituisce l'elenco porte e connessioni attive del server JACK / PipeWire."""
+    native_status = HAL.jack_backend_status()
+    if native_status is not None:
+        return native_status
     lsp_bin = shutil.which("jack_lsp")
     if not lsp_bin:
-        return "jack_lsp non trovato (installa jack-audio-connection-kit su NetBSD)."
+        return "jack_lsp / pw-link non trovati nel sistema."
     try:
         res = subprocess.run(
-            [lsp_bin, "-c"],
+            HAL.wrap_jack_cmd([lsp_bin, "-c"]),
             capture_output=True,
             text=True,
             timeout=2.0,
@@ -481,7 +435,6 @@ def read_jack_status() -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         return f"Errore interrogazione JACK: {exc}"
 
-
 def start_jack_server(
     driver: str = "sun",
     sample_rate: int = 48000,
@@ -490,26 +443,22 @@ def start_jack_server(
     device: str = "/dev/audio",
     realtime: bool = True,
 ) -> Tuple[Optional[subprocess.Popen], str]:
-    """Avvia jackd in background su NetBSD (driver 'sun' per ascolto locale o 'dummy')."""
+    """Avvia jackd in background o rileva il bridge PipeWire/JACK di sistema."""
     if is_jack_running():
-        return None, "Server JACK già attivo."
+        return None, "Server JACK / PipeWire attivo."
+    if HAL.uses_system_jack_daemon():
+        return None, "PipeWire-JACK attivo su Kubuntu: non serve avviare jackd."
     jackd_bin = shutil.which("jackd")
+
     if not jackd_bin:
         return None, "Eseguibile jackd non trovato nel sistema."
 
-    drv = (driver or "sun").strip().lower()
+    drv = (driver or HAL.jack_drivers[0]).strip().lower()
     rate = max(8000, min(192000, int(sample_rate)))
     per = max(64, min(8192, int(period)))
     nper = max(2, min(8, int(nperiods)))
-
-    cmd = [jackd_bin]
-    if realtime:
-        cmd.append("-R")
-    if drv == "dummy":
-        cmd += ["-d", "dummy", "-r", str(rate), "-p", str(per)]
-    else:
-        dev = (device or "/dev/audio").strip()
-        cmd += ["-d", "sun", "-d", dev, "-r", str(rate), "-p", str(per), "-n", str(nper)]
+    dev = (device or HAL.default_device).strip()
+    cmd = HAL.build_jackd_args(jackd_bin, drv, rate, per, nper, dev, realtime)
 
     try:
         proc = subprocess.Popen(
@@ -581,7 +530,7 @@ _LAST_JACK_COUNTS: Tuple[int, int] = (0, 0)
 
 
 def _select_primary_jack_client(matched_ports: List[str]) -> List[str]:
-    """Seleziona le porte del client prioritario (es. strawberry prima di gst-launch)."""
+    """Seleziona le porte del client prioritario (es. AGGRO.VirtualSink o strawberry)."""
     if not matched_ports:
         return []
     clients: List[str] = []
@@ -589,7 +538,7 @@ def _select_primary_jack_client(matched_ports: List[str]) -> List[str]:
         c = p.split(":", 1)[0] + ":"
         if c not in clients:
             clients.append(c)
-    chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0])
+    chosen = HAL.preferred_jack_source_client(clients)
     return sorted([p for p in matched_ports if p.startswith(chosen)], key=jack_port_sort_key)
 
 
@@ -602,10 +551,6 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     """
     global _LAST_JACK_GRAPH_SNAPSHOT, _LAST_JACK_COUNTS
 
-    conn_bin = shutil.which("jack_connect")
-    disc_bin = shutil.which("jack_disconnect")
-    if not conn_bin:
-        return 0, 0
 
     graph = read_jack_graph()
     if graph is None:
@@ -678,12 +623,8 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
             if (src, dst) in existing_links:
                 cap_links += 1
                 continue
-            try:
-                r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                if r.returncode == 0:
-                    cap_links += 1
-            except (OSError, subprocess.SubprocessError):
-                pass
+            if HAL.connect_jack_ports(src, dst):
+                cap_links += 1
 
     if matched_sources and mon_inputs:
         if cfg.jack_local_monitor:
@@ -692,20 +633,13 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
                 if (src, dst) in existing_links:
                     mon_links += 1
                     continue
-                try:
-                    r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                    if r.returncode == 0:
-                        mon_links += 1
-                except (OSError, subprocess.SubprocessError):
-                    pass
-        elif disc_bin:
+                if HAL.connect_jack_ports(src, dst):
+                    mon_links += 1
+        else:
             for src in matched_sources:
                 for dst in mon_inputs:
                     if (src, dst) in existing_links:
-                        try:
-                            subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                        except (OSError, subprocess.SubprocessError):
-                            pass
+                        HAL.disconnect_jack_ports(src, dst)
 
     _LAST_JACK_GRAPH_SNAPSHOT = state_sig
     _LAST_JACK_COUNTS = (cap_links, mon_links)
@@ -788,20 +722,11 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
             src_tag = " [TEST 440Hz f32]"
     else:
-        configure_netbsd_audio(cfg.audio_dev, in_rate, in_ch, blk_ms=cfg.kernel_blk_ms)
-        can_open_dev = os.path.exists(cfg.audio_dev) and os.access(cfg.audio_dev, os.R_OK)
+        HAL.prepare_capture_device(cfg.audio_dev, in_rate, in_ch, blk_ms=cfg.kernel_blk_ms)
+        can_open_dev = HAL.is_device_available(cfg.audio_dev)
 
         if can_open_dev:
-            cmd += [
-                "-f",
-                "s16le",
-                "-ar",
-                str(in_rate),
-                "-ac",
-                str(in_ch),
-                "-i",
-                cfg.audio_dev,
-            ]
+            cmd += HAL.build_ffmpeg_input_args(cfg.audio_dev, in_rate, in_ch)
         else:
             cl_layout = "mono" if in_ch == 1 else "stereo"
             cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
@@ -959,10 +884,13 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         cmd += ["-c:a", "aac", "-b:a", f"{cfg.bitrate_kbps}k", "-f", "adts"]
 
     cmd.append("pipe:1")
+    if use_jack:
+        cmd = HAL.wrap_jack_cmd(cmd)
 
     try:
         proc = subprocess.Popen(
             cmd,
+
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1750,7 +1678,8 @@ def main():
                 if use_jack:
                     source_ready = is_jack_running()
                 else:
-                    source_ready = os.path.exists(cfg.audio_dev) and os.access(cfg.audio_dev, os.R_OK)
+                    source_ready = HAL.is_device_available(cfg.audio_dev)
+
                 if source_ready:
                     try:
                         enc_proc.terminate()

@@ -20,6 +20,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import List, Optional, Tuple
 
+from dataclasses import field
 from sonobeam_common import (
     BASE_CONFIG_DIR,
     CONFIG_LOCK_PATH,
@@ -37,6 +38,7 @@ from sonobeam_common import (
     read_jack_graph,
     remove_if_exists,
 )
+from sonobeam_hal import HAL
 
 @dataclass
 class VoiceMixerConfig:
@@ -51,14 +53,14 @@ class VoiceMixerConfig:
     # Microfono 1 (Conduttore)
     mic1_enable: bool = True
     mic1_mute: bool = False
-    mic1_device: str = "/dev/audio1"
+    mic1_device: str = field(default_factory=lambda: HAL.default_mic1)
     mic1_channels: int = 1
     mic1_gain_db: float = 0.0
 
     # Microfono 2 (Ospite)
     mic2_enable: bool = False
     mic2_mute: bool = False
-    mic2_device: str = "/dev/audio2"
+    mic2_device: str = field(default_factory=lambda: HAL.default_mic2)
     mic2_channels: int = 1
     mic2_gain_db: float = 0.0
 
@@ -124,56 +126,16 @@ def load_voice_config(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
     return _sync_from_main_sonobeam_conf(cfg)
 
 
-def _device_supports_capture(dev_path: str) -> bool:
-    audioctl_bin = shutil.which("audioctl")
-    if not audioctl_bin:
-        return os.path.exists(dev_path)
-    try:
-        res = subprocess.run(
-            [audioctl_bin, "-d", dev_path, "props"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        return res.returncode == 0 and ("capture" in res.stdout.lower())
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def detect_usb_audio_devices() -> List[Tuple[str, str]]:
-    """Individua i dispositivi audio USB con capacità di registrazione su NetBSD (escludendo HDMI/play-only)."""
-    found: List[Tuple[str, str]] = []
-    acfg_bin = shutil.which("audiocfg")
-    if acfg_bin:
-        try:
-            res = subprocess.run([acfg_bin, "list"], capture_output=True, text=True, timeout=2.0, check=False)
-            for line in res.stdout.splitlines():
-                m = re.match(r"^\s*(\d+):\s*\[.\]\s*(.+)$", line)
-                if m:
-                    idx = int(m.group(1))
-                    desc = m.group(2).strip()
-                    low = desc.lower()
-                    if "play only" in low or "hdmi" in low or "displayport" in low:
-                        continue
-                    dev_path = f"/dev/audio{idx}"
-                    if (idx >= 1 or "usb" in low) and ("rec" in low or _device_supports_capture(dev_path)):
-                        found.append((dev_path, desc))
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if not found:
-        for idx in (1, 2, 3, 4):
-            dev = f"/dev/audio{idx}"
-            if os.path.exists(dev) and _device_supports_capture(dev):
-                found.append((dev, f"Dispositivo Audio USB #{idx}"))
-    return found
+    """Individua i dispositivi audio di cattura disponibili tramite HAL."""
+    return HAL.detect_capture_devices()
 
 _LAST_VOICE_JACK_SNAPSHOT: str = ""
 _LAST_VOICE_JACK_COUNTS: Tuple[int, int] = (0, 0)
 
 
 def _select_primary_music_client(matched_ports: List[str]) -> List[str]:
-    """Seleziona le porte del client musicale prioritario (es. strawberry prima di gst-launch)."""
+    """Seleziona le porte del client musicale prioritario (es. AGGRO.VirtualSink o strawberry)."""
     if not matched_ports:
         return []
     clients: List[str] = []
@@ -181,7 +143,7 @@ def _select_primary_music_client(matched_ports: List[str]) -> List[str]:
         c = p.split(":", 1)[0] + ":"
         if c not in clients:
             clients.append(c)
-    chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0])
+    chosen = HAL.preferred_jack_source_client(clients)
     return sorted([p for p in matched_ports if p.startswith(chosen)], key=jack_port_sort_key)
 
 
@@ -192,16 +154,11 @@ def route_voice_bus_in_series(
     restore_monitor_override: Optional[bool] = None,
 ) -> Tuple[int, int]:
     """
-    Se active=True: inserisce SonoBeam_VoiceBus in serie tra Strawberry e SonoBeam_Capture,
-    scollegando l'eventuale collegamento diretto Strawberry -> SonoBeam_Capture.
-    Se active=False: scollega il bus voce e ripristina Strawberry -> SonoBeam_Capture.
+    Se active=True: inserisce SonoBeam_VoiceBus in serie tra Sorgente e SonoBeam_Capture,
+    scollegando l'eventuale collegamento diretto Sorgente -> SonoBeam_Capture.
+    Se active=False: scollega il bus voce e ripristina Sorgente -> SonoBeam_Capture.
     """
     global _LAST_VOICE_JACK_SNAPSHOT, _LAST_VOICE_JACK_COUNTS
-
-    conn_bin = shutil.which("jack_connect")
-    disc_bin = shutil.which("jack_disconnect")
-    if not conn_bin or not disc_bin:
-        return 0, 0
 
     graph = read_jack_graph()
     if graph is None:
@@ -267,7 +224,7 @@ def route_voice_bus_in_series(
         for m_src in all_direct_sources:
             for dst_port in cap_inputs + mon_inputs:
                 if (m_src, dst_port) in links:
-                    subprocess.run([disc_bin, m_src, dst_port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    HAL.disconnect_jack_ports(m_src, dst_port)
 
         # Assicura che nessun'altra porta diversa da SonoBeam_VoiceBus_Out resti collegata a SonoBeam_Capture
         for out_p in out_ports:
@@ -275,22 +232,21 @@ def route_voice_bus_in_series(
                 continue
             for dst_port in cap_inputs:
                 if (out_p, dst_port) in links:
-                    subprocess.run([disc_bin, out_p, dst_port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    HAL.disconnect_jack_ports(out_p, dst_port)
 
         # Scollega anche eventuali uscite EQ microfoniche collegate al monitor locale per evitare doppio rientro
         for out_p in out_ports:
             if out_p.startswith(("SonoBeam_EQ_Mic1_Out:", "SonoBeam_EQ_Mic2_Out:")):
                 for dst_port in mon_inputs:
                     if (out_p, dst_port) in links:
-                        subprocess.run([disc_bin, out_p, dst_port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.disconnect_jack_ports(out_p, dst_port)
 
         # 2. Collega Musica -> SonoBeam_VoiceBus_In
         if music_sources and bus_inputs:
             for idx, dst in enumerate(bus_inputs):
                 src = music_sources[idx % len(music_sources)]
                 if (src, dst) not in links:
-                    r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                    if r.returncode == 0:
+                    if HAL.connect_jack_ports(src, dst):
                         in_links += 1
                 else:
                     in_links += 1
@@ -302,10 +258,9 @@ def route_voice_bus_in_series(
                 primary_src = bus_outputs[0]
                 for extra_src in bus_outputs[1:]:
                     if (extra_src, dst) in links:
-                        subprocess.run([disc_bin, extra_src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.disconnect_jack_ports(extra_src, dst)
                 if (primary_src, dst) not in links:
-                    r = subprocess.run([conn_bin, primary_src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                    if r.returncode == 0:
+                    if HAL.connect_jack_ports(primary_src, dst):
                         out_links += 1
                 else:
                     out_links += 1
@@ -313,8 +268,7 @@ def route_voice_bus_in_series(
                 for idx, dst in enumerate(cap_inputs):
                     src = bus_outputs[idx % len(bus_outputs)]
                     if (src, dst) not in links:
-                        r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-                        if r.returncode == 0:
+                        if HAL.connect_jack_ports(src, dst):
                             out_links += 1
                     else:
                         out_links += 1
@@ -330,18 +284,17 @@ def route_voice_bus_in_series(
             for src in inactive_mon_srcs:
                 for dst in mon_inputs:
                     if (src, dst) in links:
-                        subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.disconnect_jack_ports(src, dst)
             if cfg.local_monitor and active_mon_srcs:
                 for idx, dst in enumerate(mon_inputs):
                     src = active_mon_srcs[idx % len(active_mon_srcs)]
                     if (src, dst) not in links:
-                        subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.connect_jack_ports(src, dst)
             else:
                 for src in active_mon_srcs:
                     for dst in mon_inputs:
                         if (src, dst) in links:
-                            subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-
+                            HAL.disconnect_jack_ports(src, dst)
 
         # 5. Collega gli eventuali EQ microfonici (SonoBeam_EQ_Mic1_Out / Mic2_Out) ai rispettivi ingressi del bus voce
         for mic_tag in ("Mic1", "Mic2"):
@@ -351,7 +304,7 @@ def route_voice_bus_in_series(
                 for idx, dst in enumerate(vmix_m_in):
                     src = eq_m_out[idx % len(eq_m_out)]
                     if (src, dst) not in links:
-                        subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.connect_jack_ports(src, dst)
 
         _LAST_VOICE_JACK_SNAPSHOT = state_sig
         _LAST_VOICE_JACK_COUNTS = (in_links, out_links)
@@ -378,21 +331,21 @@ def route_voice_bus_in_series(
                 if restore_monitor_override is not None:
                     restore_monitor = bool(restore_monitor_override)
 
-        #        # Scollega eventuali cavi residui dagli EQ microfonici verso il bus voce in chiusura
+        # Scollega eventuali cavi residui dagli EQ microfonici verso il bus voce in chiusura
         for mic_tag in ("Mic1", "Mic2"):
             eq_m_out = [p for p in out_ports if p.startswith(f"SonoBeam_EQ_{mic_tag}_Out:")]
             vmix_m_in = [p for p in in_ports if p.startswith(f"{bus_base}_{mic_tag}_In:")]
             for s in eq_m_out:
                 for d in vmix_m_in:
                     if (s, d) in links:
-                        subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.disconnect_jack_ports(s, d)
 
         # Ripristina collegamento diretto Musica -> SonoBeam_Capture
         if music_sources and cap_inputs:
             for idx, dst in enumerate(cap_inputs):
                 src = music_sources[idx % len(music_sources)]
                 if (src, dst) not in links:
-                    subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    HAL.connect_jack_ports(src, dst)
 
         # Ripristina o scollega Musica -> system:playback in base allo stato reale di Monitor
         if music_sources and mon_inputs:
@@ -400,37 +353,17 @@ def route_voice_bus_in_series(
                 for idx, dst in enumerate(mon_inputs):
                     src = music_sources[idx % len(music_sources)]
                     if (src, dst) not in links:
-                        subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                        HAL.connect_jack_ports(src, dst)
             else:
                 for src in music_sources:
                     for dst in mon_inputs:
                         if (src, dst) in links:
-                            subprocess.run([disc_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                            HAL.disconnect_jack_ports(src, dst)
 
     return in_links, out_links
 
 def _configure_mic_dev(dev_path: str, rate: int, channels: int) -> None:
-    audioctl_bin = shutil.which("audioctl")
-    if not audioctl_bin:
-        return
-    cmd = [
-        audioctl_bin,
-        "-d",
-        dev_path,
-        "-w",
-        f"record.rate={int(rate)}",
-        f"record.channels={int(channels)}",
-        "record.precision=16",
-        "record.encoding=slinear_le",
-        "record.blk_ms=20",
-    ]
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-        if res.returncode != 0:
-            subprocess.run(cmd[:-1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
+    HAL.prepare_capture_device(dev_path, rate, channels, blk_ms=20)
 
 def _detect_active_eq_mics() -> set[int]:
     """Rileva se SonoBeam_EQ_Mic1 o SonoBeam_EQ_Mic2 sono attivi (via lock PID o porte JACK)."""
@@ -440,17 +373,13 @@ def _detect_active_eq_mics() -> set[int]:
         if is_pid_lock_alive(flag_p):
             found.add(mic_idx)
 
-    lsp_bin = shutil.which("jack_lsp")
-    if lsp_bin:
-        try:
-            res = subprocess.run([lsp_bin], capture_output=True, text=True, timeout=1.0, check=False)
-            if res.returncode == 0:
-                if "SonoBeam_EQ_Mic1_Out:" in res.stdout:
-                    found.add(1)
-                if "SonoBeam_EQ_Mic2_Out:" in res.stdout:
-                    found.add(2)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    graph = read_jack_graph()
+    if graph is not None:
+        raw_out = graph[0]
+        if "SonoBeam_EQ_Mic1_Out:" in raw_out:
+            found.add(1)
+        if "SonoBeam_EQ_Mic2_Out:" in raw_out:
+            found.add(2)
     return found
 
 def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess.Popen], str]:
@@ -491,8 +420,8 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
     eq_mics_live = _detect_active_eq_mics()
     active_mics: List[Tuple[int, str, float, bool]] = []
     mic_defs = [
-        (1, cfg.mic1_enable and not cfg.mic1_mute, (cfg.mic1_device or "/dev/audio1").strip(), int(cfg.mic1_channels), float(cfg.mic1_gain_db)),
-        (2, cfg.mic2_enable and not cfg.mic2_mute, (cfg.mic2_device or "/dev/audio2").strip(), int(cfg.mic2_channels), float(cfg.mic2_gain_db)),
+        (1, cfg.mic1_enable and not cfg.mic1_mute, (cfg.mic1_device or HAL.default_mic1).strip(), int(cfg.mic1_channels), float(cfg.mic1_gain_db)),
+        (2, cfg.mic2_enable and not cfg.mic2_mute, (cfg.mic2_device or HAL.default_mic2).strip(), int(cfg.mic2_channels), float(cfg.mic2_gain_db)),
     ]
 
     for m_id, m_active, m_dev, m_ch, m_gain in mic_defs:
@@ -514,25 +443,11 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
             continue
         safe_ch = max(1, min(2, m_ch))
         _configure_mic_dev(m_dev, rate, safe_ch)
-        try:
-            fd = os.open(m_dev, os.O_RDONLY | os.O_NONBLOCK)
-            os.close(fd)
+        if HAL.is_device_available(m_dev):
             in_idx = 1 + len(active_mics)
-            cmd += [
-                "-thread_queue_size",
-                "512",
-                "-f",
-                "s16le",
-                "-ar",
-                str(rate),
-                "-ac",
-                str(safe_ch),
-                "-i",
-                m_dev,
-            ]
+            cmd += HAL.build_ffmpeg_input_args(m_dev, rate, safe_ch, queue_size=512)
             active_mics.append((in_idx, f"Mic{m_id}", m_gain, False))
-        except OSError:
-            pass
+
 
     fc: List[str] = []
 
@@ -629,7 +544,7 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
 
     try:
         proc = subprocess.Popen(
-            cmd,
+            HAL.wrap_jack_cmd(cmd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -918,12 +833,12 @@ class SonoBeamVoiceApp:
             monitor_target_prefix=mon_prefix or "system:playback",
             mic1_enable=bool(self.var_m1_en.get()),
             mic1_mute=bool(self.var_m1_mute.get()),
-            mic1_device=self.var_m1_dev.get().strip() or "/dev/audio1",
+            mic1_device=self.var_m1_dev.get().strip() or HAL.default_mic1,
             mic1_channels=_safe_int(self.var_m1_ch.get(), 1, 1, 2),
             mic1_gain_db=_safe_float(self.var_m1_gain.get(), 0.0, -24.0, 24.0),
             mic2_enable=bool(self.var_m2_en.get()),
             mic2_mute=bool(self.var_m2_mute.get()),
-            mic2_device=self.var_m2_dev.get().strip() or "/dev/audio2",
+            mic2_device=self.var_m2_dev.get().strip() or HAL.default_mic2,
             mic2_channels=_safe_int(self.var_m2_ch.get(), 1, 1, 2),
             mic2_gain_db=_safe_float(self.var_m2_gain.get(), 0.0, -24.0, 24.0),
             duck_enable=bool(self.var_duck_en.get()),
@@ -951,10 +866,11 @@ class SonoBeamVoiceApp:
         if not devs:
             messagebox.showwarning(
                 "Nessun Microfono USB Rilevato",
-                "Nessun dispositivo secondario (/dev/audio1..) trovato su NetBSD.\n"
+                f"Nessun dispositivo secondario ({HAL.default_mic1}..) trovato su {HAL.os_name}.\n"
                 "Collega il microfono USB e riprova.",
             )
             return
+
         self.var_m1_dev.set(devs[0][0])
         if len(devs) >= 2:
             self.var_m2_dev.set(devs[1][0])
@@ -1069,21 +985,14 @@ class SonoBeamVoiceApp:
                     next_retry_at = 0.0
                     proc_healthy = False
 
-                    lsp_bin = shutil.which("jack_lsp")
                     bus_base = (self.var_bus_name.get().strip() or "SonoBeam_VoiceBus")
-                    if lsp_bin:
-                        for _ in range(15):
-                            if stop_ev.is_set():
-                                break
-                            try:
-                                chk = subprocess.run(
-                                    [lsp_bin], capture_output=True, text=True, timeout=1.0, check=False
-                                )
-                                if chk.returncode != 0 or f"{bus_base}_" not in chk.stdout:
-                                    break
-                            except (OSError, subprocess.SubprocessError):
-                                break
-                            time.sleep(0.05)
+                    for _ in range(15):
+                        if stop_ev.is_set():
+                            break
+                        g_chk = read_jack_graph()
+                        if g_chk is None or f"{bus_base}_" not in g_chk[0]:
+                            break
+                        time.sleep(0.05)
 
                 if proc is not None and proc.poll() is not None:
                     if not proc_healthy:

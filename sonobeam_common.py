@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import threading
 from typing import Dict, List, Optional, Set, Tuple
+from sonobeam_hal import HAL
 
 BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
 PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "presets.d")
@@ -129,39 +130,41 @@ def find_ffmpeg_bin() -> Optional[str]:
 
 def is_jack_running() -> bool:
     lsp_bin = shutil.which("jack_lsp")
-    if not lsp_bin:
-        return False
-    try:
-        res = subprocess.run(
-            [lsp_bin],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.5,
-            check=False,
-        )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    if lsp_bin:
+        try:
+            res = subprocess.run(
+                HAL.wrap_jack_cmd([lsp_bin]),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return HAL.read_native_jack_graph() is not None
 
 
 def get_jack_sample_rate() -> Optional[int]:
     sr_bin = shutil.which("jack_samplerate")
-    if not sr_bin:
-        return None
-    try:
-        res = subprocess.run(
-            [sr_bin],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if res.returncode == 0:
-            val = int(res.stdout.strip())
-            if 8000 <= val <= 192000:
-                return val
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+    if sr_bin:
+        try:
+            res = subprocess.run(
+                HAL.wrap_jack_cmd([sr_bin]),
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                val = int(res.stdout.strip())
+                if 8000 <= val <= 192000:
+                    return val
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    native_sr = HAL.get_native_jack_sample_rate()
+    if native_sr is not None and 8000 <= native_sr <= 192000:
+        return native_sr
     return None
 
 
@@ -180,20 +183,25 @@ def jack_port_sort_key(port_name: str) -> Tuple[int, str]:
 
 def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str, str]]]]:
     """
-    Interroga jack_lsp -c -p una sola volta e restituisce:
+    Interroga jack_lsp -c -p (oppure il backend nativo PipeWire pw-link) e restituisce:
     (raw_stdout, output_ports, input_ports, bidirectional_links).
     """
+    native_graph = HAL.read_native_jack_graph()
+    if native_graph is not None:
+        return native_graph
+
     lsp_bin = shutil.which("jack_lsp")
     if not lsp_bin:
         return None
     try:
         res = subprocess.run(
-            [lsp_bin, "-c", "-p"],
+            HAL.wrap_jack_cmd([lsp_bin, "-c", "-p"]),
             capture_output=True,
             text=True,
             timeout=1.5,
             check=False,
         )
+
         if res.returncode != 0:
             return None
     except (OSError, subprocess.SubprocessError):

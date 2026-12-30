@@ -38,6 +38,7 @@ from sonobeam_common import (
     read_jack_graph,
     remove_if_exists,
 )
+from sonobeam_hal import HAL
 
 def normalize_eq_role(role: str) -> str:
     r = str(role).strip().lower()
@@ -325,14 +326,14 @@ def _build_band_chain_str(bands: List[EQBandConfig], sample_rate: int) -> str:
     return ",".join(items) if items else "anull"
 
 def _probe_usb_mic_for_role(role: str, sample_rate: int) -> Optional[Tuple[str, int]]:
-    """Individua l'eventuale device USB (/dev/audio1 o /dev/audio2) configurato per mic1/mic2."""
+    """Individua l'eventuale device USB/secondario configurato per mic1/mic2 tramite HAL."""
     clean = normalize_eq_role(role)
     if clean not in ("mic1", "mic2"):
         return None
 
-    dev = "/dev/audio1" if clean == "mic1" else "/dev/audio2"
-
+    dev = HAL.default_mic1 if clean == "mic1" else HAL.default_mic2
     ch = 1
+
     if os.path.exists(VOICE_CONFIG_PATH):
         try:
             with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as fp:
@@ -347,49 +348,16 @@ def _probe_usb_mic_for_role(role: str, sample_rate: int) -> Optional[Tuple[str, 
         except (OSError, ValueError, TypeError):
             pass
 
-    if not dev or dev == "/dev/audio" or not os.path.exists(dev):
+    if not dev or dev == HAL.default_device:
         return None
 
-    audioctl_bin = shutil.which("audioctl")
-    if audioctl_bin:
-        try:
-            chk = subprocess.run(
-                [audioctl_bin, "-d", dev, "props"],
-                capture_output=True,
-                text=True,
-                timeout=1.2,
-                check=False,
-            )
-            if chk.returncode != 0 or "capture" not in chk.stdout.lower():
-                return None
-            subprocess.run(
-                [
-                    audioctl_bin,
-                    "-d",
-                    dev,
-                    "-w",
-                    f"record.rate={int(sample_rate)}",
-                    f"record.channels={int(ch)}",
-                    "record.precision=16",
-                    "record.encoding=slinear_le",
-                    "record.blk_ms=20",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1.2,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-    try:
-        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
-        os.close(fd)
+    HAL.prepare_capture_device(dev, sample_rate, ch, blk_ms=20)
+    if HAL.is_device_available(dev):
         return dev, ch
-    except OSError:
-        if is_voice_lock_alive():
-            return "BUSY", ch
-        return None
+
+    if is_voice_lock_alive():
+        return "BUSY", ch
+    return None
 
 def build_eq_bus_pipeline(
     bank: EQChannelBankConfig,
@@ -482,22 +450,13 @@ def build_eq_bus_pipeline(
         "-loglevel",
         "error",
     ]
+
     if uses_usb and usb_mic is not None:
         usb_dev, usb_ch = usb_mic
-        cmd += [
-            "-thread_queue_size",
-            "512",
-            "-f",
-            "s16le",
-            "-ar",
-            str(rate),
-            "-ac",
-            str(usb_ch),
-            "-i",
-            usb_dev,
-        ]
+        cmd += HAL.build_ffmpeg_input_args(usb_dev, rate, usb_ch, queue_size=512)
         src_desc = f"USB {usb_dev}"
     else:
+
         cmd += ["-f", "jack", "-ac", "2", "-i", in_name]
         src_desc = "JACK"
 
@@ -513,7 +472,7 @@ def build_eq_bus_pipeline(
 
     try:
         proc = subprocess.Popen(
-            cmd,
+            HAL.wrap_jack_cmd(cmd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -640,10 +599,9 @@ def _wire_ports_pair(
         if exclusive_mono:
             for extra in srcs[1:]:
                 if (extra, dst) in links:
-                    subprocess.run([disc_bin, extra, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    HAL.disconnect_jack_ports(extra, dst)
         if (primary, dst) not in links:
-            r = subprocess.run([conn_bin, primary, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-            if r.returncode == 0:
+            if HAL.connect_jack_ports(primary, dst):
                 count += 1
         else:
             count += 1
@@ -652,24 +610,23 @@ def _wire_ports_pair(
     for idx, dst in enumerate(dsts):
         src = srcs[idx % len(srcs)]
         if (src, dst) not in links:
-            r = subprocess.run([conn_bin, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-            if r.returncode == 0:
+            if HAL.connect_jack_ports(src, dst):
                 count += 1
         else:
             count += 1
     return count
-
 
 def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = False) -> Tuple[int, int]:
     """
     Collega automaticamente SOLO il ramo del ruolo corrente (music | mic1 | mic2)
     e ripristina in sicurezza i collegamenti alla disattivazione/chiusura.
     """
-    conn_bin = shutil.which("jack_connect")
-    disc_bin = shutil.which("jack_disconnect")
+    conn_bin = ""
+    disc_bin = ""
     graph = read_jack_graph()
-    if not conn_bin or not disc_bin or graph is None:
+    if graph is None:
         return 0, 0
+
 
     _, out_ports, in_ports, links = graph
     role = normalize_eq_role(cfg.role)
@@ -696,8 +653,9 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
             c = p.split(":", 1)[0] + ":"
             if c not in clients:
                 clients.append(c)
-        chosen = next((c for c in clients if "strawberry" in c.lower()), clients[0] if clients else "")
+        chosen = HAL.preferred_jack_source_client(clients)
         src_ports = sorted([p for p in cand if p.startswith(chosen)], key=jack_port_sort_key) if chosen else []
+
         downstream_in = vmix_in if vmix_in else cap_in
         downstream_mon = [] if vmix_in else (mon_in if local_mon else [])
     else:
@@ -721,11 +679,11 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
         for s in out_ports:
             for d in eq_in:
                 if (s, d) in links:
-                    subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    HAL.disconnect_jack_ports(s, d)
         for s in eq_out:
             for d in in_ports:
                 if (s, d) in links:
-                    subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    HAL.disconnect_jack_ports(s, d)
         if role == "music":
             if src_ports and downstream_in:
                 _wire_ports_pair(conn_bin, disc_bin, src_ports, downstream_in, links)
@@ -739,14 +697,14 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     for s in src_ports:
         for d in downstream_in + downstream_mon:
             if (s, d) in links:
-                subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                HAL.disconnect_jack_ports(s, d)
 
     # Scollega eventuali uscite EQ rimaste attaccate a destinazioni obsolete (es. cambio stato Bus Voce)
     allowed_dsts = set(downstream_in + downstream_mon)
     for s in eq_out:
         for d in in_ports:
             if d not in allowed_dsts and (s, d) in links:
-                subprocess.run([disc_bin, s, d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                HAL.disconnect_jack_ports(s, d)
 
     is_music = (role == "music")
     in_l = 1 if uses_usb else _wire_ports_pair(conn_bin, disc_bin, src_ports, eq_in, links, exclusive_mono=is_music)

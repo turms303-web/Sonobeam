@@ -57,6 +57,7 @@ from Sonobeam import (
     stop_jack_server,
     sync_jack_routing,
 )
+from sonobeam_hal import HAL
 
 DETTAGLI_TECNICI = {
     "codec-hierarchy": (
@@ -205,7 +206,7 @@ class SonoBeamTkApp:
         self.available_encoders = detect_ffmpeg_encoders()
 
         self.root = root
-        self.root.title("SonoBeam Fortezza — Audio Control Center (NetBSD 11.1)")
+        self.root.title(f"SonoBeam Fortezza — Audio Control Center ({HAL.os_name})")
         self.root.geometry("1180x650")
         self.root.resizable(False, False)
 
@@ -232,7 +233,7 @@ class SonoBeamTkApp:
         self.live_jack_local_mon: bool = True
         self.live_jack_mon_target: str = "system:playback"
         # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
-        self.var_dev = tk.StringVar(value="/dev/audio")
+        self.var_dev = tk.StringVar(value=HAL.default_device)
         self.var_codec = tk.StringVar(value="opus")
         self.var_rate = tk.StringVar(value="48000")
         self.var_channels = tk.StringVar(value="2")
@@ -282,10 +283,10 @@ class SonoBeamTkApp:
         self.var_res_cutoff = tk.StringVar(value="0.00")
         self.var_dither_method = tk.StringVar(value="none")
 
-        # Kernel NetBSD audioctl & Loopback pad(4)
+        # Kernel Audio & Loopback
         self.var_kernel_blk_ms = tk.StringVar(value="20")
         self.var_pad_active = tk.BooleanVar(value=is_pad_loopback_active())
-        self.var_pad_dev = tk.StringVar(value="/dev/pad0")
+        self.var_pad_dev = tk.StringVar(value=HAL.default_loopback)
 
         # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
         self.jack_server_proc: subprocess.Popen | None = None
@@ -295,8 +296,8 @@ class SonoBeamTkApp:
         self._jack_probe_busy: bool = False
         self.var_capture_backend = tk.StringVar(value="netbsd")
         self.var_jack_client = tk.StringVar(value="SonoBeam_Capture")
-        self.var_jack_driver = tk.StringVar(value="sun")
-        self.var_jack_device = tk.StringVar(value="/dev/audio")
+        self.var_jack_driver = tk.StringVar(value=HAL.jack_drivers[0])
+        self.var_jack_device = tk.StringVar(value=HAL.default_device)
         self.var_jack_period = tk.StringVar(value="1024")
         self.var_jack_nperiods = tk.StringVar(value="2")
         self.var_jack_realtime = tk.BooleanVar(value=True)
@@ -843,7 +844,7 @@ class SonoBeamTkApp:
 
         ttk.Radiobutton(
             r_jb1,
-            text="NetBSD Kernel audio(4) / pad(4) [16-bit s16le]",
+            text=HAL.backend_label,
             variable=self.var_capture_backend,
             value="netbsd",
             command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")],
@@ -874,7 +875,7 @@ class SonoBeamTkApp:
         self.led_jack_srv = self.cv_jack_srv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
 
         ttk.Label(r_js1, text="Driver:").pack(side="left")
-        ttk.Combobox(r_js1, textvariable=self.var_jack_driver, values=["sun", "dummy"], state="readonly", width=8).pack(side="left", padx=(4, 12))
+        ttk.Combobox(r_js1, textvariable=self.var_jack_driver, values=HAL.jack_drivers, state="readonly", width=8).pack(side="left", padx=(4, 12))
         ttk.Label(r_js1, text="Device (sun):").pack(side="left")
         ttk.Entry(r_js1, textvariable=self.var_jack_device, width=13).pack(side="left", padx=(4, 12))
         ttk.Label(r_js1, text="Period:").pack(side="left")
@@ -1159,7 +1160,7 @@ class SonoBeamTkApp:
         self._set_tech_detail("codec-hierarchy")
 
     def _sync_kernel_and_pad_silent(self) -> bool:
-        dev = self.var_dev.get().strip() or "/dev/audio"
+        dev = self.var_dev.get().strip() or HAL.default_device
         rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
         ch = _safe_int(self.var_channels.get(), 2, 1, 2)
         blk = _safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200)
@@ -1167,10 +1168,11 @@ class SonoBeamTkApp:
         if is_pad_loopback_active():
             set_pad_loopback_state(
                 True,
-                pad_dev=self.var_pad_dev.get().strip() or "/dev/pad0",
+                pad_dev=self.var_pad_dev.get().strip() or HAL.default_loopback,
                 sample_rate=rate,
                 channels=ch,
             )
+
         return ok
 
     def _apply_tx_preset(self, preset_id: str, tier: str, codec_name: str, rate_hz: str, prec_bits: int, phase_mode: str, tech_key: str, label: str):
@@ -1316,21 +1318,23 @@ class SonoBeamTkApp:
         ch_v = _safe_int(self.var_channels.get(), 2, 1, 2)
         set_pad_loopback_state(
             active,
-            pad_dev=self.var_pad_dev.get().strip() or "/dev/pad0",
+            pad_dev=self.var_pad_dev.get().strip() or HAL.default_loopback,
             sample_rate=rate_v,
             channels=ch_v,
         )
         self._refresh_leds_and_ui()
 
     def _use_pad_as_capture(self):
-        dev = self.var_pad_dev.get().strip() or "/dev/pad0"
+        dev = self.var_pad_dev.get().strip() or HAL.default_loopback
+
         self.var_dev.set(dev)
         if not is_pad_loopback_active():
             self._toggle_pad_loopback(True)
         messagebox.showinfo("Sorgente Loopback", f"Sorgente di cattura impostata su {dev}.")
 
     def _apply_kernel_now(self):
-        dev = self.var_dev.get().strip() or "/dev/audio"
+        dev = self.var_dev.get().strip() or HAL.default_device
+
         rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
         ch = _safe_int(self.var_channels.get(), 2, 1, 2)
         blk = _safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200)
@@ -1343,12 +1347,12 @@ class SonoBeamTkApp:
             messagebox.showwarning("Avviso Kernel", f"Impossibile applicare via audioctl su {dev}.")
 
     def _inspect_kernel_live(self):
-        dev = self.var_dev.get().strip() or "/dev/audio"
+        dev = self.var_dev.get().strip() or HAL.default_device
         info = read_netbsd_audio_status(dev)
         self._set_tech_detail("kernel-clock")
         self.txt_exp.config(state="normal")
         self.txt_exp.delete("1.0", tk.END)
-        self.txt_exp.insert("1.0", f"• Snapshot live kernel NetBSD (audioctl -d {dev} -a):\n{info}")
+        self.txt_exp.insert("1.0", f"• Snapshot live kernel ({HAL.os_name} — {dev}):\n{info}")
         self.txt_exp.config(state="disabled")
 
     def _probe_jack_async(self, force: bool = False):
@@ -1401,9 +1405,10 @@ class SonoBeamTkApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _start_jack_ui(self):
-        drv = self.var_jack_driver.get().strip() or "sun"
-        dev = self.var_jack_device.get().strip() or "/dev/audio"
+        drv = self.var_jack_driver.get().strip() or HAL.jack_drivers[0]
+        dev = self.var_jack_device.get().strip() or HAL.default_device
         rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+
         per = _safe_int(self.var_jack_period.get(), 1024, 64, 8192)
         nper = _safe_int(self.var_jack_nperiods.get(), 2, 2, 8)
         rt_mode = bool(self.var_jack_realtime.get())
@@ -1581,7 +1586,8 @@ class SonoBeamTkApp:
             self.live_auto_dbus = auto_dbus
 
         cfg_obj = BroadcastConfig(
-            audio_dev=self.var_dev.get().strip() or "/dev/audio",
+            audio_dev=self.var_dev.get().strip() or HAL.default_device,
+
             sample_rate=_safe_int(self.var_rate.get(), 48000, 8000, 192000),
             channels=_safe_int(self.var_channels.get(), 2, 1, 2),
             codec=codec,
@@ -1617,11 +1623,11 @@ class SonoBeamTkApp:
             resample_cutoff=cut_val,
             dither_method=self.var_dither_method.get(),
             kernel_blk_ms=_safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200),
-            pad_device=self.var_pad_dev.get().strip() or "/dev/pad0",
+            pad_device=self.var_pad_dev.get().strip() or HAL.default_loopback,
             capture_backend=self.var_capture_backend.get().strip() or "netbsd",
             jack_client_name=self.var_jack_client.get().strip() or "SonoBeam_Capture",
-            jack_driver=self.var_jack_driver.get().strip() or "sun",
-            jack_device=self.var_jack_device.get().strip() or "/dev/audio",
+            jack_driver=self.var_jack_driver.get().strip() or HAL.jack_drivers[0],
+            jack_device=self.var_jack_device.get().strip() or HAL.default_device,
             jack_period=_safe_int(self.var_jack_period.get(), 1024, 64, 8192),
             jack_nperiods=_safe_int(self.var_jack_nperiods.get(), 2, 2, 8),
             jack_realtime=bool(self.var_jack_realtime.get()),
@@ -1914,7 +1920,8 @@ class SonoBeamTkApp:
                         if source_ready and get_jack_sample_rate() is not None:
                             cfg.sample_rate = get_jack_sample_rate()
                     else:
-                        source_ready = os.path.exists(cfg.audio_dev) and os.access(cfg.audio_dev, os.R_OK)
+                        source_ready = HAL.is_device_available(cfg.audio_dev)
+
                     if source_ready:
                         try:
                             enc_proc.terminate()

@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""
+sonobeam_hal.py - Hardware & OS Abstraction Layer per SonoBeam
+Supporta nativamente NetBSD, FreeBSD, OpenBSD e Linux.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from typing import List, Tuple
+
+
+class BaseAudioHAL:
+    os_name: str = "POSIX"
+    backend_label: str = "Kernel Audio [16-bit]"
+    default_device: str = "/dev/audio"
+    default_mic1: str = "/dev/audio1"
+    default_mic2: str = "/dev/audio2"
+    default_loopback: str = "/dev/pad0"
+    supports_kernel_config: bool = False
+    supports_pad_loopback: bool = False
+    jack_drivers: List[str] = ["dummy"]
+
+    def detect_capture_devices(self) -> List[Tuple[str, str]]:
+        return []
+
+    def prepare_capture_device(self, dev: str, rate: int, channels: int, blk_ms: int = 20) -> bool:
+        return True
+
+    def read_device_status(self, dev: str) -> str:
+        return f"Diagnostica kernel diretta non richiesta su {self.os_name} (dispositivo: {dev})."
+
+    def is_device_available(self, dev: str) -> bool:
+        return bool(dev and dev.strip())
+
+    def wrap_jack_cmd(self, cmd: List[str]) -> List[str]:
+        """Prepone eventuali wrapper JACK di sistema (es. pw-jack su Kubuntu/PipeWire)."""
+        return cmd
+
+    def uses_system_jack_daemon(self) -> bool:
+        """True se il server JACK è già gestito dal sistema (es. PipeWire su Kubuntu)."""
+        return False
+
+    def preferred_jack_source_client(self, clients: List[str]) -> str:
+        """Restituisce il client sorgente prioritario tra quelli rilevati."""
+        if not clients:
+            return ""
+        return next((c for c in clients if "strawberry" in c.lower()), clients[0])
+
+    def jack_backend_status(self) -> Optional[str]:
+        """Restituisce lo stato testuale delle porte (None = usa jack_lsp standard)."""
+        return None
+
+    def read_native_jack_graph(self):
+        """Restituisce (raw, out_ports, in_ports, links) se gestito nativamente (None = usa jack_lsp)."""
+        return None
+
+    def get_native_jack_sample_rate(self):
+        """Restituisce il sample rate del server (None = usa jack_samplerate)."""
+        return None
+
+    def connect_jack_ports(self, src: str, dst: str) -> bool:
+        """Collega due porte JACK/PipeWire."""
+        conn_bin = shutil.which("jack_connect")
+        if not conn_bin:
+            return False
+        try:
+            res = subprocess.run(
+                self.wrap_jack_cmd([conn_bin, src, dst]),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def disconnect_jack_ports(self, src: str, dst: str) -> bool:
+        """Scollega due porte JACK/PipeWire."""
+        disc_bin = shutil.which("jack_disconnect")
+        if not disc_bin:
+            return False
+        try:
+            res = subprocess.run(
+                self.wrap_jack_cmd([disc_bin, src, dst]),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
+
+        raise NotImplementedError
+
+    def build_jackd_args(
+
+        self, jackd_bin: str, driver: str, sample_rate: int, period: int, nperiods: int, device: str, realtime: bool
+    ) -> List[str]:
+        drv = (driver or self.jack_drivers[0]).strip().lower()
+        cmd = [jackd_bin]
+        if realtime:
+            cmd.append("-R")
+        if drv == "dummy":
+            cmd += ["-d", "dummy", "-r", str(sample_rate), "-p", str(period)]
+        else:
+            cmd += self._driver_specific_jackd_args(drv, sample_rate, period, nperiods, device)
+        return cmd
+
+    def _driver_specific_jackd_args(
+        self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
+    ) -> List[str]:
+        return ["-d", "dummy", "-r", str(sample_rate), "-p", str(period)]
+
+
+class NetBSDHAL(BaseAudioHAL):
+    os_name = "NetBSD"
+    backend_label = "NetBSD Kernel audio(4) / pad(4) [16-bit s16le]"
+    default_device = "/dev/audio"
+    default_mic1 = "/dev/audio1"
+    default_mic2 = "/dev/audio2"
+    default_loopback = "/dev/pad0"
+    supports_kernel_config = True
+    supports_pad_loopback = True
+    jack_drivers = ["sun", "dummy"]
+
+    def _supports_capture(self, dev_path: str) -> bool:
+        audioctl_bin = shutil.which("audioctl")
+        if not audioctl_bin:
+            return os.path.exists(dev_path)
+        try:
+            res = subprocess.run(
+                [audioctl_bin, "-d", dev_path, "props"],
+                capture_output=True, text=True, timeout=1.5, check=False
+            )
+            return res.returncode == 0 and ("capture" in res.stdout.lower())
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def detect_capture_devices(self) -> List[Tuple[str, str]]:
+        found: List[Tuple[str, str]] = []
+        acfg_bin = shutil.which("audiocfg")
+        if acfg_bin:
+            try:
+                res = subprocess.run([acfg_bin, "list"], capture_output=True, text=True, timeout=2.0, check=False)
+                for line in res.stdout.splitlines():
+                    m = re.match(r"^\s*(\d+):\s*\[.\]\s*(.+)$", line)
+                    if m:
+                        idx = int(m.group(1))
+                        desc = m.group(2).strip()
+                        low = desc.lower()
+                        if "play only" in low or "hdmi" in low or "displayport" in low:
+                            continue
+                        dev_path = f"/dev/audio{idx}"
+                        if (idx >= 1 or "usb" in low) and ("rec" in low or self._supports_capture(dev_path)):
+                            found.append((dev_path, desc))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not found:
+            for idx in (1, 2, 3, 4):
+                dev = f"/dev/audio{idx}"
+                if os.path.exists(dev) and self._supports_capture(dev):
+                    found.append((dev, f"Dispositivo Audio USB #{idx}"))
+        return found
+
+    def prepare_capture_device(self, dev: str, rate: int, channels: int, blk_ms: int = 20) -> bool:
+        audioctl_bin = shutil.which("audioctl")
+        if not audioctl_bin:
+            return False
+        safe_blk = max(5, min(200, int(blk_ms)))
+        cmd = [
+            audioctl_bin, "-d", dev, "-w",
+            f"record.rate={int(rate)}",
+            f"record.channels={int(channels)}",
+            "record.precision=16",
+            "record.encoding=slinear_le",
+            f"record.blk_ms={safe_blk}",
+        ]
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+            if res.returncode != 0:
+                res = subprocess.run(cmd[:-1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def read_device_status(self, dev: str) -> str:
+        audioctl_bin = shutil.which("audioctl")
+        if not audioctl_bin:
+            return f"audioctl non trovato (dispositivo: {dev})."
+        try:
+            res = subprocess.run([audioctl_bin, "-d", dev, "-a"], capture_output=True, text=True, timeout=2.5, check=False)
+            lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            return "\n".join(lines[:28]) if lines else f"Nessun dato da audioctl su {dev}."
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"Errore audioctl ({dev}): {exc}"
+
+    def is_device_available(self, dev: str) -> bool:
+        if not dev or not os.path.exists(dev):
+            return False
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            os.close(fd)
+            return True
+        except OSError:
+            return False
+
+    def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
+        args: List[str] = []
+        if queue_size > 0:
+            args += ["-thread_queue_size", str(queue_size)]
+        args += ["-f", "s16le", "-ar", str(rate), "-ac", str(channels), "-i", dev]
+        return args
+
+    def _driver_specific_jackd_args(
+        self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
+    ) -> List[str]:
+        dev = (device or self.default_device).strip()
+        return ["-d", "sun", "-d", dev, "-r", str(sample_rate), "-p", str(period), "-n", str(nperiods)]
+class FreeBSDHAL(BaseAudioHAL):
+    os_name = "FreeBSD"
+    backend_label = "FreeBSD OSS /dev/dsp [16-bit s16le]"
+    default_device = "/dev/dsp"
+    default_mic1 = "/dev/dsp1"
+    default_mic2 = "/dev/dsp2"
+    default_loopback = "/dev/dsp0"
+    jack_drivers = ["oss", "dummy"]
+
+    def detect_capture_devices(self) -> List[Tuple[str, str]]:
+        found: List[Tuple[str, str]] = []
+        if os.path.exists("/dev/sndstat"):
+            try:
+                with open("/dev/sndstat", "r", encoding="utf-8", errors="ignore") as fp:
+                    for line in fp:
+                        m = re.match(r"^pcm(\d+):\s*<([^>]+)>.*\(.*rec.*\)", line, re.IGNORECASE)
+                        if m:
+                            idx, desc = m.groups()
+                            if "hdmi" not in desc.lower():
+                                found.append((f"/dev/dsp{idx}", desc.strip()))
+            except OSError:
+                pass
+        return found
+
+    def read_device_status(self, dev: str) -> str:
+        if os.path.exists("/dev/sndstat"):
+            try:
+                with open("/dev/sndstat", "r", encoding="utf-8", errors="ignore") as fp:
+                    return fp.read(2000).strip()
+            except OSError:
+                pass
+        return f"Dispositivo FreeBSD OSS: {dev}"
+
+    def is_device_available(self, dev: str) -> bool:
+        if not dev or not os.path.exists(dev):
+            return False
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            os.close(fd)
+            return True
+        except OSError:
+            return False
+
+    def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
+        args: List[str] = []
+        if queue_size > 0:
+            args += ["-thread_queue_size", str(queue_size)]
+        args += ["-f", "oss", "-ar", str(rate), "-ac", str(channels), "-i", dev]
+        return args
+
+    def _driver_specific_jackd_args(
+        self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
+    ) -> List[str]:
+        dev = (device or self.default_device).strip()
+        return ["-d", "oss", "-C", dev, "-P", dev, "-r", str(sample_rate), "-p", str(period), "-n", str(nperiods)]
+
+
+class OpenBSDHAL(BaseAudioHAL):
+    os_name = "OpenBSD"
+    backend_label = "OpenBSD sndio (snd/0) [16-bit]"
+    default_device = "snd/0"
+    default_mic1 = "snd/1"
+    default_mic2 = "snd/2"
+    default_loopback = "snd/0.mon"
+    jack_drivers = ["sndio", "dummy"]
+
+    def detect_capture_devices(self) -> List[Tuple[str, str]]:
+        found: List[Tuple[str, str]] = []
+        sndioctl_bin = shutil.which("sndioctl")
+        if sndioctl_bin:
+            for idx in range(4):
+                dev = f"snd/{idx}"
+                try:
+                    res = subprocess.run(
+                        [sndioctl_bin, "-f", dev, "input.level"],
+                        capture_output=True, text=True, timeout=1.0, check=False
+                    )
+                    if res.returncode == 0:
+                        found.append((dev, f"Dispositivo sndio #{idx} ({dev})"))
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return found
+
+    def read_device_status(self, dev: str) -> str:
+        sndioctl_bin = shutil.which("sndioctl")
+        if not sndioctl_bin:
+            return f"sndioctl non trovato (dispositivo: {dev})."
+        try:
+            res = subprocess.run([sndioctl_bin, "-f", dev], capture_output=True, text=True, timeout=2.0, check=False)
+            return res.stdout.strip() or f"Nessun dato da sndioctl su {dev}."
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"Errore sndioctl ({dev}): {exc}"
+
+    def is_device_available(self, dev: str) -> bool:
+        if not dev or not dev.strip():
+            return False
+        sndioctl_bin = shutil.which("sndioctl")
+        if not sndioctl_bin:
+            return True
+        try:
+            res = subprocess.run(
+                [sndioctl_bin, "-f", dev.strip(), "input.level"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
+        args: List[str] = []
+        if queue_size > 0:
+            args += ["-thread_queue_size", str(queue_size)]
+        args += ["-f", "sndio", "-ar", str(rate), "-ac", str(channels), "-i", dev]
+        return args
+
+    def _driver_specific_jackd_args(
+        self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
+    ) -> List[str]:
+        dev = (device or self.default_device).strip()
+        return ["-d", "sndio", "-d", dev, "-r", str(sample_rate), "-p", str(period)]
+
+
+class LinuxHAL(BaseAudioHAL):
+    os_name = "Kubuntu / Linux"
+    backend_label = "Linux ALSA / PipeWire [16-bit]"
+    default_device = "default"
+    default_mic1 = "hw:1,0"
+    default_mic2 = "hw:2,0"
+    default_loopback = "hw:Loopback,1,0"
+    jack_drivers = ["pipewire", "alsa", "dummy"]
+
+    def _pw_jack_bin(self) -> str:
+        return shutil.which("pw-jack") or ""
+
+    def _pw_link_bin(self) -> str:
+        return shutil.which("pw-link") or ""
+
+    def uses_system_jack_daemon(self) -> bool:
+        return bool(self._pw_jack_bin() or self._pw_link_bin())
+
+    def wrap_jack_cmd(self, cmd: List[str]) -> List[str]:
+        pw_bin = self._pw_jack_bin()
+        if pw_bin and cmd and cmd[0] != pw_bin:
+            return [pw_bin] + cmd
+        return cmd
+
+    def preferred_jack_source_client(self, clients: List[str]) -> str:
+        if not clients:
+            return ""
+        # Priorità ad AGGRO.VirtualSink (Aggro Fortezza), poi Strawberry
+        aggro = next((c for c in clients if "aggro.virtualsink" in c.lower()), "")
+        if aggro:
+            return aggro
+        return next((c for c in clients if "strawberry" in c.lower()), clients[0])
+
+    def jack_backend_status(self) -> Optional[str]:
+        if shutil.which("jack_lsp"):
+            return None
+        pw_link = self._pw_link_bin()
+        if not pw_link:
+            return "pw-link / jack_lsp non trovati."
+        try:
+            res = subprocess.run([pw_link, "-iol"], capture_output=True, text=True, timeout=2.0, check=False)
+            if res.returncode != 0:
+                return f"PipeWire non raggiungibile: {res.stderr.strip()}"
+            lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip()]
+            return "\n".join(lines[:36]) if lines else "PipeWire attivo (nessuna porta registrata)."
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"Errore pw-link: {exc}"
+
+    def read_native_jack_graph(self):
+        if shutil.which("jack_lsp"):
+            return None
+        pw_link = self._pw_link_bin()
+        if not pw_link:
+            return None
+        try:
+            res_o = subprocess.run([pw_link, "-o"], capture_output=True, text=True, timeout=1.5, check=False)
+            res_i = subprocess.run([pw_link, "-i"], capture_output=True, text=True, timeout=1.5, check=False)
+            res_l = subprocess.run([pw_link, "-l"], capture_output=True, text=True, timeout=1.5, check=False)
+            if res_o.returncode != 0 or res_i.returncode != 0:
+                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+        out_ports = [ln.strip() for ln in res_o.stdout.splitlines() if ln.strip()]
+        in_ports = [ln.strip() for ln in res_i.stdout.splitlines() if ln.strip()]
+        links = set()
+        cur_src = None
+        for raw in res_l.stdout.splitlines():
+            if not raw.startswith((" ", "\t")):
+                cur_src = raw.strip()
+            elif cur_src:
+                st = raw.strip()
+                if st.startswith("|->"):
+                    dst = st[3:].strip()
+                    if dst:
+                        links.add((cur_src, dst))
+                        links.add((dst, cur_src))
+        raw_sig = res_o.stdout + "\n" + res_i.stdout + "\n" + res_l.stdout
+        return raw_sig, out_ports, in_ports, links
+
+    def get_native_jack_sample_rate(self):
+        if shutil.which("jack_samplerate"):
+            return None
+        pw_meta = shutil.which("pw-metadata")
+        if not pw_meta:
+            return None
+        try:
+            res = subprocess.run([pw_meta, "-n", "settings"], capture_output=True, text=True, timeout=1.5, check=False)
+            if res.returncode == 0:
+                m_force = re.search(r"clock\.force-rate'\s+value:'(\d+)'", res.stdout)
+                if m_force and int(m_force.group(1)) > 0:
+                    return int(m_force.group(1))
+                m_rate = re.search(r"clock\.rate'\s+value:'(\d+)'", res.stdout)
+                if m_rate and int(m_rate.group(1)) > 0:
+                    return int(m_rate.group(1))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def connect_jack_ports(self, src: str, dst: str) -> bool:
+        if shutil.which("jack_connect"):
+            return super().connect_jack_ports(src, dst)
+        pw_link = self._pw_link_bin()
+        if not pw_link:
+            return False
+        try:
+            res = subprocess.run([pw_link, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def disconnect_jack_ports(self, src: str, dst: str) -> bool:
+        if shutil.which("jack_disconnect"):
+            return super().disconnect_jack_ports(src, dst)
+        pw_link = self._pw_link_bin()
+        if not pw_link:
+            return False
+        try:
+            res = subprocess.run([pw_link, "-d", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def detect_capture_devices(self) -> List[Tuple[str, str]]:
+        found: List[Tuple[str, str]] = []
+        arecord_bin = shutil.which("arecord")
+        if arecord_bin:
+            try:
+                res = subprocess.run([arecord_bin, "-l"], capture_output=True, text=True, timeout=2.0, check=False)
+                for line in res.stdout.splitlines():
+                    m = re.match(r"^card\s+(\d+):\s*[^\[]+\[([^\]]+)\],\s*device\s+(\d+):\s*[^\[]+\[([^\]]+)\]", line)
+                    if m:
+                        card_id, card_name, dev_id, dev_name = m.groups()
+                        if "hdmi" in card_name.lower() or "hdmi" in dev_name.lower():
+                            continue
+                        found.append((f"hw:{card_id},{dev_id}", f"{card_name} — {dev_name}"))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return found
+
+    def read_device_status(self, dev: str) -> str:
+        arecord_bin = shutil.which("arecord")
+        if not arecord_bin:
+            return f"Dispositivo Linux ALSA: {dev}"
+        try:
+            res = subprocess.run([arecord_bin, "-l"], capture_output=True, text=True, timeout=2.0, check=False)
+            return res.stdout.strip() or f"Nessuna scheda ALSA rilevata ({dev})."
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"Errore arecord ({dev}): {exc}"
+
+    def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
+        clean_dev = (dev or self.default_device).strip()
+        alsa_dev = clean_dev.replace("hw:", "plughw:", 1) if clean_dev.startswith("hw:") else clean_dev
+        args: List[str] = []
+        if queue_size > 0:
+            args += ["-thread_queue_size", str(queue_size)]
+        args += ["-f", "alsa", "-ar", str(rate), "-ac", str(channels), "-i", alsa_dev]
+        return args
+
+    def _driver_specific_jackd_args(
+        self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
+    ) -> List[str]:
+        dev = (device or self.default_device).strip()
+        if dev == "/dev/audio":
+            dev = "hw:0"
+        return ["-d", "alsa", "-d", dev, "-r", str(sample_rate), "-p", str(period), "-n", str(nperiods)]
+
+
+def _create_hal() -> BaseAudioHAL:
+    plat = sys.platform.lower()
+    if plat.startswith("netbsd"):
+        return NetBSDHAL()
+    if plat.startswith("freebsd"):
+        return FreeBSDHAL()
+    if plat.startswith("openbsd"):
+        return OpenBSDHAL()
+    return LinuxHAL()
+
+
+HAL: BaseAudioHAL = _create_hal()
