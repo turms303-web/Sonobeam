@@ -2329,7 +2329,11 @@ class SonoBeamTkApp:
                             if rec_fp:
                                 rec_fp.write(encoded)
 
+                    if q_bytes > 0 and not sender.is_encoder_restart_pending():
+                        connected, q_bytes = sender.flush()
                 else:
+                    if q_bytes > 0 and not sender.is_encoder_restart_pending():
+                        connected, q_bytes = sender.flush()
                     time.sleep(0.05)
 
                 connected = sender.is_connected()

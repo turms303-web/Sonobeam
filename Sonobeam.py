@@ -810,7 +810,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     if out_chain:
         filter_complex = (
             f"[0:a]{','.join(out_chain)}[enc];"
-            f"[0:a]ebur128=peak=true,anullsink"
+            f"[0:a]ebur128=peak=true:metadata=0,anullsink"
         )
         cmd += [
             "-filter_complex",
@@ -825,7 +825,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     else:
         cmd += [
             "-filter_complex",
-            "[0:a]asplit=2[enc][eb];[eb]ebur128=peak=true,anullsink",
+            "[0:a]asplit=2[enc][eb];[eb]ebur128=peak=true:metadata=0,anullsink",
             "-map",
             "[enc]",
             "-ar",
@@ -1182,14 +1182,24 @@ class BroadcastSender:
             self._close_locked()
             return False
 
-    def _enqueue_locked(self, data: bytes):
-        if not data or len(data) > self._max_buffer_bytes:
-            return
-        while self._queue and (self._buffered_bytes + len(data) > self._max_buffer_bytes):
-            dropped = self._queue.popleft()
-            self._buffered_bytes -= len(dropped)
+    def _enqueue_locked(self, data: bytes) -> bool:
+        if not data:
+            return True
+        if self._buffered_bytes + len(data) > self._max_buffer_bytes:
+            if self._requires_stream_header():
+                self._close_locked()
+                self._queue.clear()
+                self._buffered_bytes = 0
+                self.needs_encoder_restart = True
+                return False
+            while self._queue and (self._buffered_bytes + len(data) > self._max_buffer_bytes):
+                dropped = self._queue.popleft()
+                self._buffered_bytes -= len(dropped)
+            if len(data) > self._max_buffer_bytes:
+                return True
         self._queue.append(data)
         self._buffered_bytes += len(data)
+        return True
 
     def _flush_queue_locked(self) -> bool:
         while self._queue and self.sock is not None:
@@ -1204,7 +1214,6 @@ class BroadcastSender:
                 return False
 
             if not wlist:
-                # Socket temporaneamente pieno: mantiene i pacchetti in coda senza stallare ffmpeg
                 return True
 
             pkt = self._queue[0]
@@ -1225,6 +1234,14 @@ class BroadcastSender:
                     self.needs_encoder_restart = True
                 return False
         return self.sock is not None
+
+    def flush(self) -> Tuple[bool, int]:
+        """Drena attivamente la coda pendente verso il socket di rete."""
+        with self._lock:
+            if self.sock is None:
+                return False, self._buffered_bytes
+            ok = self._flush_queue_locked()
+            return ok, self._buffered_bytes
 
     def send_buffered(self, data: bytes) -> Tuple[bool, int]:
         """
@@ -1251,7 +1268,8 @@ class BroadcastSender:
                         self._backoff_sec = min(8.0, self._backoff_sec * 1.5)
 
             if self.sock is not None or not self._requires_stream_header():
-                self._enqueue_locked(data)
+                if not self._enqueue_locked(data):
+                    return False, 0
 
             connected_now = self._flush_queue_locked() if self.sock is not None else False
             return connected_now, self._buffered_bytes
@@ -2108,7 +2126,11 @@ def main():
                         if rec_fp:
                             rec_fp.write(encoded)
 
+                if q_bytes > 0 and not sender.is_encoder_restart_pending():
+                    connected, q_bytes = sender.flush()
             else:
+                if q_bytes > 0 and not sender.is_encoder_restart_pending():
+                    connected, q_bytes = sender.flush()
                 time.sleep(0.05)
 
             if connected and (now - last_listeners_poll >= 4.0):

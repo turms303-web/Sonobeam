@@ -8,6 +8,7 @@ import ctypes
 import ctypes.util
 import hashlib
 import os
+import select
 import shutil
 import subprocess
 import threading
@@ -828,23 +829,37 @@ class JackCaptureFeeder:
     def _pump_loop(self) -> None:
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
-        if self.target_stdin is not None:
-            try:
-                os.set_blocking(self.target_stdin.fileno(), False)
-            except OSError:
-                pass
-        while not self._closed and self._ctx and self.target_stdin is not None:
+        if self.target_stdin is None:
+            return
+        try:
+            fd = self.target_stdin.fileno()
+            os.set_blocking(fd, False)
+        except (OSError, ValueError):
+            return
+        while not self._closed and self._ctx:
             got = int(self._helper.sb_jack_read_wait(ctypes.c_void_p(self._ctx), buf, max_floats, 40))
             if self._closed:
                 break
             if got > 0:
-                try:
-                    os.write(self.target_stdin.fileno(), ctypes.string_at(buf, got * 4))
-                except BlockingIOError:
-                    continue
-                except (OSError, ValueError):
-                    self._closed = True
-                    break
+                raw = ctypes.string_at(buf, got * 4)
+                view = memoryview(raw)
+                offset = 0
+                total = len(raw)
+                while offset < total and not self._closed:
+                    try:
+                        _, wlist, _ = select.select([], [fd], [], 0.02)
+                        if not wlist:
+                            continue
+                        written = os.write(fd, view[offset:])
+                        if written <= 0:
+                            self._closed = True
+                            break
+                        offset += written
+                    except BlockingIOError:
+                        continue
+                    except (OSError, ValueError):
+                        self._closed = True
+                        break
 
     def close(self) -> None:
         with self._lock:
@@ -926,6 +941,7 @@ class JackDuplexBridge:
             for idx in range(1, ch_cnt + 1):
                 out_names.append(f"{prefix}:output_{idx}" if prefix else f"output_{idx}")
 
+        self._out_channels = max(1, len(out_names))
         self._helper, self._ctx, self.sample_rate = _open_c_ctx(self.client_name, in_names, out_names)
         self._in_thread = threading.Thread(target=self._in_loop, daemon=True)
         self._out_thread = threading.Thread(target=self._out_loop, daemon=True)
@@ -935,43 +951,81 @@ class JackDuplexBridge:
     def _in_loop(self) -> None:
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
-        if self.proc.stdin is not None:
-            try:
-                os.set_blocking(self.proc.stdin.fileno(), False)
-            except OSError:
-                pass
-        while not self._closed and self._ctx and self.proc.stdin is not None:
+        if self.proc.stdin is None:
+            return
+        try:
+            fd = self.proc.stdin.fileno()
+            os.set_blocking(fd, False)
+        except (OSError, ValueError):
+            return
+        while not self._closed and self._ctx:
             got = int(self._helper.sb_jack_read_wait(ctypes.c_void_p(self._ctx), buf, max_floats, 40))
             if self._closed:
                 break
             if got > 0:
-                try:
-                    os.write(self.proc.stdin.fileno(), ctypes.string_at(buf, got * 4))
-                except BlockingIOError:
-                    continue
-                except (OSError, ValueError):
-                    break
+                raw = ctypes.string_at(buf, got * 4)
+                view = memoryview(raw)
+                offset = 0
+                total = len(raw)
+                while offset < total and not self._closed:
+                    try:
+                        _, wlist, _ = select.select([], [fd], [], 0.02)
+                        if not wlist:
+                            continue
+                        written = os.write(fd, view[offset:])
+                        if written <= 0:
+                            return
+                        offset += written
+                    except BlockingIOError:
+                        continue
+                    except (OSError, ValueError):
+                        return
 
     def _out_loop(self) -> None:
         pending = bytearray()
-        out_ch_cnt = max(1, sum(1 for _ in range(16)))
-        max_pending_bytes = max(32768, (self.sample_rate // 6) * 4 * 4)
-        while not self._closed and self._ctx and self.proc.stdout is not None:
+        frame_bytes = self._out_channels * 4
+        max_pending_bytes = max(32768, (self.sample_rate // 6) * frame_bytes)
+        max_pending_bytes -= (max_pending_bytes % frame_bytes)
+        if self.proc.stdout is None:
+            return
+        try:
+            fd = self.proc.stdout.fileno()
+            os.set_blocking(fd, False)
+        except (OSError, ValueError):
+            return
+        while not self._closed and self._ctx:
             try:
-                chunk = os.read(self.proc.stdout.fileno(), 16384)
+                rlist, _, _ = select.select([fd], [], [], 0.02)
+                if not rlist:
+                    if pending:
+                        n_frames = len(pending) // frame_bytes
+                        n_floats = n_frames * self._out_channels
+                        if n_floats > 0:
+                            raw_slice = bytes(pending[: n_floats * 4])
+                            arr = (ctypes.c_float * n_floats).from_buffer_copy(raw_slice)
+                            written = int(self._helper.sb_jack_write(ctypes.c_void_p(self._ctx), arr, n_floats))
+                            written_aligned = written - (written % self._out_channels)
+                            if written_aligned > 0:
+                                del pending[: written_aligned * 4]
+                    continue
+                chunk = os.read(fd, 16384)
                 if not chunk:
                     break
                 pending.extend(chunk)
                 if len(pending) > max_pending_bytes:
-                    trim = (len(pending) - max_pending_bytes) & ~15
-                    del pending[:trim]
-                n_floats = len(pending) // 4
+                    excess = len(pending) - max_pending_bytes
+                    trim = excess - (excess % frame_bytes)
+                    if trim > 0:
+                        del pending[:trim]
+                n_frames = len(pending) // frame_bytes
+                n_floats = n_frames * self._out_channels
                 if n_floats > 0:
                     raw_slice = bytes(pending[: n_floats * 4])
                     arr = (ctypes.c_float * n_floats).from_buffer_copy(raw_slice)
                     written = int(self._helper.sb_jack_write(ctypes.c_void_p(self._ctx), arr, n_floats))
-                    if written > 0:
-                        del pending[: written * 4]
+                    written_aligned = written - (written % self._out_channels)
+                    if written_aligned > 0:
+                        del pending[: written_aligned * 4]
             except (BlockingIOError, OSError, ValueError):
                 if self._closed:
                     break

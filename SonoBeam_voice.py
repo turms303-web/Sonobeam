@@ -478,13 +478,13 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
         if len(mic_nodes) == 1:
 
             fc.append(
-                f"{mic_nodes[0]}astats=metadata=1:reset=15:measure_overall=1:measure_perchannel=0,"
+                f"{mic_nodes[0]}astats=metadata=1:reset=30:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
             )
         else:
             fc.append(
                 f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0,"
-                f"astats=metadata=1:reset=15:measure_overall=1:measure_perchannel=0,"
+                f"astats=metadata=1:reset=30:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
 
             )
