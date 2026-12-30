@@ -167,6 +167,7 @@ class BroadcastConfig:
     pad_device: str = field(default_factory=lambda: HAL.default_loopback)
     # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
     capture_backend: str = "netbsd"   # "netbsd" (kernel nativo) | "jack" (32-bit float f32le)
+    clock_source: str = "audio"       # "audio" (Scheda Audio hardware) | "system" (Timer di Sistema)
     jack_client_name: str = "SonoBeam_Capture"
     jack_driver: str = field(default_factory=lambda: HAL.jack_drivers[0])
     jack_device: str = field(default_factory=lambda: HAL.default_device)
@@ -175,9 +176,10 @@ class BroadcastConfig:
     jack_realtime: bool = True
     jack_auto_connect_source: bool = True
     jack_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
-    jack_local_monitor: bool = True
+    jack_local_monitor: bool = False
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
+
     auto_dbus: bool = True
     record_local: bool = False
     record_path: str = "broadcast_live.opus"
@@ -561,10 +563,24 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     bus_out_prefix = f"{bus_base}_Out:"
     excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
 
-    # Collega sempre il player esterno agli ingressi persistenti SonoBeam_Hub:music_in_1/2 (se attivo)
+    mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
+    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
+    if not mon_inputs and mon_prefix == "system:playback":
+        mon_inputs = sorted(
+            [p for p in input_ports if p.startswith("alsa_output.") and ":playback_" in p],
+            key=jack_port_sort_key,
+        )
+
+    # Collega il player esterno a SonoBeam_Hub:music_in_1/2 e scollega sempre il cavo diretto grezzo Player -> Casse
+    raw_players, all_matched_players = resolve_raw_player_ports(output_ports, cfg.jack_source_pattern, excluded)
+    if mon_inputs and all_matched_players:
+        for p_src in all_matched_players:
+            for dst in mon_inputs:
+                if (p_src, dst) in existing_links:
+                    HAL.disconnect_jack_ports(p_src, dst)
+
     hub_music_in = sorted([p for p in input_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
     if hub_music_in:
-        raw_players, _ = resolve_raw_player_ports(output_ports, cfg.jack_source_pattern, excluded)
         for idx, dst in enumerate(hub_music_in):
             if raw_players:
                 src = raw_players[idx % len(raw_players)]
@@ -579,13 +595,6 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     )
 
     cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=jack_port_sort_key)
-    mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
-    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
-    if not mon_inputs and mon_prefix == "system:playback":
-        mon_inputs = sorted(
-            [p for p in input_ports if p.startswith("alsa_output.") and ":playback_" in p],
-            key=jack_port_sort_key,
-        )
 
     # Se il Bus Voce è attivo, delega il cablaggio a valle al modulo dedicato
     if voice_bus_active:
@@ -627,8 +636,14 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
             if HAL.connect_jack_ports(src, dst):
                 cap_links += 1
 
-    if matched_sources and mon_inputs:
-        if cfg.jack_local_monitor:
+    if mon_inputs:
+        allowed_mon_set = set(matched_sources) if (cfg.jack_local_monitor and matched_sources) else set()
+        for out_p in output_ports:
+            if out_p not in allowed_mon_set:
+                for dst in mon_inputs:
+                    if (out_p, dst) in existing_links:
+                        HAL.disconnect_jack_ports(out_p, dst)
+        if cfg.jack_local_monitor and matched_sources:
             for idx, dst in enumerate(mon_inputs):
                 src = matched_sources[idx % len(matched_sources)]
                 if (src, dst) in existing_links:
@@ -636,11 +651,6 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
                     continue
                 if HAL.connect_jack_ports(src, dst):
                     mon_links += 1
-        else:
-            for src in matched_sources:
-                for dst in mon_inputs:
-                    if (src, dst) in existing_links:
-                        HAL.disconnect_jack_ports(src, dst)
 
     _LAST_JACK_GRAPH_SNAPSHOT = state_sig
     _LAST_JACK_COUNTS = (cap_links, mon_links)
@@ -1551,6 +1561,109 @@ def set_pad_loopback_state(active: bool, pad_dev: str = "/dev/pad0", sample_rate
     atomic_write_text(PAD_DISABLED_PATH, content, mode=0o600)
     return PAD_DISABLED_PATH
 
+def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[Tuple[int, Optional[int]]]:
+    """
+    Interroga il server Icecast o Shoutcast e restituisce (ascoltatori_attuali, picco_ascoltatori)
+    oppure None se non raggiungibile o statistiche disabilitate.
+    """
+    import urllib.request
+    import xml.etree.ElementTree as ET
+
+    host = (srv.host or "").strip()
+    if not host:
+        return None
+    port = int(srv.port or 8000)
+    proto = (srv.proto or "icecast").strip().lower()
+    base_url = f"http://{host}:{port}"
+
+    if proto == "icecast":
+        target_mount = srv.mount.strip() or "/live.opus"
+        if not target_mount.startswith("/"):
+            target_mount = "/" + target_mount
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/status-json.xsl",
+                headers={"User-Agent": "Sonobeam/1.2.0"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_json = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
+            icestats = raw_json.get("icestats", {})
+            sources = icestats.get("source", [])
+            if isinstance(sources, dict):
+                sources = [sources]
+            if isinstance(sources, list):
+                for src in sources:
+                    if not isinstance(src, dict):
+                        continue
+                    listenurl = str(src.get("listenurl", ""))
+                    mount_field = str(src.get("mount", ""))
+                    if mount_field == target_mount or listenurl.endswith(target_mount):
+                        cur_l = int(src.get("listeners", 0))
+                        peak_raw = src.get("listener_peak")
+                        peak_l = int(peak_raw) if peak_raw is not None else None
+                        return cur_l, peak_l
+        except Exception:
+            pass
+
+        # Fallback su /admin/stats.xml autenticato se le statistiche JSON pubbliche sono disattivate
+        try:
+            auth = base64.b64encode(f"{srv.user}:{srv.password}".encode("utf-8")).decode("ascii")
+            req_xml = urllib.request.Request(
+                f"{base_url}/admin/stats.xml",
+                headers={
+                    "Authorization": f"Basic {auth}",
+                    "User-Agent": "Sonobeam/1.2.0",
+                },
+            )
+            with urllib.request.urlopen(req_xml, timeout=timeout) as resp_xml:
+                root = ET.fromstring(resp_xml.read(65536))
+            for src_el in root.findall("source"):
+                if src_el.attrib.get("mount") == target_mount:
+                    cur_txt = src_el.findtext("listeners")
+                    peak_txt = src_el.findtext("listener_peak")
+                    if cur_txt is not None:
+                        cur_l = int(cur_txt.strip())
+                        peak_l = int(peak_txt.strip()) if peak_txt is not None else None
+                        return cur_l, peak_l
+        except Exception:
+            pass
+        return None
+
+    # Shoutcast v2 (/stats?json=1&sid=1) con fallback Shoutcast v1 (/7.html)
+    try:
+        req_sc = urllib.request.Request(
+            f"{base_url}/stats?json=1&sid=1",
+            headers={"User-Agent": "Mozilla/5.0 (Sonobeam/1.2.0)"},
+        )
+        with urllib.request.urlopen(req_sc, timeout=timeout) as resp_sc:
+            sc_json = json.loads(resp_sc.read(32768).decode("utf-8", errors="ignore"))
+        if isinstance(sc_json, dict) and "currentlisteners" in sc_json:
+            cur_l = int(sc_json.get("currentlisteners", 0))
+            peak_raw = sc_json.get("peaklisteners")
+            peak_l = int(peak_raw) if peak_raw is not None else None
+            return cur_l, peak_l
+    except Exception:
+        pass
+
+    try:
+        req_7 = urllib.request.Request(
+            f"{base_url}/7.html",
+            headers={"User-Agent": "Mozilla/5.0 (Sonobeam/1.2.0)"},
+        )
+        with urllib.request.urlopen(req_7, timeout=timeout) as resp_7:
+            html_txt = resp_7.read(4096).decode("latin-1", errors="ignore")
+        m_body = re.search(r"<body[^>]*>(.*?)</body>", html_txt, re.IGNORECASE | re.DOTALL)
+        csv_part = (m_body.group(1) if m_body else html_txt).strip()
+        parts = csv_part.split(",")
+        if parts and parts[0].strip().isdigit():
+            cur_l = int(parts[0].strip())
+            peak_l = int(parts[2].strip()) if len(parts) > 2 and parts[2].strip().isdigit() else None
+            return cur_l, peak_l
+    except Exception:
+        pass
+    return None
+
+
 def poll_strawberry_dbus(last_track: str) -> Optional[str]:
     try:
         out = subprocess.check_output(
@@ -1731,7 +1844,10 @@ def main():
         )
         sys.exit(1)
 
+    HAL.apply_clock_source(getattr(cfg, "clock_source", "audio"), int(cfg.sample_rate))
+
     sender = BroadcastSender(srv, cfg)
+
     connected = sender.ensure_connected(force=True)
 
     use_jack = (cfg.capture_backend.lower() == "jack")
@@ -1755,6 +1871,10 @@ def main():
     dbus_lock = threading.Lock()
     dbus_busy = False
     dbus_result: Optional[str] = None
+    last_listeners_poll = 0.0
+    listeners_lock = threading.Lock()
+    listeners_busy = False
+    listeners_disp = "N/D"
     last_jack_route = time.monotonic()
     last_fallback_probe = time.monotonic()
     last_ui_draw = 0.0
@@ -1948,13 +2068,37 @@ def main():
             else:
                 time.sleep(0.05)
 
+            if connected and (now - last_listeners_poll >= 4.0):
+                with listeners_lock:
+                    can_poll_lst = not listeners_busy
+                    if can_poll_lst:
+                        listeners_busy = True
+                        last_listeners_poll = now
+                if can_poll_lst:
+                    def _cli_listeners_worker():
+                        nonlocal listeners_busy, listeners_disp
+                        res_str = "N/D"
+                        try:
+                            stats = fetch_server_listeners(srv)
+                            if stats is not None:
+                                cur_l, peak_l = stats
+                                res_str = f"{cur_l} (Peak: {peak_l})" if peak_l is not None else f"{cur_l}"
+                        finally:
+                            with listeners_lock:
+                                listeners_disp = res_str
+                                listeners_busy = False
+
+                    threading.Thread(target=_cli_listeners_worker, daemon=True).start()
+
             if now - last_ui_draw >= 0.15:
                 last_ui_draw = now
+                with listeners_lock:
+                    cur_lst_txt = listeners_disp if connected else "Offline"
                 sys.stdout.write("\033[H\033[J")
                 sys.stdout.write("=== SonoBeam PYTHON (NetBSD 11.1 — Zero-PCM Bit-Transparent) ===\n")
                 sys.stdout.write(
                     f"Server : {srv.proto.upper()} {srv.name} — {srv.host}:{srv.port}{srv.mount} "
-                    f"({'CONNECTED' if connected and not last_ffmpeg_err else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB\n"
+                    f"({'CONNECTED' if connected and not last_ffmpeg_err else 'RECONNECTING'}) | Buf: {q_bytes // 1024} KB | Listeners: {cur_lst_txt}\n"
                 )
                 if last_ffmpeg_err:
                     detail_line = f"ERRORE ENCODER: {last_ffmpeg_err}"

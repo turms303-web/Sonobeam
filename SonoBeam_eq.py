@@ -659,6 +659,11 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     music_pat, cap_name, mon_name, local_mon, voice_bus = _read_runtime_routing_prefs()
     cap_in = sorted([p for p in in_ports if p.startswith(f"{cap_name}:")], key=jack_port_sort_key)
     mon_in = sorted([p for p in in_ports if p.startswith(f"{mon_name}:")], key=jack_port_sort_key)
+    if not mon_in and mon_name == "system:playback":
+        mon_in = sorted(
+            [p for p in in_ports if p.startswith("alsa_output.") and ":playback_" in p],
+            key=jack_port_sort_key,
+        )
     vmix_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_In:")], key=jack_port_sort_key)
 
     if role == "music":
@@ -669,8 +674,14 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
                 _, out_ports, in_ports, links = g_refresh
         hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
 
+        raw_players, all_matched_players = resolve_raw_player_ports(out_ports, music_pat, excluded)
+        if mon_in and all_matched_players:
+            for p_src in all_matched_players:
+                for dst in mon_in:
+                    if (p_src, dst) in links:
+                        HAL.disconnect_jack_ports(p_src, dst)
+
         if hub_music_in:
-            raw_players, _ = resolve_raw_player_ports(out_ports, music_pat, excluded)
             for idx, dst in enumerate(hub_music_in):
                 if raw_players:
                     src = raw_players[idx % len(raw_players)]

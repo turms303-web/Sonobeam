@@ -40,6 +40,7 @@ from Sonobeam import (
     effective_output_params,
     effective_quality_summary,
     extract_ffmpeg_error_line,
+    fetch_server_listeners,
     get_jack_sample_rate,
         initialize_config_env,
     is_jack_running,
@@ -297,7 +298,11 @@ class SonoBeamTkApp:
         self.jack_running_cached: bool = False
         self.jack_sample_rate_cached: int | None = None
         self._jack_probe_busy: bool = False
+        self.listeners_text: str = "Standby"
+        self._listeners_busy: bool = False
+        self._last_listeners_poll: float = 0.0
         self.var_capture_backend = tk.StringVar(value="jack" if HAL.uses_system_jack_daemon() else "netbsd")
+        self.var_clock_source = tk.StringVar(value="audio")
         self.var_jack_client = tk.StringVar(value="SonoBeam_Capture")
         self.var_jack_driver = tk.StringVar(value=HAL.jack_drivers[0])
         self.var_jack_device = tk.StringVar(value=HAL.default_device)
@@ -306,7 +311,7 @@ class SonoBeamTkApp:
         self.var_jack_realtime = tk.BooleanVar(value=True)
         self.var_jack_auto_src = tk.BooleanVar(value=True)
         self.var_jack_src_pattern = tk.StringVar(value="strawberry|gst-launch|jackaudiosink")
-        self.var_jack_local_mon = tk.BooleanVar(value=True)
+        self.var_jack_local_mon = tk.BooleanVar(value=False)
         self.var_jack_mon_target = tk.StringVar(value="system:playback")
 
         # Server & Protocollo
@@ -420,7 +425,18 @@ class SonoBeamTkApp:
             font=("Arial", 8, "bold"),
             fg="#0055aa",
         )
-        self.lbl_ebur128.pack(anchor="w")
+        self.lbl_ebur128.pack(side="left", anchor="w")
+
+        box_lst = tk.Frame(f_lufs, bg="#14171c", bd=1, relief="sunken", padx=8, pady=1)
+        box_lst.pack(side="right", padx=(6, 0))
+        self.lbl_listeners = tk.Label(
+            box_lst,
+            text="Ascoltatori: Standby",
+            font=("TkFixedFont", 8, "bold"),
+            bg="#14171c",
+            fg="#2ea043",
+        )
+        self.lbl_listeners.pack()
 
         meta_frame = ttk.LabelFrame(top_split, text="Metadati Live (D-Bus Strawberry & ICY) & Registrazione")
         meta_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
@@ -808,6 +824,26 @@ class SonoBeamTkApp:
         cb_ch.pack(side="left", padx=5)
         cb_ch.bind("<<ComboboxSelected>>", self._on_kernel_channels_changed)
 
+        r_clk_src = ttk.Frame(f_clk)
+        r_clk_src.pack(fill="x", padx=10, pady=4)
+        ttk.Label(r_clk_src, text="Sorgente Clock Master:", width=34).pack(side="left")
+        ttk.Radiobutton(
+            r_clk_src,
+            text="Scheda Audio (Quarzo Hardware)",
+            variable=self.var_clock_source,
+            value="audio",
+            command=self._on_clock_source_changed,
+        ).pack(side="left", padx=(5, 14))
+        ttk.Radiobutton(
+            r_clk_src,
+            text="Sistema (Timer Kernel / Software)",
+            variable=self.var_clock_source,
+            value="system",
+            command=self._on_clock_source_changed,
+        ).pack(side="left", padx=(0, 10))
+        self.lbl_clock_status = tk.Label(r_clk_src, text="", font=("Arial", 8, "italic"), fg="#0055aa")
+        self.lbl_clock_status.pack(side="left", padx=8)
+
         if HAL.supports_kernel_config:
             r_k2 = ttk.Frame(f_clk)
             r_k2.pack(fill="x", padx=10, pady=4)
@@ -1102,6 +1138,18 @@ class SonoBeamTkApp:
         self.var_flac_rate.trace_add("write", _sync_codec_rate(self.var_flac_rate, "flac"))
         self.var_wav_rate.trace_add("write", _sync_codec_rate(self.var_wav_rate, "wav"))
 
+    def _on_clock_source_changed(self):
+        src = (self.var_clock_source.get() or "audio").strip().lower()
+        rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        if not HAL.uses_system_jack_daemon():
+            self.var_jack_driver.set("dummy" if src == "system" else HAL.jack_drivers[0])
+        ok, msg = HAL.apply_clock_source(src, rate)
+        if hasattr(self, "lbl_clock_status"):
+            self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
+        self._probe_jack_async(force=True)
+        self._refresh_leds_and_ui()
+        self._set_tech_detail("kernel-clock")
+
     def _on_kernel_rate_changed(self, event=None):
         r_val = self.var_rate.get()
         if r_val in ("44100", "48000", "96000"):
@@ -1111,6 +1159,8 @@ class SonoBeamTkApp:
                 self.var_wav_rate.set(r_val)
             finally:
                 self._suppress_manual_tier_reset = False
+        if (self.var_clock_source.get() or "audio").strip().lower() == "system":
+            HAL.apply_clock_source("system", _safe_int(r_val, 48000, 8000, 192000))
         self._sync_kernel_and_pad_silent()
         self._refresh_leds_and_ui()
         self._set_tech_detail("kernel-clock")
@@ -1677,6 +1727,7 @@ class SonoBeamTkApp:
             kernel_blk_ms=_safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200),
             pad_device=self.var_pad_dev.get().strip() or HAL.default_loopback,
             capture_backend=self.var_capture_backend.get().strip() or "netbsd",
+            clock_source=self.var_clock_source.get().strip() or "audio",
             jack_client_name=self.var_jack_client.get().strip() or "SonoBeam_Capture",
             jack_driver=self.var_jack_driver.get().strip() or HAL.jack_drivers[0],
             jack_device=self.var_jack_device.get().strip() or HAL.default_device,
@@ -1739,6 +1790,7 @@ class SonoBeamTkApp:
             self.var_kernel_blk_ms.set(str(cfg.kernel_blk_ms))
             self.var_pad_dev.set(cfg.pad_device)
             self.var_capture_backend.set(cfg.capture_backend)
+            self.var_clock_source.set(getattr(cfg, "clock_source", "audio"))
             self.var_jack_client.set(cfg.jack_client_name)
             self.var_jack_driver.set(cfg.jack_driver)
             self.var_jack_device.set(cfg.jack_device)
@@ -1775,6 +1827,10 @@ class SonoBeamTkApp:
             srv, cfg = loaded
             self._apply_server_config_to_vars(srv)
             self._apply_broadcast_config_to_vars(cfg)
+            clk_src = getattr(cfg, "clock_source", "audio")
+            ok, msg = HAL.apply_clock_source(clk_src, int(cfg.sample_rate))
+            if hasattr(self, "lbl_clock_status"):
+                self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
 
     def _save_all_config(self):
         try:
@@ -2322,6 +2378,38 @@ class SonoBeamTkApp:
             text=f"Stato: {st_txt}",
             fg="#007700" if conn else "#885500",
         )
+
+        if hasattr(self, "lbl_listeners"):
+            now_t = time.monotonic()
+            if not self.streaming:
+                self.listeners_text = "Standby"
+            elif (now_t - self._last_listeners_poll >= 4.0) and not self._listeners_busy:
+                self._last_listeners_poll = now_t
+                self._listeners_busy = True
+                srv_snap = self._build_server_config()
+
+                def _poll_listeners_bg(srv_obj: ServerConfig):
+                    res_txt = "N/D"
+                    try:
+                        stats = fetch_server_listeners(srv_obj)
+                        if stats is not None:
+                            cur_l, peak_l = stats
+                            res_txt = f"{cur_l} (Peak: {peak_l})" if peak_l is not None else f"{cur_l}"
+                    finally:
+                        def _apply_lst():
+                            self.listeners_text = res_txt
+                            self._listeners_busy = False
+                        try:
+                            self.root.after(0, _apply_lst)
+                        except RuntimeError:
+                            self._listeners_busy = False
+
+                threading.Thread(target=_poll_listeners_bg, args=(srv_snap,), daemon=True).start()
+
+            self.lbl_listeners.configure(
+                text=f"Ascoltatori: {self.listeners_text}",
+                fg="#2ea043" if self.streaming and self.listeners_text not in ("Standby", "N/D") else "#8b949e",
+            )
 
         self.root.after(40, self._poll_ui)
 

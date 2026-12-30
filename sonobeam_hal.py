@@ -49,6 +49,24 @@ class BaseAudioHAL:
         """True se il server JACK è già gestito dal sistema (es. PipeWire su Kubuntu)."""
         return False
 
+    def apply_clock_source(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
+        """Configura la sorgente clock master ('audio' = scheda audio, 'system' = timer di sistema)."""
+        src = (clock_source or "audio").strip().lower()
+        if src == "system":
+            return True, f"Clock di sistema selezionato (driver dummy @ {sample_rate} Hz)."
+        return True, f"Clock scheda audio selezionato (driver {self.jack_drivers[0]} @ {sample_rate} Hz)."
+
+    def is_hardware_playback_port(self, port_name: str) -> bool:
+        """Identifica porte di uscita hardware (casse/cuffie) su JACK/PipeWire."""
+        low = port_name.lower()
+        return low.startswith((
+            "system:playback",
+            "alsa_output.",
+            "oss_output.",
+            "sndio_output.",
+            "sun_output.",
+        ))
+
     def is_hardware_input_port(self, port_name: str) -> bool:
         """Identifica porte di ingresso fisico/microfonico da non agganciare mai come musica."""
         low = port_name.lower()
@@ -482,6 +500,29 @@ class LinuxHAL(BaseAudioHAL):
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return None
+
+    def apply_clock_source(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
+        src = (clock_source or "audio").strip().lower()
+        pw_meta = shutil.which("pw-metadata")
+        if not pw_meta:
+            return False, "pw-metadata non disponibile su questo sistema."
+        rate = max(8000, min(192000, int(sample_rate)))
+        target_val = str(rate) if src == "system" else "0"
+        try:
+            res = subprocess.run(
+                [pw_meta, "-n", "settings", "0", "clock.force-rate", target_val],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                if src == "system":
+                    return True, f"PipeWire Clock di Sistema forzato a {rate} Hz."
+                return True, "PipeWire Clock agganciato alla Scheda Audio (auto)."
+            return False, "Errore impostazione clock.force-rate su PipeWire."
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"Errore pw-metadata: {exc}"
 
     def connect_jack_ports(self, src: str, dst: str) -> bool:
         pw_link = self._pw_link_bin()

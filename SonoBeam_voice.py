@@ -200,6 +200,11 @@ def route_voice_bus_in_series(
     bus_mon_outputs = sorted([p for p in out_ports if p.startswith(bus_mon_prefix)], key=jack_port_sort_key)
     cap_inputs = sorted([p for p in in_ports if p.startswith(cap_prefix)], key=jack_port_sort_key)
     mon_inputs = sorted([p for p in in_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
+    if not mon_inputs and cfg.monitor_target_prefix.strip() == "system:playback":
+        mon_inputs = sorted(
+            [p for p in in_ports if p.startswith("alsa_output.") and ":playback_" in p],
+            key=jack_port_sort_key,
+        )
 
     in_links = 0
     out_links = 0
@@ -209,8 +214,12 @@ def route_voice_bus_in_series(
             _LAST_VOICE_JACK_SNAPSHOT = ""
             return 0, 0
 
-        # 1. Scollega qualsiasi cavo diretto Musica -> SonoBeam_Capture e Musica -> monitor per evitare doppio audio
-        all_direct_sources = sorted(set(matched_music + music_sources), key=jack_port_sort_key)
+        # 1. Scollega qualsiasi cavo diretto Musica (incluso cavo grezzo WirePlumber) -> Capture e -> monitor
+        _, raw_matched_players = resolve_raw_player_ports(out_ports, cfg.music_source_pattern, excluded)
+        all_direct_sources = sorted(
+            set(matched_music + music_sources + raw_matched_players),
+            key=jack_port_sort_key,
+        )
 
         for m_src in all_direct_sources:
             for dst_port in cap_inputs + mon_inputs:
