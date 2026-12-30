@@ -209,7 +209,6 @@ def resolve_raw_player_ports(
     candidates = [
         p for p in out_ports
         if not p.startswith(excluded_prefixes + ("SonoBeam_Hub:",))
-        and not p.lower().startswith("aggro.virtualsink:")
         and (allow_hw or not HAL.is_hardware_input_port(p))
     ]
 
@@ -243,17 +242,9 @@ def resolve_music_source_ports(
 ) -> Tuple[List[str], List[str]]:
     """
     Risolve in modo deterministico le porte sorgente musica su qualsiasi piattaforma:
-    1) Se è attivo AGGRO.VirtualSink (Linux), lo usa in via esclusiva e persistente.
-    2) Se è attivo il patchbay SonoBeam_Hub (BSD/Linux), usa in via esclusiva SonoBeam_Hub:mix_out_1/2.
-    3) Altrimenti cerca esclusivamente il pattern configurato, senza mai fare fallback ciechi su porte sconosciute.
+    1) Se è attivo il patchbay SonoBeam_Hub (BSD/Linux), usa in via esclusiva SonoBeam_Hub:mix_out_1/2.
+    2) Altrimenti cerca esclusivamente il pattern configurato, senza mai fare fallback ciechi su porte sconosciute.
     """
-    aggro_ports = sorted(
-        [p for p in out_ports if p.lower().startswith("aggro.virtualsink:")],
-        key=jack_port_sort_key,
-    )
-    if aggro_ports:
-        return aggro_ports, aggro_ports
-
     hub_mix = sorted(
         [p for p in out_ports if p.startswith("SonoBeam_Hub:mix_out_")],
         key=jack_port_sort_key,

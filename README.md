@@ -5,7 +5,7 @@
 
 ![Release](https://shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen) ![License](https://shields.io/badge/license-BSD--2--Clause-blue) ![OS](https://shields.io/badge/OS-NetBSD%2011.1-orange) ![FreeBSD](https://shields.io/badge/OS-FreeBSD-AB2B28?logo=freebsd&logoColor=white) ![OpenBSD](https://shields.io/badge/OS-OpenBSD-F2CA30?logo=openbsd&logoColor=black) ![Kubuntu](https://shields.io/badge/OS-Kubuntu-0079C1?logo=kubuntu&logoColor=white) ![Python](https://shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white) ![Audio](https://shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2) ![Loudness](https://shields.io/badge/metering-EBU%20R128-success)
 
-**SonoBeam** (v1.2.0) è uno studio di trasmissione radiofonica e centro di controllo audio multi-piattaforma per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`), un equalizzatore parametrico standalone a 32 bande (`SonoBeam_eq.py`), un client nativo `libjack` a 32-bit float con callback C lock-free (`sonobeam_jack.py`), un modulo condiviso per configurazioni sicure e routing JACK (`sonobeam_common.py`) e un livello di astrazione hardware/OS (`sonobeam_hal.py`):
+**SonoBeam** (v1.2.0) è uno studio di trasmissione radiofonica e centro di controllo audio multi-piattaforma per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede (`SonoBeam_gui.py`), un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`), un equalizzatore parametrico standalone a 32 bande (`SonoBeam_eq.py`), un client nativo `libjack` a 32-bit float con callback C lock-free (`sonobeam_jack.py`), un modulo condiviso per configurazioni sicure e routing JACK (`sonobeam_common.py`) e un livello di astrazione hardware/OS (`sonobeam_hal.py`):
 * **Pipeline di cattura, metering e codifica a bassa latenza**: un singolo processo `ffmpeg` (`ffmpeg6` / `ffmpeg`) acquisisce direttamente dalla sorgente audio (`-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0` e `-flush_packets 1`), invia il flusso nativo all'encoder di rete in modalità bit-transparent e alimenta in parallelo il misuratore **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e `True Peak`) su `stderr`.
 * **Catena Studio 32-bit Float (`f32le`) via JACK Audio Server** con **ascolto locale simultaneo** (casse/cuffie + streaming) senza alcun troncamento a 16 bit.
 * **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: elaborazione DSP interna a **64-bit float (`dblp`)** con grafico logaritmico in tempo reale, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** (con solo Mid/Side) e **3 sessioni separate e auto-collegate** per **Musica**, **Mic 1** e **Mic 2**.
@@ -53,6 +53,7 @@ Su **Kubuntu** (22.10 / 24.04 / 26.04 LTS), PipeWire e la libreria client `libja
 sudo apt update
 sudo apt install ffmpeg gcc python3-tk dbus-x11 alsa-utils
 ```
+Avviando normalmente `python3 SonoBeam_gui.py`, su Kubuntu è attivo di default il backend **`PipeWire / JACK Nativo [32-bit Float f32le]`** nella scheda *JACK & Ascolto Locale*: il patchbay persistente **`SonoBeam_Hub`** aggancia automaticamente **Strawberry** (anche se lasciato sull'uscita predefinita di sistema), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
 
 ### 3. FreeBSD (`OSS /dev/dsp` / `jackd -d oss`)
 ```sh
@@ -63,12 +64,6 @@ pkg install ffmpeg jackit gstreamer1-plugins-jack py311-tkinter dbus
 ```sh
 pkg_add ffmpeg jack gstreamer1-plugins-jack python3-tkinter dbus
 ```
-
-### Integrazione su Kubuntu con *Aggro Fortezza* (`AGGRO.VirtualSink`)
-Quando utilizzi **SonoBeam** su Kubuntu insieme ad **[Aggro Fortezza](https://github.com/turms303-web/AGGRO-Hi-Fi)** (pannello di controllo SPA per PipeWire e WirePlumber):
-1. **Controllo SPA & Master Clock in Aggro Fortezza:** imposti la frequenza master (`44100` o `48000 Hz`), il filtro FIR SPA (`resample.quality`, `window`, `kaiser`) e attivi **`⚓ AGGRO: Virtual Sink`** (`AGGRO.VirtualSink`).
-2. **Sorgente in Strawberry:** imposti l'uscita audio di Strawberry su **`⚓ AGGRO: Virtual Sink`**.
-3. **Aggancio automatico in SonoBeam:** su Kubuntu è attivo di default il backend **`PipeWire / JACK Nativo [32-bit Float f32le — Aggro VirtualSink]`** nella scheda *JACK & Ascolto Locale*. Avviando normalmente `python3 SonoBeam_gui.py`, l'HAL rileva automaticamente `AGGRO.VirtualSink` come sorgente prioritaria a 32-bit float (`F32P`), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
 
 ---
 
@@ -148,13 +143,12 @@ exec dbus-launch --exit-with-session startxfce4
 ## Guida Rapida: Catena 32-bit Float con Strawberry + Ascolto Locale
 
 1. Apri la scheda **JACK & Ascolto Locale** in `SonoBeam_gui.py`.
-2. Seleziona il backend **JACK Audio Server [32-bit Float f32le]**.
-3. Lascia il driver su **`sun`** (con il tuo device audio, es. `/dev/audio`), spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**, e clicca su **Avvia Server JACK**.
-4. In **Strawberry**, vai su *Impostazioni → Backend → Dispositivo di uscita* e scegli **JACK Audio Connection Kit** (lascia disattivati ReplayGain/EBU R128 ed equalizzatore in Strawberry per un percorso **100% bit-transparent** fino all'encoder, oppure abilitali solo se desideri livellare il volume dei brani a monte).
+2. Seleziona il backend **PipeWire / JACK Audio Server [32-bit Float f32le]** (su Kubuntu/Linux è già attivo di default; su BSD seleziona il driver `sun`, `oss` o `sndio` e clicca su **Avvia Server JACK**).
+3. Spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**.
+4. In **Strawberry**, su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit** (su BSD seleziona **JACK Audio Connection Kit**); lascia disattivati ReplayGain/EBU R128 ed equalizzatore in Strawberry per un percorso **100% bit-transparent** fino all'encoder.
 5. Avvia la riproduzione in Strawberry e clicca su **AVVIA STREAM** in SonoBeam:
-   * L'audio viaggia a **32-bit float** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
-   * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali tramite `system:playback`.
-
+   * L'audio viaggia a **32-bit float** attraverso il patchbay persistente **`SonoBeam_Hub`** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
+   * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali (`system:playback` / `alsa_output.*`).
 ---
 
 ## Guida Rapida: Dirette con 2 Microfoni & Auto-Ducking (`SonoBeam_voice.py`)

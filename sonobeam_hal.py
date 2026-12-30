@@ -21,7 +21,6 @@ class BaseAudioHAL:
     default_loopback: str = "/dev/pad0"
     supports_kernel_config: bool = False
     supports_pad_loopback: bool = False
-    supports_pipewire_aggro: bool = False
     diag_button_label: str = "Verifica Dispositivo Audio"
     jack_drivers: List[str] = ["dummy"]
 
@@ -37,7 +36,12 @@ class BaseAudioHAL:
     def is_device_available(self, dev: str) -> bool:
         return bool(dev and dev.strip())
 
+    def watch_audio_device_events(self, stop_event, on_change_callback) -> None:
+        """Attende eventi di hot-plug audio dal sistema operativo senza polling continuo."""
+        return None
+
     def wrap_jack_cmd(self, cmd: List[str]) -> List[str]:
+
         """Prepone eventuali wrapper JACK di sistema (es. pw-jack su Kubuntu/PipeWire)."""
         return cmd
 
@@ -61,10 +65,8 @@ class BaseAudioHAL:
         valid = [c for c in clients if not self.is_hardware_input_port(c)]
         if not valid:
             return ""
-        aggro = next((c for c in valid if "aggro.virtualsink" in c.lower()), "")
-        if aggro:
-            return aggro
         return next((c for c in valid if "strawberry" in c.lower()), valid[0])
+
 
     def jack_backend_status(self) -> Optional[str]:
         """Restituisce lo stato testuale delle porte (None = usa jack_lsp standard)."""
@@ -228,11 +230,38 @@ class NetBSDHAL(BaseAudioHAL):
         args += ["-f", "s16le", "-ar", str(rate), "-ac", str(channels), "-i", dev]
         return args
 
+    def watch_audio_device_events(self, stop_event, on_change_callback) -> None:
+        """Attende eventi kernel / hot-plug audio su NetBSD senza polling CPU."""
+        import select
+        import socket
+        try:
+            sock = socket.socket(socket.AF_ROUTE, socket.SOCK_RAW)
+            sock.setblocking(False)
+        except OSError:
+            return
+        try:
+            while not stop_event.is_set():
+                rlist, _, _ = select.select([sock], [], [], 1.0)
+                if stop_event.is_set():
+                    break
+                if rlist:
+                    try:
+                        os.read(sock.fileno(), 4096)
+                    except OSError:
+                        pass
+                    on_change_callback()
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
     def _driver_specific_jackd_args(
         self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
     ) -> List[str]:
         dev = (device or self.default_device).strip()
         return ["-d", "sun", "-d", dev, "-r", str(sample_rate), "-p", str(period), "-n", str(nperiods)]
+
 class FreeBSDHAL(BaseAudioHAL):
     os_name = "FreeBSD"
     backend_label = "FreeBSD OSS /dev/dsp [16-bit s16le]"
@@ -362,7 +391,6 @@ class LinuxHAL(BaseAudioHAL):
     default_mic1 = "hw:1,0"
     default_mic2 = "hw:2,0"
     default_loopback = "hw:Loopback,1,0"
-    supports_pipewire_aggro = True
     diag_button_label = "Verifica Grafo Live (pw-top)"
     jack_drivers = ["pipewire", "alsa", "dummy"]
 
@@ -385,10 +413,8 @@ class LinuxHAL(BaseAudioHAL):
     def preferred_jack_source_client(self, clients: List[str]) -> str:
         if not clients:
             return ""
-        aggro = next((c for c in clients if "aggro.virtualsink" in c.lower()), "")
-        if aggro:
-            return aggro
         return next((c for c in clients if "strawberry" in c.lower()), clients[0])
+
 
     def jack_backend_status(self) -> Optional[str]:
         pw_link = self._pw_link_bin()
@@ -494,10 +520,56 @@ class LinuxHAL(BaseAudioHAL):
                 pass
         return found
 
+    def watch_audio_device_events(self, stop_event, on_change_callback) -> None:
+        """Ascolta gli eventi PipeWire/Pulse (pactl subscribe) bloccato su pipe a 0% CPU."""
+        import select
+        pactl_bin = shutil.which("pactl")
+        if not pactl_bin:
+            return
+        try:
+            proc = subprocess.Popen(
+                [pactl_bin, "subscribe"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            return
+        try:
+            if proc.stdout is None:
+                return
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            while not stop_event.is_set() and proc.poll() is None:
+                rlist, _, _ = select.select([fd], [], [], 1.0)
+                if stop_event.is_set():
+                    break
+                if rlist:
+                    try:
+                        chunk = os.read(fd, 4096).decode("utf-8", errors="ignore")
+                    except (BlockingIOError, OSError):
+                        continue
+                    if not chunk:
+                        break
+                    for line in chunk.splitlines():
+                        low = line.lower()
+                        if ("source" in low or "card" in low) and ("new" in low or "remove" in low):
+                            on_change_callback()
+                            break
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (subprocess.SubprocessError, OSError):
+                    pass
+
     def is_device_available(self, dev: str) -> bool:
         clean_dev = (dev or "").strip()
         if not clean_dev:
             return False
+
         if clean_dev.startswith(("hw:", "plughw:")):
             return True
         pactl_bin = shutil.which("pactl")
@@ -528,21 +600,25 @@ class LinuxHAL(BaseAudioHAL):
 
     def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
         clean_dev = (dev or self.default_device).strip()
-        alsa_dev = clean_dev.replace("hw:", "plughw:", 1) if clean_dev.startswith("hw:") else clean_dev
         args: List[str] = []
         if queue_size > 0:
             args += ["-thread_queue_size", str(queue_size)]
-        args += ["-f", "alsa", "-ar", str(rate), "-ac", str(channels), "-i", alsa_dev]
+        if clean_dev.startswith(("hw:", "plughw:")):
+            alsa_dev = clean_dev.replace("hw:", "plughw:", 1) if clean_dev.startswith("hw:") else clean_dev
+            args += ["-f", "alsa", "-ar", str(rate), "-ac", str(channels), "-i", alsa_dev]
+        elif clean_dev == "default":
+            args += ["-f", "alsa", "-ar", str(rate), "-ac", str(channels), "-i", "default"]
+        else:
+            args += ["-f", "pulse", "-ar", str(rate), "-ac", str(channels), "-i", clean_dev]
         return args
 
     def _driver_specific_jackd_args(
         self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
     ) -> List[str]:
         dev = (device or self.default_device).strip()
-        if dev in ("/dev/audio", "AGGRO.VirtualSink.monitor"):
+        if dev == "/dev/audio":
             dev = "hw:0"
         return ["-d", "alsa", "-d", dev, "-r", str(sample_rate), "-p", str(period), "-n", str(nperiods)]
-
 
 def _create_hal() -> BaseAudioHAL:
     plat = sys.platform.lower()

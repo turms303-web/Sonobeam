@@ -663,12 +663,12 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
 
     if role == "music":
         excluded = ("SonoBeam_EQ_", f"{voice_bus}_", f"{cap_name}:", "SonoBeam_Hub:", "system:")
-        has_aggro = any(p.lower().startswith("aggro.virtualsink:") for p in out_ports)
-        if not has_aggro and ensure_persistent_jack_hub("SonoBeam_Hub"):
+        if ensure_persistent_jack_hub("SonoBeam_Hub"):
             g_refresh = read_jack_graph()
             if g_refresh is not None:
                 _, out_ports, in_ports, links = g_refresh
         hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
+
         if hub_music_in:
             raw_players, _ = resolve_raw_player_ports(out_ports, music_pat, excluded)
             for idx, dst in enumerate(hub_music_in):
@@ -1558,7 +1558,21 @@ class SonoBeamEQApp:
                         self.status_msg = f"ERRORE EQ: {last_ffmpeg_err} | {msg}" if last_ffmpeg_err else msg
 
                     if proc is None:
-                        time.sleep(0.25 if uses_usb else 0.5)
+                        if self.role in ("mic1", "mic2"):
+
+                            hotplug_wake = threading.Event()
+                            threading.Thread(
+                                target=HAL.watch_audio_device_events,
+                                args=(stop_ev, hotplug_wake.set),
+                                daemon=True,
+                            ).start()
+                            while not stop_ev.is_set() and not hotplug_wake.is_set():
+                                with self.state_lock:
+                                    if self.restart_requested:
+                                        break
+                                hotplug_wake.wait(timeout=1.5)
+                        else:
+                            time.sleep(0.5)
                         continue
 
                     last_ffmpeg_err = ""
@@ -1597,14 +1611,16 @@ class SonoBeamEQApp:
                 else:
                     time.sleep(0.10)
 
-                now = time.monotonic()
+                from sonobeam_jack import get_native_jack_graph_epoch
+                cur_ep = get_native_jack_graph_epoch()
+                graph_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_eq_jack_epoch", -1))
                 cur_voice_state = is_voice_lock_alive()
                 if last_voice_state is None:
                     last_voice_state = cur_voice_state
                 voice_changed = (cur_voice_state != last_voice_state)
-                if voice_changed or (now - last_route >= 0.45):
+                if voice_changed or graph_changed:
+                    self._last_eq_jack_epoch = cur_ep
                     last_voice_state = cur_voice_state
-                    last_route = now
                     in_l, out_l = sync_eq_role_routing(self.cfg, active=True, uses_usb=uses_usb)
                     if voice_changed:
                         with self.state_lock:
@@ -1648,6 +1664,8 @@ class SonoBeamEQApp:
         self.peer_procs.clear()
         if was_running and self.worker_thread is not None:
             self.worker_thread.join(timeout=2.0)
+        from sonobeam_jack import close_native_jack_probe
+        close_native_jack_probe()
         self.root.destroy()
 
 def main():

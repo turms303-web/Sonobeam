@@ -46,9 +46,16 @@ typedef jack_port_t *(*fn_port_by_name)(jack_client_t *, const char *);
 typedef int (*fn_port_flags)(const jack_port_t *);
 typedef const char **(*fn_port_get_all_connections)(const jack_client_t *, const jack_port_t *);
 typedef void (*fn_free)(void *);
+typedef uint32_t jack_port_id_t;
+typedef void (*JackPortRegistrationCallback)(jack_port_id_t port, int reg, void *arg);
+typedef void (*JackPortConnectCallback)(jack_port_id_t a, jack_port_id_t b, int connect, void *arg);
+typedef void (*JackShutdownCallback)(void *arg);
+
 typedef int (*fn_connect)(jack_client_t *, const char *, const char *);
 typedef int (*fn_disconnect)(jack_client_t *, const char *, const char *);
-
+typedef int (*fn_set_port_reg_cb)(jack_client_t *, JackPortRegistrationCallback, void *);
+typedef int (*fn_set_port_conn_cb)(jack_client_t *, JackPortConnectCallback, void *);
+typedef void (*fn_on_shutdown)(jack_client_t *, JackShutdownCallback, void *);
 typedef struct sb_jack_ctx {
     void *dl_handle;
     fn_client_open p_open;
@@ -87,6 +94,8 @@ static pthread_mutex_t g_ctx_list_mtx = PTHREAD_MUTEX_INITIALIZER;
 static sb_jack_ctx_t *g_ctx_list = NULL;
 static int g_atexit_registered = 0;
 
+static void sb_close_probe_internal(void);
+
 static void sb_cleanup_all_atexit(void) {
     pthread_mutex_lock(&g_ctx_list_mtx);
     sb_jack_ctx_t *cur = g_ctx_list;
@@ -100,6 +109,7 @@ static void sb_cleanup_all_atexit(void) {
         cur = cur->next;
     }
     pthread_mutex_unlock(&g_ctx_list_mtx);
+    sb_close_probe_internal();
 }
 
 static int rt_process_cb(jack_nframes_t nframes, void *arg) {
@@ -345,61 +355,139 @@ void sb_jack_destroy(void *ptr) {
     free(ctx);
 }
 
+static pthread_mutex_t g_probe_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void *g_probe_dl = NULL;
+static jack_client_t *g_probe_cli = NULL;
+static fn_client_open g_p_open = NULL;
+static fn_client_close g_p_close = NULL;
+static fn_get_sample_rate g_p_sr = NULL;
+static fn_get_ports g_p_ports = NULL;
+static fn_port_by_name g_p_by_name = NULL;
+static fn_port_flags g_p_flags = NULL;
+static fn_port_get_all_connections g_p_conns = NULL;
+static fn_free g_p_free = NULL;
+static fn_activate g_p_act = NULL;
+static fn_set_port_reg_cb g_p_reg_cb = NULL;
+static fn_set_port_conn_cb g_p_conn_cb = NULL;
+static fn_on_shutdown g_p_shut_cb = NULL;
+static volatile uint64_t g_graph_epoch = 1;
+static volatile int g_probe_alive = 0;
+
+static void on_probe_port_reg(jack_port_id_t port, int reg, void *arg) {
+    (void)port; (void)reg; (void)arg;
+    __sync_fetch_and_add(&g_graph_epoch, 1);
+}
+
+static void on_probe_port_conn(jack_port_id_t a, jack_port_id_t b, int connect, void *arg) {
+    (void)a; (void)b; (void)connect; (void)arg;
+    __sync_fetch_and_add(&g_graph_epoch, 1);
+}
+
+static void on_probe_shutdown(void *arg) {
+    (void)arg;
+    g_probe_alive = 0;
+    __sync_fetch_and_add(&g_graph_epoch, 1);
+}
+
+static void sb_close_probe_internal(void) {
+    pthread_mutex_lock(&g_probe_mtx);
+    if (g_probe_cli && g_p_close) {
+        g_probe_alive = 0;
+        g_p_close(g_probe_cli);
+        g_probe_cli = NULL;
+    }
+    if (g_probe_dl) {
+        dlclose(g_probe_dl);
+        g_probe_dl = NULL;
+    }
+    pthread_mutex_unlock(&g_probe_mtx);
+}
+
+void sb_jack_close_probe(void) {
+    sb_close_probe_internal();
+}
+
+uint64_t sb_jack_get_graph_epoch(void) {
+    return g_graph_epoch;
+}
+
 int sb_jack_query_graph(const char *lib_path, const char *probe_name,
                         char *out_buf, size_t out_buf_sz, int *out_sr) {
     if (!out_buf || out_buf_sz == 0) return -1;
     out_buf[0] = '\0';
-    void *dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-    if (!dl) return -1;
 
-    fn_client_open p_open = (fn_client_open)dlsym(dl, "jack_client_open");
-    fn_client_close p_close = (fn_client_close)dlsym(dl, "jack_client_close");
-    fn_get_sample_rate p_sr = (fn_get_sample_rate)dlsym(dl, "jack_get_sample_rate");
-    fn_get_ports p_ports = (fn_get_ports)dlsym(dl, "jack_get_ports");
-    fn_port_by_name p_by_name = (fn_port_by_name)dlsym(dl, "jack_port_by_name");
-    fn_port_flags p_flags = (fn_port_flags)dlsym(dl, "jack_port_flags");
-    fn_port_get_all_connections p_conns = (fn_port_get_all_connections)dlsym(dl, "jack_port_get_all_connections");
-    fn_free p_free = (fn_free)dlsym(dl, "jack_free");
+    pthread_mutex_lock(&g_probe_mtx);
+    if (!g_probe_dl) {
+        g_probe_dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+        if (!g_probe_dl) {
+            pthread_mutex_unlock(&g_probe_mtx);
+            return -1;
+        }
+        g_p_open    = (fn_client_open)dlsym(g_probe_dl, "jack_client_open");
+        g_p_close   = (fn_client_close)dlsym(g_probe_dl, "jack_client_close");
+        g_p_sr      = (fn_get_sample_rate)dlsym(g_probe_dl, "jack_get_sample_rate");
+        g_p_ports   = (fn_get_ports)dlsym(g_probe_dl, "jack_get_ports");
+        g_p_by_name = (fn_port_by_name)dlsym(g_probe_dl, "jack_port_by_name");
+        g_p_flags   = (fn_port_flags)dlsym(g_probe_dl, "jack_port_flags");
+        g_p_conns   = (fn_port_get_all_connections)dlsym(g_probe_dl, "jack_port_get_all_connections");
+        g_p_free    = (fn_free)dlsym(g_probe_dl, "jack_free");
+        g_p_act     = (fn_activate)dlsym(g_probe_dl, "jack_activate");
+        g_p_reg_cb  = (fn_set_port_reg_cb)dlsym(g_probe_dl, "jack_set_port_registration_callback");
+        g_p_conn_cb = (fn_set_port_conn_cb)dlsym(g_probe_dl, "jack_set_port_connect_callback");
+        g_p_shut_cb = (fn_on_shutdown)dlsym(g_probe_dl, "jack_on_shutdown");
+    }
 
-    if (!p_open || !p_close || !p_sr || !p_ports || !p_by_name || !p_flags || !p_conns) {
-        dlclose(dl);
+    if (!g_p_open || !g_p_close || !g_p_sr || !g_p_ports || !g_p_by_name || !g_p_flags || !g_p_conns) {
+        pthread_mutex_unlock(&g_probe_mtx);
         return -1;
     }
 
-    int status = 0;
-    jack_client_t *cli = p_open(probe_name, JACK_NO_START_SERVER, &status);
-    if (!cli) {
-        dlclose(dl);
-        return -1;
+    if (g_probe_cli && !g_probe_alive) {
+        g_p_close(g_probe_cli);
+        g_probe_cli = NULL;
     }
 
-    if (out_sr) *out_sr = (int)p_sr(cli);
-    const char **ports = p_ports(cli, NULL, JACK_DEFAULT_AUDIO_TYPE, 0);
+    if (!g_probe_cli) {
+        int status = 0;
+        g_probe_cli = g_p_open(probe_name, JACK_NO_START_SERVER, &status);
+        if (!g_probe_cli) {
+            pthread_mutex_unlock(&g_probe_mtx);
+            return -1;
+        }
+        g_probe_alive = 1;
+        if (g_p_reg_cb)  g_p_reg_cb(g_probe_cli, on_probe_port_reg, NULL);
+        if (g_p_conn_cb) g_p_conn_cb(g_probe_cli, on_probe_port_conn, NULL);
+        if (g_p_shut_cb) g_p_shut_cb(g_probe_cli, on_probe_shutdown, NULL);
+        if (g_p_act)     g_p_act(g_probe_cli);
+        __sync_fetch_and_add(&g_graph_epoch, 1);
+    }
+
+    if (out_sr) *out_sr = (int)g_p_sr(g_probe_cli);
+    const char **ports = g_p_ports(g_probe_cli, NULL, JACK_DEFAULT_AUDIO_TYPE, 0);
     size_t pos = 0;
     if (ports) {
         for (size_t i = 0; ports[i] != NULL && pos + 64 < out_buf_sz; i++) {
-            jack_port_t *jp = p_by_name(cli, ports[i]);
+            jack_port_t *jp = g_p_by_name(g_probe_cli, ports[i]);
             if (!jp) continue;
-            int fl = p_flags(jp);
+            int fl = g_p_flags(jp);
             char dir = (fl & JACK_PORT_IS_OUTPUT) ? 'O' : ((fl & JACK_PORT_IS_INPUT) ? 'I' : '?');
             int n = snprintf(out_buf + pos, out_buf_sz - pos, "P\t%c\t%s\n", dir, ports[i]);
             if (n > 0) pos += (size_t)n;
             if (dir == 'O') {
-                const char **cs = p_conns(cli, jp);
+                const char **cs = g_p_conns(g_probe_cli, jp);
                 if (cs) {
                     for (size_t j = 0; cs[j] != NULL && pos + 64 < out_buf_sz; j++) {
                         int m = snprintf(out_buf + pos, out_buf_sz - pos, "L\t%s\t%s\n", ports[i], cs[j]);
                         if (m > 0) pos += (size_t)m;
                     }
-                    if (p_free) p_free((void *)cs);
+                    if (g_p_free) g_p_free((void *)cs);
                 }
             }
         }
-        if (p_free) p_free((void *)ports);
+        if (g_p_free) g_p_free((void *)ports);
     }
 
-    p_close(cli);
-    dlclose(dl);
+    pthread_mutex_unlock(&g_probe_mtx);
     return 0;
 }
 
@@ -581,6 +669,10 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
             lib.sb_jack_stop_client.restype = None
             lib.sb_jack_destroy.argtypes = [ctypes.c_void_p]
             lib.sb_jack_destroy.restype = None
+            lib.sb_jack_close_probe.argtypes = []
+            lib.sb_jack_close_probe.restype = None
+            lib.sb_jack_get_graph_epoch.argtypes = []
+            lib.sb_jack_get_graph_epoch.restype = ctypes.c_uint64
             lib.sb_jack_query_graph.argtypes = [
                 ctypes.c_char_p, ctypes.c_char_p,
                 ctypes.c_char_p, ctypes.c_size_t,
@@ -601,12 +693,39 @@ def is_native_libjack_available() -> bool:
     return (_find_libjack_path() is not None) and (_get_c_helper() is not None)
 
 
-def query_native_jack_graph():
-    """Legge porte, connessioni e sample rate JACK direttamente in C senza lanciare sottoprocessi."""
+_CACHED_GRAPH_EPOCH: int = -1
+_CACHED_GRAPH_DATA = None
+
+
+def close_native_jack_probe() -> None:
+    global _CACHED_GRAPH_EPOCH, _CACHED_GRAPH_DATA
+    _CACHED_GRAPH_EPOCH = -1
+    _CACHED_GRAPH_DATA = None
+    helper = _HELPER_LIB
+    if helper is not None:
+        try:
+            helper.sb_jack_close_probe()
+        except Exception:
+            pass
+
+
+def get_native_jack_graph_epoch() -> int:
+    helper = _get_c_helper()
+    if helper is None:
+        return 0
+    return int(helper.sb_jack_get_graph_epoch())
+
+def query_native_jack_graph(force: bool = False):
+    """Restituisce lo snapshot del grafo JACK; rilegge le porte solo se è arrivato un evento callback."""
+    global _CACHED_GRAPH_EPOCH, _CACHED_GRAPH_DATA
     lib_path = _find_libjack_path()
     helper = _get_c_helper()
     if not lib_path or helper is None:
         return None
+    cur_epoch = int(helper.sb_jack_get_graph_epoch())
+    if not force and _CACHED_GRAPH_DATA is not None and cur_epoch == _CACHED_GRAPH_EPOCH and cur_epoch > 1:
+        return _CACHED_GRAPH_DATA
+
     buf = ctypes.create_string_buffer(65536)
     sr_out = ctypes.c_int(0)
     rc = int(helper.sb_jack_query_graph(
@@ -617,6 +736,8 @@ def query_native_jack_graph():
         ctypes.byref(sr_out),
     ))
     if rc != 0:
+        _CACHED_GRAPH_DATA = None
+        _CACHED_GRAPH_EPOCH = -1
         return None
     raw = buf.value.decode("utf-8", errors="ignore")
     out_ports: List[str] = []
@@ -632,7 +753,9 @@ def query_native_jack_graph():
         elif len(parts) == 3 and parts[0] == "L":
             links.add((parts[1], parts[2]))
             links.add((parts[2], parts[1]))
-    return raw, out_ports, in_ports, links, int(sr_out.value)
+    _CACHED_GRAPH_DATA = (raw, out_ports, in_ports, links, int(sr_out.value))
+    _CACHED_GRAPH_EPOCH = int(helper.sb_jack_get_graph_epoch())
+    return _CACHED_GRAPH_DATA
 
 def _open_c_ctx(client_name: str, in_names: List[str], out_names: List[str]) -> Tuple[ctypes.CDLL, int, int]:
     lib_path = _find_libjack_path()

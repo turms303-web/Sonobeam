@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-SonoBeam_gui.py - Audio Control Center & Broadcast Studio (NetBSD 11.1)
-Estetica e architettura a schede stile Aggro Fortezza, con gerarchia codec
+SonoBeam_gui.py - Audio Control Center & Broadcast Studio (Multi-OS)
+Architettura modulare a schede con gerarchia codec
 (Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV), preset TX adattivi,
 controllo DSP libsoxr/dither e gestione kernel audio(4) / pad(4).
 """
+
 
 import os
 import re
@@ -362,8 +363,9 @@ class SonoBeamTkApp:
         return cv, led, chk
 
     def _build_ui(self):
-        # Barra superiore in stile Aggro Fortezza
+        # Barra superiore
         hdr = ttk.Frame(self.root)
+
         hdr.pack(fill="x", padx=10, pady=(8, 2))
 
         tk.Label(
@@ -731,9 +733,10 @@ class SonoBeamTkApp:
 
         tk.Label(
             tab_dsp,
-            text="Controllo del motore DSP ffmpeg/libsoxr, fase/ringing e dithering (equivalente SPA di Aggro)",
+            text="Controllo del motore DSP ffmpeg/libsoxr, fase/ringing e dithering",
             font=("Arial", 10, "bold"),
         ).pack(anchor="w", padx=10, pady=6)
+
 
         f_bypass = ttk.LabelFrame(tab_dsp, text="Percorso Segnale & Bit-Perfect")
         f_bypass.pack(fill="x", padx=10, pady=4)
@@ -777,16 +780,16 @@ class SonoBeamTkApp:
         self.cb_dith.pack(side="left", padx=5)
         self.cb_dith.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-dither"))
 
-        # --- TAB 5: CLOCK & SORGENTE VIRTUALE (OS-AWARE: PipeWire Aggro su Linux, audioctl/pad su NetBSD) ---
+        # --- TAB 5: CLOCK & DISPOSITIVO AUDIO / LOOPBACK ---
         tab_kern = ttk.Frame(self.notebook)
-        tab5_title = "PipeWire & Aggro Sink" if HAL.supports_pipewire_aggro else (
+        tab5_title = (
             "Kernel Clock & Loopback (pad)" if HAL.supports_pad_loopback else "Clock & Dispositivo Audio"
         )
         self.notebook.add(tab_kern, text=tab5_title)
 
         tk.Label(
             tab_kern,
-            text=f"Configurazione frequenza di campionamento e sorgente virtuale ({HAL.os_name})",
+            text=f"Configurazione frequenza di campionamento e sorgente audio ({HAL.os_name})",
             font=("Arial", 10, "bold"),
         ).pack(anchor="w", padx=10, pady=6)
 
@@ -834,21 +837,6 @@ class SonoBeamTkApp:
 
             self.lbl_pad_path = tk.Label(f_pad, text="", font=("Arial", 9, "italic"))
             self.lbl_pad_path.pack(anchor="w", padx=10, pady=(2, 6))
-        elif HAL.supports_pipewire_aggro:
-            f_aggro = ttk.LabelFrame(tab_kern, text="Integrazione PipeWire & Aggro Fortezza (AGGRO.VirtualSink)")
-            f_aggro.pack(fill="x", padx=10, pady=6)
-
-            r_ag1 = ttk.Frame(f_aggro)
-            r_ag1.pack(fill="x", padx=10, pady=6)
-            ttk.Label(
-                r_ag1,
-                text="Sorgente consigliata con Aggro Fortezza: AGGRO.VirtualSink.monitor (backend PipeWire/Pulse)",
-            ).pack(side="left")
-            ttk.Button(
-                r_ag1,
-                text="Usa AGGRO.VirtualSink.monitor",
-                command=lambda: [self.var_dev.set("AGGRO.VirtualSink.monitor"), self.var_capture_backend.set("netbsd"), self._refresh_leds_and_ui()],
-            ).pack(side="right")
 
         # --- TAB 6: JACK AUDIO SERVER (32-BIT FLOAT) & ASCOLTO LOCALE ---
         tab_jack = ttk.Frame(self.notebook)
@@ -883,10 +871,11 @@ class SonoBeamTkApp:
         self.led_backend_jack = self.cv_backend_jack.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
 
         jack_radio_label = (
-            "PipeWire / JACK Nativo [32-bit Float f32le — Aggro VirtualSink]"
+            "PipeWire / JACK Nativo [32-bit Float f32le — SonoBeam_Hub]"
             if HAL.uses_system_jack_daemon()
             else "JACK Audio Server [32-bit Float f32le]"
         )
+
         ttk.Radiobutton(
             r_jb1,
             text=jack_radio_label,
@@ -940,8 +929,9 @@ class SonoBeamTkApp:
             self.lbl_jack_state = tk.Label(r_js2, text="Stato jackd: verifica...", font=("Arial", 9, "italic"), fg="#444444")
             self.lbl_jack_state.pack(side="left", padx=12)
         else:
-            f_pw = ttk.LabelFrame(tab_jack, text="Grafo Nativo PipeWire / Aggro Fortezza (pw-link)")
+            f_pw = ttk.LabelFrame(tab_jack, text="Grafo Nativo PipeWire / Patchbay SonoBeam_Hub (pw-link)")
             f_pw.pack(fill="x", padx=10, pady=4)
+
             r_pw1 = ttk.Frame(f_pw)
             r_pw1.pack(fill="x", padx=10, pady=6)
             self.cv_jack_srv = tk.Canvas(r_pw1, width=14, height=14, highlightthickness=0)
@@ -1415,13 +1405,14 @@ class SonoBeamTkApp:
         self.txt_exp.config(state="disabled")
 
     def _probe_jack_async(self, force: bool = False):
-        now = time.monotonic()
+        from sonobeam_jack import get_native_jack_graph_epoch
+        cur_ep = get_native_jack_graph_epoch()
         if self._jack_probe_busy:
             return
-        if not force and (now - getattr(self, "_last_jack_probe_ts", 0.0) < 1.5):
+        if not force and cur_ep > 1 and cur_ep == getattr(self, "_last_jack_probe_epoch", -1):
             return
         self._jack_probe_busy = True
-        self._last_jack_probe_ts = now
+        self._last_jack_probe_epoch = cur_ep
 
         def _worker():
             running = is_jack_running()
@@ -2012,11 +2003,15 @@ class SonoBeamTkApp:
                         next_enc_retry = 0.0
                         _rotate_rec_segment()
 
-                if use_jack and (now - last_jack_route >= 0.35):
-                    last_jack_route = now
+                if use_jack:
+                    from sonobeam_jack import get_native_jack_graph_epoch
+                    cur_ep = get_native_jack_graph_epoch()
+                    voice_alive = is_voice_lock_alive()
+                    voice_toggled = (voice_alive != getattr(self, "_voice_was_active", False))
+                    graph_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_stream_jack_epoch", -1))
 
-                    if "[TEST 440Hz" not in src_tag:
-                        voice_alive = is_voice_lock_alive()
+                    if "[TEST 440Hz" not in src_tag and (voice_toggled or graph_changed):
+                        self._last_stream_jack_epoch = cur_ep
                         if not getattr(self, "_voice_was_active", False) and voice_alive:
                             self._voice_was_active = True
                         elif getattr(self, "_voice_was_active", False) and not voice_alive:
@@ -2379,6 +2374,8 @@ class SonoBeamTkApp:
         if self.jack_server_proc is not None and not is_voice_lock_alive():
             stop_jack_server(self.jack_server_proc)
             self.jack_server_proc = None
+        from sonobeam_jack import close_native_jack_probe
+        close_native_jack_probe()
         self.root.destroy()
 
 def main():

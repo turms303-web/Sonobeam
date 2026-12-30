@@ -171,11 +171,11 @@ def route_voice_bus_in_series(
     mon_prefix = f"{cfg.monitor_target_prefix.strip()}:"
 
     excluded = (bus_prefix, bus_in_prefix, bus_out_prefix, bus_mon_prefix, cap_prefix, "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
-    has_aggro = any(p.lower().startswith("aggro.virtualsink:") for p in out_ports)
-    if not has_aggro and ensure_persistent_jack_hub("SonoBeam_Hub"):
+    if ensure_persistent_jack_hub("SonoBeam_Hub"):
         g_refresh = read_jack_graph()
         if g_refresh is not None:
             _, out_ports, in_ports, links = g_refresh
+
     hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
     if hub_music_in:
         raw_players, _ = resolve_raw_player_ports(out_ports, cfg.music_source_pattern, excluded)
@@ -974,8 +974,46 @@ class SonoBeamVoiceApp:
         except OSError:
             pass
 
+        def _sync_detected_usb_mics(trigger_restart: bool) -> None:
+            devs = detect_usb_audio_devices()
+            if not devs:
+                return
+            changed = False
+            d1_cur = self.var_m1_dev.get().strip()
+            d2_cur = self.var_m2_dev.get().strip()
+            if (not d1_cur or not HAL.is_device_available(d1_cur)) and len(devs) >= 1:
+                new_d1 = devs[0][0]
+                if new_d1 != d1_cur:
+                    changed = True
+                    try:
+                        self.root.after(0, lambda d=new_d1: self.var_m1_dev.set(d))
+                    except RuntimeError:
+                        pass
+            if (not d2_cur or not HAL.is_device_available(d2_cur)) and len(devs) >= 2:
+                new_d2 = devs[1][0]
+                if new_d2 != d2_cur and new_d2 != devs[0][0]:
+                    changed = True
+                    try:
+                        self.root.after(0, lambda d=new_d2: self.var_m2_dev.set(d))
+                    except RuntimeError:
+                        pass
+            if changed and trigger_restart:
+                with self.state_lock:
+                    self.restart_requested = True
+
+        # Scansione iniziale una tantum se i microfoni sono già collegati prima dell'avvio
+        _sync_detected_usb_mics(trigger_restart=False)
+
+        # Watcher passivo a 0% CPU per inserimento/rimozione USB a caldo
+        threading.Thread(
+            target=HAL.watch_audio_device_events,
+            args=(stop_ev, lambda: _sync_detected_usb_mics(trigger_restart=True)),
+            daemon=True,
+        ).start()
+
         try:
             while not stop_ev.is_set():
+
                 now = time.monotonic()
 
                 with self.state_lock:
@@ -1111,15 +1149,17 @@ class SonoBeamVoiceApp:
                 else:
                     time.sleep(0.05)
 
-                now = time.monotonic()
-                cur_eq_mics = _detect_active_eq_mics()
+                from sonobeam_jack import get_native_jack_graph_epoch
+                cur_ep = get_native_jack_graph_epoch()
+                graph_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_voice_jack_epoch", -1))
+                cur_eq_mics = _detect_active_eq_mics() if graph_changed else getattr(self, "_last_eq_mics_seen", set())
                 eq_mics_changed = (cur_eq_mics != getattr(self, "_last_eq_mics_seen", None))
                 if eq_mics_changed:
                     self._last_eq_mics_seen = cur_eq_mics
                     with self.state_lock:
                         self.restart_requested = True
-                elif now - last_route >= 0.4:
-                    last_route = now
+                elif graph_changed:
+                    self._last_voice_jack_epoch = cur_ep
                     cfg = self._collect_cfg()
                     route_voice_bus_in_series(cfg, active=True)
 
@@ -1213,6 +1253,8 @@ class SonoBeamVoiceApp:
                 os.remove(VOICE_LOCK_PATH)
         except OSError:
             pass
+        from sonobeam_jack import close_native_jack_probe
+        close_native_jack_probe()
         self.root.destroy()
 
 def main():

@@ -156,7 +156,7 @@ class BroadcastConfig:
     wav_sample_fmt: str = "pcm_s16le" # "pcm_s16le" | "pcm_s24le" | "pcm_f32le"
     wav_rate: int = 48000
     wav_channels: int = 2
-    # DSP, Resampler libsoxr & Dither (stile Aggro SPA)
+    # DSP, Resampler libsoxr & Dither
     resample_disable: bool = True     # True = bit-perfect bypass se rate coincide
     resample_precision: int = 20      # 16 (veloce) .. 28 (VHQ master)
     resample_phase: str = "linear"    # "linear" | "minimum" (zero pre-ringing) | "intermediate"
@@ -538,19 +538,12 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     """
     Collega automaticamente le porte di uscita del client sorgente prioritario:
     1) Assicura il patchbay persistente SonoBeam_Hub e collega ad esso i player (es. Strawberry)
-    2) Collega il nodo fisso (AGGRO.VirtualSink o SonoBeam_Hub:mix_out) a Capture / Monitor
+    2) Collega il nodo fisso SonoBeam_Hub:mix_out a Capture / Monitor
     """
     global _LAST_JACK_GRAPH_SNAPSHOT, _LAST_JACK_COUNTS
 
-    has_aggro = False
-    pre_graph = read_jack_graph()
-    if pre_graph is not None:
-        has_aggro = any(p.lower().startswith("aggro.virtualsink:") for p in pre_graph[1])
-
-    if not has_aggro and ensure_persistent_jack_hub("SonoBeam_Hub"):
-        graph = read_jack_graph()
-    else:
-        graph = pre_graph
+    ensure_persistent_jack_hub("SonoBeam_Hub")
+    graph = read_jack_graph()
 
     if graph is None:
         _LAST_JACK_GRAPH_SNAPSHOT = ""
@@ -1486,10 +1479,11 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
 
 def serialize_full_config(srv: ServerConfig, cfg: BroadcastConfig) -> str:
     payload = {
-        "version": "2.0-aggro-netbsd",
+        "version": "2.0-sonobeam-hub",
         "server": asdict(srv),
         "broadcast": asdict(cfg),
     }
+
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -1829,10 +1823,17 @@ def main():
                 if sender.update_song_title(pending_dbus_track):
                     pending_dbus_track = None
 
-            if use_jack and (now - last_jack_route >= 2.0):
-                last_jack_route = now
-                if "[TEST 440Hz" not in src_tag:
-                    voice_alive = is_voice_lock_alive()
+            if use_jack:
+                from sonobeam_jack import get_native_jack_graph_epoch
+                cur_ep = get_native_jack_graph_epoch()
+                voice_alive = is_voice_lock_alive()
+                voice_toggled = (voice_alive != voice_was_active)
+                graph_changed = (cur_ep > 0 and cur_ep != getattr(main, "_last_cli_jack_epoch", -1)) or (
+                    cur_ep == 0 and (now - last_jack_route >= 2.0)
+                )
+                if "[TEST 440Hz" not in src_tag and (voice_toggled or graph_changed):
+                    last_jack_route = now
+                    main._last_cli_jack_epoch = cur_ep
                     if not voice_was_active and voice_alive:
                         voice_was_active = True
                     elif voice_was_active and not voice_alive:
