@@ -33,13 +33,15 @@ from sonobeam_common import (
     find_ffmpeg_bin,
     get_jack_sample_rate,
     is_jack_running,
-        is_pid_lock_alive,
+    is_pid_lock_alive,
     jack_port_sort_key,
     read_jack_graph,
     remove_if_exists,
+    resolve_hardware_playback_ports,
     resolve_music_source_ports,
     resolve_raw_player_ports,
 )
+
 from sonobeam_jack import ensure_persistent_jack_hub
 
 from sonobeam_hal import HAL
@@ -138,6 +140,20 @@ _LAST_VOICE_JACK_SNAPSHOT: str = ""
 _LAST_VOICE_JACK_COUNTS: Tuple[int, int] = (0, 0)
 
 
+def _get_active_clock_source() -> str:
+    if os.path.exists(MAIN_CONFIG_PATH):
+        try:
+            with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                brd = json.load(fp).get("broadcast", {})
+            if isinstance(brd, dict):
+                val = str(brd.get("clock_source", "audio")).strip().lower()
+                if val in ("audio", "system"):
+                    return val
+        except (OSError, ValueError, TypeError):
+            pass
+    return "audio"
+
+
 def route_voice_bus_in_series(
     cfg: VoiceMixerConfig,
     active: bool,
@@ -157,8 +173,9 @@ def route_voice_bus_in_series(
         return 0, 0
 
     raw_stdout, out_ports, in_ports, links = graph
+    clk_src = _get_active_clock_source()
 
-    state_sig = f"{raw_stdout}|{active}|{cfg.jack_bus_name}|{cfg.music_source_pattern}|{cfg.capture_target_prefix}|{cfg.local_monitor}|{cfg.monitor_exclude_voice}|{cfg.monitor_target_prefix}"
+    state_sig = f"{raw_stdout}|{active}|{cfg.jack_bus_name}|{cfg.music_source_pattern}|{cfg.capture_target_prefix}|{cfg.local_monitor}|{cfg.monitor_exclude_voice}|{cfg.monitor_target_prefix}|{clk_src}"
     if active and not force and state_sig == _LAST_VOICE_JACK_SNAPSHOT:
         return _LAST_VOICE_JACK_COUNTS
 
@@ -168,22 +185,9 @@ def route_voice_bus_in_series(
     bus_out_prefix = f"{bus_base}_Out:"
     bus_mon_prefix = f"{bus_base}_Mon:"
     cap_prefix = f"{cfg.capture_target_prefix.strip()}:"
-    mon_prefix = f"{cfg.monitor_target_prefix.strip()}:"
+    mon_prefix = (cfg.monitor_target_prefix or "system:playback").strip()
 
-    excluded = (bus_prefix, bus_in_prefix, bus_out_prefix, bus_mon_prefix, cap_prefix, "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
-    if ensure_persistent_jack_hub("SonoBeam_Hub"):
-        g_refresh = read_jack_graph()
-        if g_refresh is not None:
-            _, out_ports, in_ports, links = g_refresh
-
-    hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
-    if hub_music_in:
-        raw_players, _ = resolve_raw_player_ports(out_ports, cfg.music_source_pattern, excluded)
-        for idx, dst in enumerate(hub_music_in):
-            if raw_players:
-                src = raw_players[idx % len(raw_players)]
-                if (src, dst) not in links:
-                    HAL.connect_jack_ports(src, dst)
+    excluded = (bus_prefix, bus_in_prefix, bus_out_prefix, bus_mon_prefix, cap_prefix, "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
 
     eq_music_outs = sorted(
         [p for p in out_ports if p.startswith("SonoBeam_EQ_Music_Out:")],
@@ -199,12 +203,7 @@ def route_voice_bus_in_series(
     bus_outputs = sorted([p for p in out_ports if p.startswith(bus_out_prefix)], key=jack_port_sort_key)
     bus_mon_outputs = sorted([p for p in out_ports if p.startswith(bus_mon_prefix)], key=jack_port_sort_key)
     cap_inputs = sorted([p for p in in_ports if p.startswith(cap_prefix)], key=jack_port_sort_key)
-    mon_inputs = sorted([p for p in in_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
-    if not mon_inputs and cfg.monitor_target_prefix.strip() == "system:playback":
-        mon_inputs = sorted(
-            [p for p in in_ports if p.startswith("alsa_output.") and ":playback_" in p],
-            key=jack_port_sort_key,
-        )
+    mon_inputs = resolve_hardware_playback_ports(in_ports, mon_prefix)
 
     in_links = 0
     out_links = 0
@@ -273,28 +272,23 @@ def route_voice_bus_in_series(
                     else:
                         out_links += 1
 
-        # 4. Invia al monitor locale solo la musica (SonoBeam_VoiceBus_Mon) oppure il mix completo (SonoBeam_VoiceBus_Out)
+        # 4. Invia al monitor locale solo la musica (SonoBeam_VoiceBus_Mon) oppure il mix completo, solo se clock != system
+        allow_hw_mon = bool(cfg.local_monitor) and (clk_src != "system")
         if mon_inputs:
             active_mon_srcs = (
                 bus_mon_outputs if (cfg.monitor_exclude_voice and bus_mon_outputs) else bus_outputs
             )
-            inactive_mon_srcs = (
-                bus_outputs if (cfg.monitor_exclude_voice and bus_mon_outputs) else bus_mon_outputs
-            )
-            for src in inactive_mon_srcs:
-                for dst in mon_inputs:
-                    if (src, dst) in links:
-                        HAL.disconnect_jack_ports(src, dst)
-            if cfg.local_monitor and active_mon_srcs:
+            allowed_mon_set = set(active_mon_srcs) if (allow_hw_mon and active_mon_srcs) else set()
+            for out_p in out_ports:
+                if out_p not in allowed_mon_set:
+                    for dst in mon_inputs:
+                        if (out_p, dst) in links:
+                            HAL.disconnect_jack_ports(out_p, dst)
+            if allow_hw_mon and active_mon_srcs:
                 for idx, dst in enumerate(mon_inputs):
                     src = active_mon_srcs[idx % len(active_mon_srcs)]
                     if (src, dst) not in links:
                         HAL.connect_jack_ports(src, dst)
-            else:
-                for src in active_mon_srcs:
-                    for dst in mon_inputs:
-                        if (src, dst) in links:
-                            HAL.disconnect_jack_ports(src, dst)
 
         # 5. Collega gli eventuali EQ microfonici (SonoBeam_EQ_Mic1_Out / Mic2_Out) ai rispettivi ingressi del bus voce
         for mic_tag in ("Mic1", "Mic2"):
@@ -348,9 +342,9 @@ def route_voice_bus_in_series(
                 if (src, dst) not in links:
                     HAL.connect_jack_ports(src, dst)
 
-        # Ripristina o scollega Musica -> system:playback in base allo stato reale di Monitor
+        # Ripristina o scollega Musica -> scheda audio in base allo stato reale di Monitor e clock_source
         if music_sources and mon_inputs:
-            if restore_monitor:
+            if restore_monitor and (clk_src != "system"):
                 for idx, dst in enumerate(mon_inputs):
                     src = music_sources[idx % len(music_sources)]
                     if (src, dst) not in links:

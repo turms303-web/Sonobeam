@@ -29,6 +29,7 @@ from sonobeam_common import (
     VOICE_CONFIG_PATH,
     atomic_write_json,
     config_file_lock,
+    disconnect_players_from_hardware,
     ensure_secure_config_dir,
     find_ffmpeg_bin,
     get_jack_sample_rate,
@@ -37,9 +38,11 @@ from sonobeam_common import (
     jack_port_sort_key,
     read_jack_graph,
     remove_if_exists,
+    resolve_hardware_playback_ports,
     resolve_music_source_ports,
     resolve_raw_player_ports,
 )
+
 from sonobeam_jack import ensure_persistent_jack_hub
 
 from sonobeam_hal import HAL
@@ -561,12 +564,13 @@ def list_own_jack_ports(bus_base_name: str) -> Tuple[List[str], List[str]]:
     out_p = sorted([p for p in out_ports if p.startswith(out_prefix)], key=jack_port_sort_key)
     return in_p, out_p
 
-def _read_runtime_routing_prefs() -> Tuple[str, str, str, bool, str]:
+def _read_runtime_routing_prefs() -> Tuple[str, str, str, bool, str, str]:
     music_pat = "strawberry|gst-launch|jackaudiosink"
     cap_prefix = "SonoBeam_Capture"
     mon_prefix = "system:playback"
     local_mon = True
     voice_bus = "SonoBeam_VoiceBus"
+    clock_source = "audio"
 
     if os.path.exists(MAIN_CONFIG_PATH):
         try:
@@ -587,6 +591,10 @@ def _read_runtime_routing_prefs() -> Tuple[str, str, str, bool, str]:
                     mon_prefix = str(brd["jack_monitor_target"]).strip()
                 if "jack_local_monitor" in brd:
                     local_mon = bool(brd["jack_local_monitor"])
+                if brd.get("clock_source"):
+                    val_clk = str(brd["clock_source"]).strip().lower()
+                    if val_clk in ("audio", "system"):
+                        clock_source = val_clk
         except (OSError, ValueError, TypeError):
             pass
 
@@ -602,7 +610,7 @@ def _read_runtime_routing_prefs() -> Tuple[str, str, str, bool, str]:
         except (OSError, ValueError, TypeError):
             pass
 
-    return music_pat, cap_prefix, mon_prefix, local_mon, voice_bus
+    return music_pat, cap_prefix, mon_prefix, local_mon, voice_bus, clock_source
 
 
 def _wire_ports_pair(
@@ -656,42 +664,18 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     bus_base = cfg.bus_name.strip() or default_bus_name_for_role(role)
     eq_in, eq_out = list_own_jack_ports(bus_base)
 
-    music_pat, cap_name, mon_name, local_mon, voice_bus = _read_runtime_routing_prefs()
+    music_pat, cap_name, mon_name, local_mon, voice_bus, clk_src = _read_runtime_routing_prefs()
     cap_in = sorted([p for p in in_ports if p.startswith(f"{cap_name}:")], key=jack_port_sort_key)
-    mon_in = sorted([p for p in in_ports if p.startswith(f"{mon_name}:")], key=jack_port_sort_key)
-    if not mon_in and mon_name == "system:playback":
-        mon_in = sorted(
-            [p for p in in_ports if p.startswith("alsa_output.") and ":playback_" in p],
-            key=jack_port_sort_key,
-        )
+    mon_in = resolve_hardware_playback_ports(in_ports, mon_name)
     vmix_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_In:")], key=jack_port_sort_key)
 
     if role == "music":
-        excluded = ("SonoBeam_EQ_", f"{voice_bus}_", f"{cap_name}:", "SonoBeam_Hub:", "system:")
-        if ensure_persistent_jack_hub("SonoBeam_Hub"):
-            g_refresh = read_jack_graph()
-            if g_refresh is not None:
-                _, out_ports, in_ports, links = g_refresh
-        hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
-
-        raw_players, all_matched_players = resolve_raw_player_ports(out_ports, music_pat, excluded)
-        if mon_in and all_matched_players:
-            for p_src in all_matched_players:
-                for dst in mon_in:
-                    if (p_src, dst) in links:
-                        HAL.disconnect_jack_ports(p_src, dst)
-
-        if hub_music_in:
-            for idx, dst in enumerate(hub_music_in):
-                if raw_players:
-                    src = raw_players[idx % len(raw_players)]
-                    if (src, dst) not in links:
-                        HAL.connect_jack_ports(src, dst)
-
+        excluded = ("SonoBeam_EQ_", f"{voice_bus}_", f"{cap_name}:", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
         src_ports, _ = resolve_music_source_ports(out_ports, music_pat, excluded)
 
+        allow_hw_mon = bool(local_mon) and (clk_src != "system")
         downstream_in = vmix_in if vmix_in else cap_in
-        downstream_mon = [] if vmix_in else (mon_in if local_mon else [])
+        downstream_mon = [] if vmix_in else (mon_in if allow_hw_mon else [])
 
     else:
         if uses_usb:
@@ -706,9 +690,8 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
             mic_tag = "Mic1" if role == "mic1" else "Mic2"
             vmix_mic_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_{mic_tag}_In:")], key=jack_port_sort_key)
             downstream_in = vmix_mic_in
-
         else:
-            downstream_in = cap_in
+            downstream_in = []
         downstream_mon = []
 
     if not active:
@@ -725,6 +708,11 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
                 _wire_ports_pair(conn_bin, disc_bin, src_ports, downstream_in, links)
             if src_ports and downstream_mon:
                 _wire_ports_pair(conn_bin, disc_bin, src_ports, downstream_mon, links)
+            elif mon_in and not vmix_in:
+                for s in out_ports:
+                    for d in mon_in:
+                        if (s, d) in links:
+                            HAL.disconnect_jack_ports(s, d)
         return 0, 0
 
     if not eq_out or (not uses_usb and not eq_in):

@@ -53,8 +53,8 @@ class BaseAudioHAL:
         """Configura la sorgente clock master ('audio' = scheda audio, 'system' = timer di sistema)."""
         src = (clock_source or "audio").strip().lower()
         if src == "system":
-            return True, f"Clock di sistema selezionato (driver dummy @ {sample_rate} Hz)."
-        return True, f"Clock scheda audio selezionato (driver {self.jack_drivers[0]} @ {sample_rate} Hz)."
+            return True, f"Clock di Sistema attivo (driver dummy silenzioso @ {sample_rate} Hz — uscite hardware escluse)."
+        return True, f"Clock Scheda Audio attivo (driver {self.jack_drivers[0]} @ {sample_rate} Hz — ascolto hardware abilitato)."
 
     def is_hardware_playback_port(self, port_name: str) -> bool:
         """Identifica porte di uscita hardware (casse/cuffie) su JACK/PipeWire."""
@@ -501,28 +501,127 @@ class LinuxHAL(BaseAudioHAL):
             pass
         return None
 
-    def apply_clock_source(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
-        src = (clock_source or "audio").strip().lower()
-        pw_meta = shutil.which("pw-metadata")
-        if not pw_meta:
-            return False, "pw-metadata non disponibile su questo sistema."
-        rate = max(8000, min(192000, int(sample_rate)))
-        target_val = str(rate) if src == "system" else "0"
+    def _find_sonobeam_clock_module_id(self, pactl_bin: str) -> Optional[str]:
         try:
             res = subprocess.run(
-                [pw_meta, "-n", "settings", "0", "clock.force-rate", target_val],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                [pactl_bin, "list", "short", "modules"],
+                capture_output=True,
+                text=True,
                 timeout=1.5,
                 check=False,
             )
             if res.returncode == 0:
-                if src == "system":
-                    return True, f"PipeWire Clock di Sistema forzato a {rate} Hz."
-                return True, "PipeWire Clock agganciato alla Scheda Audio (auto)."
-            return False, "Errore impostazione clock.force-rate su PipeWire."
-        except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"Errore pw-metadata: {exc}"
+                for line in res.stdout.splitlines():
+                    if "sink_name=SonoBeam_Clock" in line:
+                        parts = line.split("\t")
+                        if parts and parts[0].strip().isdigit():
+                            return parts[0].strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def _find_hardware_sink_name(self, pactl_bin: str) -> Optional[str]:
+        try:
+            res = subprocess.run(
+                [pactl_bin, "list", "short", "sinks"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        sname = parts[1].strip()
+                        if sname and sname != "SonoBeam_Clock" and "SonoBeam" not in sname:
+                            return sname
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def apply_clock_source(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
+        src = (clock_source or "audio").strip().lower()
+        pactl_bin = shutil.which("pactl")
+        pw_meta = shutil.which("pw-metadata")
+        rate = max(8000, min(192000, int(sample_rate)))
+
+        if src == "system":
+            if pw_meta:
+                try:
+                    subprocess.run(
+                        [pw_meta, "-n", "settings", "0", "clock.force-rate", str(rate)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if pactl_bin:
+                try:
+                    mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
+                    if not mod_id:
+                        subprocess.run(
+                            [
+                                pactl_bin,
+                                "load-module",
+                                "module-null-sink",
+                                "sink_name=SonoBeam_Clock",
+                                f"rate={rate}",
+                                "sink_properties=node.driver=true,priority.driver=30000",
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2.0,
+                            check=False,
+                        )
+                    subprocess.run(
+                        [pactl_bin, "set-default-sink", "SonoBeam_Clock"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+            return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+
+        if pactl_bin:
+            try:
+                hw_sink = self._find_hardware_sink_name(pactl_bin)
+                if hw_sink:
+                    subprocess.run(
+                        [pactl_bin, "set-default-sink", hw_sink],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+                mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
+                if mod_id:
+                    subprocess.run(
+                        [pactl_bin, "unload-module", mod_id],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if pw_meta:
+            try:
+                subprocess.run(
+                    [pw_meta, "-n", "settings", "0", "clock.force-rate", "0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
 
     def connect_jack_ports(self, src: str, dst: str) -> bool:
         pw_link = self._pw_link_bin()

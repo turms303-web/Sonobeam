@@ -37,17 +37,20 @@ from sonobeam_common import (
     VOICE_LOCK_PATH,
     atomic_write_text,
     config_file_lock,
+    disconnect_players_from_hardware,
     ensure_secure_config_dir,
     find_ffmpeg_bin,
     get_jack_sample_rate,
     is_jack_running,
-        is_voice_lock_alive,
+    is_voice_lock_alive,
     jack_port_sort_key,
     read_jack_graph,
     remove_if_exists,
+    resolve_hardware_playback_ports,
     resolve_music_source_ports,
     resolve_raw_player_ports,
 )
+
 from sonobeam_jack import ensure_persistent_jack_hub, stop_persistent_jack_hub
 
 from sonobeam_hal import HAL
@@ -554,30 +557,27 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     raw_stdout, output_ports, input_ports, existing_links = graph
 
     bus_base = get_active_voice_bus_name()
-    state_sig = f"{raw_stdout}|{cfg.jack_client_name}|{cfg.jack_source_pattern}|{cfg.jack_auto_connect_source}|{cfg.jack_local_monitor}|{cfg.jack_monitor_target}|{bus_base}"
+    clk_src = (getattr(cfg, "clock_source", "audio") or "audio").strip().lower()
+    state_sig = (
+        f"{raw_stdout}|{cfg.jack_client_name}|{cfg.jack_source_pattern}|"
+        f"{cfg.jack_auto_connect_source}|{cfg.jack_local_monitor}|{cfg.jack_monitor_target}|{bus_base}|{clk_src}"
+    )
     if not force and state_sig == _LAST_JACK_GRAPH_SNAPSHOT:
         return _LAST_JACK_COUNTS
+
+    HAL.apply_clock_source(clk_src, int(getattr(cfg, "sample_rate", 48000)))
 
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     bus_in_prefix = f"{bus_base}_In:"
     bus_out_prefix = f"{bus_base}_Out:"
-    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
+    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
 
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
-    mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
-    if not mon_inputs and mon_prefix == "system:playback":
-        mon_inputs = sorted(
-            [p for p in input_ports if p.startswith("alsa_output.") and ":playback_" in p],
-            key=jack_port_sort_key,
-        )
+    mon_inputs = resolve_hardware_playback_ports(input_ports, mon_prefix)
 
-    # Collega il player esterno a SonoBeam_Hub:music_in_1/2 e scollega sempre il cavo diretto grezzo Player -> Casse
+    # Collega il player esterno a SonoBeam_Hub:music_in_1/2 e scollega sempre il cavo diretto Player -> Scheda Audio (Linux & BSD)
     raw_players, all_matched_players = resolve_raw_player_ports(output_ports, cfg.jack_source_pattern, excluded)
-    if mon_inputs and all_matched_players:
-        for p_src in all_matched_players:
-            for dst in mon_inputs:
-                if (p_src, dst) in existing_links:
-                    HAL.disconnect_jack_ports(p_src, dst)
+    disconnect_players_from_hardware(all_matched_players, mon_inputs, existing_links)
 
     hub_music_in = sorted([p for p in input_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
     if hub_music_in:
@@ -587,7 +587,17 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
                 if (src, dst) not in existing_links:
                     HAL.connect_jack_ports(src, dst)
 
+    if clk_src == "system":
+        clock_in = sorted([p for p in input_ports if p.startswith("SonoBeam_Clock:")], key=jack_port_sort_key)
+        hub_mix_out = sorted([p for p in output_ports if p.startswith("SonoBeam_Hub:mix_out_")], key=jack_port_sort_key)
+        if clock_in and hub_mix_out:
+            for idx, dst in enumerate(clock_in):
+                src = hub_mix_out[idx % len(hub_mix_out)]
+                if (src, dst) not in existing_links:
+                    HAL.connect_jack_ports(src, dst)
+
     voice_bus_ports = [p for p in output_ports if p.startswith(bus_out_prefix)]
+
     voice_bus_active = (
         is_voice_lock_alive()
         or bool(voice_bus_ports)
@@ -604,7 +614,7 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
         mon_links = sum(
             1 for dst in mon_inputs if any((src, dst) in existing_links for src in output_ports)
         )
-        _LAST_JACK_GRAPH_SNAPSHOT = ""
+        _LAST_JACK_GRAPH_SNAPSHOT = state_sig
         _LAST_JACK_COUNTS = (cap_links, mon_links)
         return cap_links, mon_links
 
@@ -636,14 +646,15 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
             if HAL.connect_jack_ports(src, dst):
                 cap_links += 1
 
+    allow_hw_monitor = bool(cfg.jack_local_monitor) and (clk_src != "system")
     if mon_inputs:
-        allowed_mon_set = set(matched_sources) if (cfg.jack_local_monitor and matched_sources) else set()
+        allowed_mon_set = set(matched_sources) if (allow_hw_monitor and matched_sources) else set()
         for out_p in output_ports:
             if out_p not in allowed_mon_set:
                 for dst in mon_inputs:
                     if (out_p, dst) in existing_links:
                         HAL.disconnect_jack_ports(out_p, dst)
-        if cfg.jack_local_monitor and matched_sources:
+        if allow_hw_monitor and matched_sources:
             for idx, dst in enumerate(mon_inputs):
                 src = matched_sources[idx % len(matched_sources)]
                 if (src, dst) in existing_links:

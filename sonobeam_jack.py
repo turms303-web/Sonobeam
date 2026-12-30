@@ -87,8 +87,19 @@ typedef struct sb_jack_ctx {
     pthread_cond_t wake_cond;
 
     volatile int running;
+    volatile int server_gone;
     struct sb_jack_ctx *next;
 } sb_jack_ctx_t;
+
+static void on_ctx_shutdown(void *arg) {
+    sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)arg;
+    if (!ctx) return;
+    ctx->server_gone = 1;
+    ctx->running = 0;
+    pthread_mutex_lock(&ctx->wake_mtx);
+    pthread_cond_broadcast(&ctx->wake_cond);
+    pthread_mutex_unlock(&ctx->wake_mtx);
+}
 
 static pthread_mutex_t g_ctx_list_mtx = PTHREAD_MUTEX_INITIALIZER;
 static sb_jack_ctx_t *g_ctx_list = NULL;
@@ -257,6 +268,9 @@ void *sb_jack_create(const char *lib_path, const char *client_name,
         if (!ctx->out_ports[i]) goto fail;
     }
 
+    fn_on_shutdown p_shut = (fn_on_shutdown)dlsym(dl, "jack_on_shutdown");
+    if (p_shut) p_shut(ctx->client, on_ctx_shutdown, ctx);
+
     ctx->running = 1;
     sb_register_ctx(ctx);
     ctx->p_set_cb(ctx->client, rt_process_cb, ctx);
@@ -337,8 +351,10 @@ void sb_jack_stop_client(void *ptr) {
     pthread_mutex_unlock(&ctx->wake_mtx);
     sb_unregister_ctx(ctx);
     if (ctx->client) {
-        ctx->p_deact(ctx->client);
-        ctx->p_close(ctx->client);
+        if (!ctx->server_gone) {
+            ctx->p_deact(ctx->client);
+            ctx->p_close(ctx->client);
+        }
         ctx->client = NULL;
     }
 }
@@ -504,7 +520,15 @@ typedef struct sb_hub_ctx {
     jack_port_t *in_ports[6];
     jack_port_t *out_ports[6];
     volatile int running;
+    volatile int server_gone;
 } sb_hub_ctx_t;
+
+static void on_hub_shutdown(void *arg) {
+    sb_hub_ctx_t *h = (sb_hub_ctx_t *)arg;
+    if (!h) return;
+    h->server_gone = 1;
+    h->running = 0;
+}
 
 static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
     sb_hub_ctx_t *h = (sb_hub_ctx_t *)arg;
@@ -564,6 +588,9 @@ void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
             h->p_close(h->client); dlclose(dl); free(h); return NULL;
         }
     }
+    fn_on_shutdown p_shut = (fn_on_shutdown)dlsym(dl, "jack_on_shutdown");
+    if (p_shut) p_shut(h->client, on_hub_shutdown, h);
+
     h->running = 1;
     h->p_set_cb(h->client, rt_hub_process_cb, h);
     if (h->p_act(h->client) != 0) {
@@ -577,13 +604,16 @@ void sb_jack_hub_destroy(void *ptr) {
     if (!h) return;
     h->running = 0;
     if (h->client) {
-        h->p_deact(h->client);
-        h->p_close(h->client);
+        if (!h->server_gone) {
+            h->p_deact(h->client);
+            h->p_close(h->client);
+        }
         h->client = NULL;
     }
     if (h->dl_handle) dlclose(h->dl_handle);
     free(h);
 }
+
 """
 
 _HELPER_LIB: Optional[ctypes.CDLL] = None
@@ -842,7 +872,7 @@ _HUB_LOCK = threading.Lock()
 
 
 def ensure_persistent_jack_hub(hub_name: str = "SonoBeam_Hub") -> bool:
-    """Attiva o verifica il patchbay multi-porta persistente SonoBeam_Hub in C."""
+    """Attiva o verifica il patchbay multi-porta persistente SonoBeam_Hub in C (auto-ripristino al riavvio server)."""
     global _HUB_HANDLE
     snap = query_native_jack_graph()
     if snap is not None and f"{hub_name}:mix_out_1" in snap[0]:
@@ -853,13 +883,13 @@ def ensure_persistent_jack_hub(hub_name: str = "SonoBeam_Hub") -> bool:
         return False
     with _HUB_LOCK:
         if _HUB_HANDLE:
-            return True
+            helper.sb_jack_hub_destroy(ctypes.c_void_p(_HUB_HANDLE))
+            _HUB_HANDLE = 0
         ptr = helper.sb_jack_hub_create(lib_path.encode("utf-8"), hub_name.encode("utf-8"))
         if ptr:
             _HUB_HANDLE = int(ptr)
             return True
     return False
-
 
 def stop_persistent_jack_hub() -> None:
     """Chiude l'istanza locale di SonoBeam_Hub se avviata da questo processo."""

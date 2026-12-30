@@ -206,9 +206,16 @@ def resolve_raw_player_ports(
     pat_raw = (source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
     allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
 
+    clock_monitors = sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Clock:monitor_")],
+        key=jack_port_sort_key,
+    )
+    if clock_monitors:
+        return clock_monitors, clock_monitors
+
     candidates = [
         p for p in out_ports
-        if not p.startswith(excluded_prefixes + ("SonoBeam_Hub:",))
+        if not p.startswith(excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:"))
         and (allow_hw or not HAL.is_hardware_input_port(p))
     ]
 
@@ -253,6 +260,42 @@ def resolve_music_source_ports(
         return hub_mix, hub_mix
 
     return resolve_raw_player_ports(out_ports, source_pattern, excluded_prefixes)
+
+
+def resolve_hardware_playback_ports(
+    in_ports: List[str],
+    monitor_target: str = "system:playback",
+) -> List[str]:
+    """Restituisce tutte le porte hardware di riproduzione (system:playback + alsa_output.*)."""
+    mon_prefix = (monitor_target or "system:playback").strip()
+    seen: Set[str] = set()
+    result: List[str] = []
+
+    def _add_matching(ports: List[str]) -> None:
+        for p in sorted(ports, key=jack_port_sort_key):
+            if p not in seen:
+                seen.add(p)
+                result.append(p)
+
+    if mon_prefix:
+        _add_matching([p for p in in_ports if p.startswith(mon_prefix)])
+    if mon_prefix in ("", "system:playback"):
+        _add_matching([p for p in in_ports if HAL.is_hardware_playback_port(p)])
+    return result
+
+
+def disconnect_players_from_hardware(
+    player_ports: List[str],
+    hw_playback_ports: List[str],
+    existing_links: Set[Tuple[str, str]],
+) -> None:
+    """Taglia ogni collegamento diretto Player -> Scheda Audio (sia su Linux che su BSD)."""
+    if not player_ports or not hw_playback_ports:
+        return
+    for p_src in player_ports:
+        for dst in hw_playback_ports:
+            if (p_src, dst) in existing_links:
+                HAL.disconnect_jack_ports(p_src, dst)
 
 def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str, str]]]]:
 

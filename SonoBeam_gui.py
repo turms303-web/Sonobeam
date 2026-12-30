@@ -232,6 +232,7 @@ class SonoBeamTkApp:
         self.active_sender: BroadcastSender | None = None
         self.active_enc_proc: subprocess.Popen | None = None
         self.live_auto_dbus: bool = True
+        self.live_clock_source: str = "audio"
         self.live_jack_auto_src: bool = True
         self.live_jack_src_pattern: str = "strawberry|gst-launch|jackaudiosink"
         self.live_jack_local_mon: bool = True
@@ -427,17 +428,6 @@ class SonoBeamTkApp:
         )
         self.lbl_ebur128.pack(side="left", anchor="w")
 
-        box_lst = tk.Frame(f_lufs, bg="#14171c", bd=1, relief="sunken", padx=8, pady=1)
-        box_lst.pack(side="right", padx=(6, 0))
-        self.lbl_listeners = tk.Label(
-            box_lst,
-            text="Ascoltatori: Standby",
-            font=("TkFixedFont", 8, "bold"),
-            bg="#14171c",
-            fg="#2ea043",
-        )
-        self.lbl_listeners.pack()
-
         meta_frame = ttk.LabelFrame(top_split, text="Metadati Live (D-Bus Strawberry & ICY) & Registrazione")
         meta_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
 
@@ -499,7 +489,32 @@ class SonoBeamTkApp:
         ttk.Label(r2, text="Descrizione:", width=11).pack(side="left")
         ttk.Entry(r2, textvariable=self.var_srv_desc, width=96).pack(side="left", fill="x", expand=True)
 
+        mon_tx_frame = ttk.LabelFrame(tab_main, text="Monitoraggio Server & Settaggio Trasmissione Attivo")
+        mon_tx_frame.pack(fill="x", padx=10, pady=(4, 6))
+
+        box_lst = tk.Frame(mon_tx_frame, bg="#14171c", bd=1, relief="sunken", padx=10, pady=4)
+        box_lst.pack(fill="x", padx=8, pady=(6, 3))
+        self.lbl_listeners = tk.Label(
+            box_lst,
+            text="Ascoltatori: Standby",
+            font=("TkFixedFont", 9, "bold"),
+            bg="#14171c",
+            fg="#2ea043",
+            anchor="w",
+        )
+        self.lbl_listeners.pack(fill="x")
+
+        self.lbl_active_codec_summary = tk.Label(
+            mon_tx_frame,
+            text="Settaggio Trasmissione: Opus VBR 128 kbps frame=20ms comp=10 (2ch)",
+            font=("Arial", 9, "bold"),
+            fg="#0055aa",
+            anchor="w",
+        )
+        self.lbl_active_codec_summary.pack(fill="x", padx=10, pady=(2, 6))
+
         # --- TAB 2: CODEC IMPILATI IN ORDINE GERARCHICO ---
+
         tab_codecs = ttk.Frame(self.notebook)
         self.notebook.add(tab_codecs, text="Codec (Ordine Gerarchico)")
 
@@ -1141,9 +1156,46 @@ class SonoBeamTkApp:
     def _on_clock_source_changed(self):
         src = (self.var_clock_source.get() or "audio").strip().lower()
         rate = _safe_int(self.var_rate.get(), 48000, 8000, 192000)
+        with self.state_lock:
+            self.live_clock_source = src
+
         if not HAL.uses_system_jack_daemon():
-            self.var_jack_driver.set("dummy" if src == "system" else HAL.jack_drivers[0])
+            target_drv = "dummy" if src == "system" else HAL.jack_drivers[0]
+            self.var_jack_driver.set(target_drv)
+            if self.jack_server_proc is not None and self.jack_server_proc.poll() is None:
+                stop_jack_server(self.jack_server_proc)
+                self.jack_server_proc = None
+                dev = self.var_jack_device.get().strip() or HAL.default_device
+                per = _safe_int(self.var_jack_period.get(), 1024, 64, 8192)
+                nper = _safe_int(self.var_jack_nperiods.get(), 2, 2, 8)
+                rt_mode = bool(self.var_jack_realtime.get())
+                proc, _ = start_jack_server(
+                    driver=target_drv,
+                    sample_rate=rate,
+                    period=per,
+                    nperiods=nper,
+                    device=dev,
+                    realtime=rt_mode,
+                )
+                if proc is not None:
+                    self.jack_server_proc = proc
+
         ok, msg = HAL.apply_clock_source(src, rate)
+        try:
+            loaded = load_full_config(CONFIG_PATH)
+            if loaded is not None:
+                srv_disk, cfg_disk = loaded
+            else:
+                srv_disk = self._build_server_config()
+                cfg_disk = self._build_broadcast_config()
+            cfg_disk.clock_source = src
+            save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
+            self._last_conf_mtime = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            pass
+
+        if is_jack_running():
+            sync_jack_routing(self._build_broadcast_config(), force=True)
         if hasattr(self, "lbl_clock_status"):
             self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
         self._probe_jack_async(force=True)
@@ -1378,7 +1430,21 @@ class SonoBeamTkApp:
         if hasattr(self, "lbl_tier_badge"):
             self.lbl_tier_badge.config(text=f"Profilo TX: {tier.upper() if tier != 'custom' else 'Personalizzato'}")
 
+        if hasattr(self, "lbl_active_codec_summary"):
+            try:
+                srv_snap = self._build_server_config()
+                cfg_snap = self._build_broadcast_config()
+                out_r, out_c, _ = effective_output_params(cfg_snap)
+                qual_txt = effective_quality_summary(srv_snap, cfg_snap)
+                tier_tag = f" | Profilo {tier.upper()}" if tier != "custom" else ""
+                self.lbl_active_codec_summary.config(
+                    text=f"Settaggio Trasmissione: {qual_txt} @ {out_r} Hz ({out_c} ch) — [{srv_snap.proto.upper()}]{tier_tag}"
+                )
+            except Exception:
+                pass
+
         if hasattr(self, "lbl_tx_status"):
+
             if tier == "custom":
                 self.lbl_tx_status.config(
                     text="Profilo attivo: Personalizzato (seleziona un preset TX per l'adattamento automatico tra codec).",
@@ -2086,11 +2152,13 @@ class SonoBeamTkApp:
                                 continue
 
                         with self.state_lock:
+                            cfg.clock_source = self.live_clock_source
                             cfg.jack_auto_connect_source = self.live_jack_auto_src
                             cfg.jack_source_pattern = self.live_jack_src_pattern or cfg.jack_source_pattern
                             cfg.jack_local_monitor = self.live_jack_local_mon
                             cfg.jack_monitor_target = self.live_jack_mon_target or cfg.jack_monitor_target
                         sync_jack_routing(cfg)
+
 
                 if sender.consume_encoder_restart():
                     if enc_proc is not None:
@@ -2326,6 +2394,7 @@ class SonoBeamTkApp:
 
         with self.state_lock:
             self.live_auto_dbus = auto_dbus
+            self.live_clock_source = (self.var_clock_source.get() or "audio").strip().lower()
             self.live_jack_auto_src = j_auto_src
             self.live_jack_src_pattern = j_src_pat
             self.live_jack_local_mon = j_local_mon
@@ -2414,6 +2483,10 @@ class SonoBeamTkApp:
         self.root.after(40, self._poll_ui)
 
     def on_close(self):
+        try:
+            HAL.apply_clock_source("audio", _safe_int(self.var_rate.get(), 48000, 8000, 192000))
+        except Exception:
+            pass
         self.stop_event.set()
         with self.state_lock:
             sender = self.active_sender
