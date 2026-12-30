@@ -41,11 +41,15 @@ from sonobeam_common import (
     find_ffmpeg_bin,
     get_jack_sample_rate,
     is_jack_running,
-    is_voice_lock_alive,
+        is_voice_lock_alive,
     jack_port_sort_key,
     read_jack_graph,
     remove_if_exists,
+    resolve_music_source_ports,
+    resolve_raw_player_ports,
 )
+from sonobeam_jack import ensure_persistent_jack_hub, stop_persistent_jack_hub
+
 from sonobeam_hal import HAL
 
 RUNNING = True
@@ -488,7 +492,8 @@ def start_jack_server(
         return None, f"Errore avvio jackd: {exc}"
 
 def stop_jack_server(proc: Optional[subprocess.Popen] = None) -> str:
-    """Arresta esclusivamente il processo jackd avviato da SonoBeam (tramite handle o .jackd.pid)."""
+    """Arresta il patchbay SonoBeam_Hub e il processo jackd avviato da SonoBeam."""
+    stop_persistent_jack_hub()
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
@@ -529,30 +534,24 @@ _LAST_JACK_GRAPH_SNAPSHOT: str = ""
 _LAST_JACK_COUNTS: Tuple[int, int] = (0, 0)
 
 
-def _select_primary_jack_client(matched_ports: List[str]) -> List[str]:
-    """Seleziona le porte del client prioritario (es. AGGRO.VirtualSink o strawberry)."""
-    if not matched_ports:
-        return []
-    clients: List[str] = []
-    for p in matched_ports:
-        c = p.split(":", 1)[0] + ":"
-        if c not in clients:
-            clients.append(c)
-    chosen = HAL.preferred_jack_source_client(clients)
-    return sorted([p for p in matched_ports if p.startswith(chosen)], key=jack_port_sort_key)
-
-
 def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, int]:
     """
     Collega automaticamente le porte di uscita del client sorgente prioritario:
-    1) verso SonoBeam_Capture (cattura broadcast 32-bit float)
-    2) verso system:playback (ascolto locale su casse/cuffie, se Bus Voce non attivo)
-    Usa uno snapshot del grafo per evitare riconnessioni ridondanti quando nulla è cambiato.
+    1) Assicura il patchbay persistente SonoBeam_Hub e collega ad esso i player (es. Strawberry)
+    2) Collega il nodo fisso (AGGRO.VirtualSink o SonoBeam_Hub:mix_out) a Capture / Monitor
     """
     global _LAST_JACK_GRAPH_SNAPSHOT, _LAST_JACK_COUNTS
 
+    has_aggro = False
+    pre_graph = read_jack_graph()
+    if pre_graph is not None:
+        has_aggro = any(p.lower().startswith("aggro.virtualsink:") for p in pre_graph[1])
 
-    graph = read_jack_graph()
+    if not has_aggro and ensure_persistent_jack_hub("SonoBeam_Hub"):
+        graph = read_jack_graph()
+    else:
+        graph = pre_graph
+
     if graph is None:
         _LAST_JACK_GRAPH_SNAPSHOT = ""
         return 0, 0
@@ -564,20 +563,22 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     if not force and state_sig == _LAST_JACK_GRAPH_SNAPSHOT:
         return _LAST_JACK_COUNTS
 
-    pat_raw = (cfg.jack_source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
-    try:
-        src_rx = re.compile(pat_raw, re.IGNORECASE)
-    except re.error:
-        src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
-
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     bus_in_prefix = f"{bus_base}_In:"
     bus_out_prefix = f"{bus_base}_Out:"
+    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
 
-    candidate_outputs = [
-        p for p in output_ports if not p.startswith((own_prefix, bus_in_prefix))
-    ]
-    voice_bus_ports = [p for p in candidate_outputs if p.startswith(bus_out_prefix)]
+    # Collega sempre il player esterno agli ingressi persistenti SonoBeam_Hub:music_in_1/2 (se attivo)
+    hub_music_in = sorted([p for p in input_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
+    if hub_music_in:
+        raw_players, _ = resolve_raw_player_ports(output_ports, cfg.jack_source_pattern, excluded)
+        for idx, dst in enumerate(hub_music_in):
+            if raw_players:
+                src = raw_players[idx % len(raw_players)]
+                if (src, dst) not in existing_links:
+                    HAL.connect_jack_ports(src, dst)
+
+    voice_bus_ports = [p for p in output_ports if p.startswith(bus_out_prefix)]
     voice_bus_active = (
         is_voice_lock_alive()
         or bool(voice_bus_ports)
@@ -593,8 +594,7 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
             key=jack_port_sort_key,
         )
 
-    # Se il Bus Voce è attivo, delega il cablaggio al modulo dedicato
-    # ed invalida lo snapshot per il futuro ripristino diretto.
+    # Se il Bus Voce è attivo, delega il cablaggio a valle al modulo dedicato
     if voice_bus_active:
         cap_links = sum(
             1 for dst in cap_inputs if any((src, dst) in existing_links for src in output_ports)
@@ -607,17 +607,14 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
         return cap_links, mon_links
 
     eq_music_outs = sorted(
-        [p for p in candidate_outputs if p.startswith("SonoBeam_EQ_Music_Out:")],
+        [p for p in output_ports if p.startswith("SonoBeam_EQ_Music_Out:")],
         key=jack_port_sort_key,
     )
 
     if eq_music_outs:
         matched_sources = eq_music_outs
     else:
-        matched_all = [p for p in candidate_outputs if src_rx.search(p)]
-        if not matched_all and "system:capture" not in pat_raw.lower():
-            matched_all = [p for p in candidate_outputs if not p.startswith("system:")]
-        matched_sources = _select_primary_jack_client(matched_all)
+        matched_sources, _ = resolve_music_source_ports(output_ports, cfg.jack_source_pattern, excluded)
 
     cap_links = 0
     mon_links = 0

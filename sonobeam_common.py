@@ -197,7 +197,74 @@ def jack_port_sort_key(port_name: str) -> Tuple[int, str]:
     return (99, low)
 
 
+def resolve_raw_player_ports(
+    out_ports: List[str],
+    source_pattern: str,
+    excluded_prefixes: Tuple[str, ...],
+) -> Tuple[List[str], List[str]]:
+    """Individua esclusivamente le porte del player esterno (es. Strawberry) escludendo Hub, bus interni e hardware."""
+    pat_raw = (source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
+    allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
+
+    candidates = [
+        p for p in out_ports
+        if not p.startswith(excluded_prefixes + ("SonoBeam_Hub:",))
+        and not p.lower().startswith("aggro.virtualsink:")
+        and (allow_hw or not HAL.is_hardware_input_port(p))
+    ]
+
+    try:
+        src_rx = re.compile(pat_raw, re.IGNORECASE)
+    except re.error:
+        src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
+
+    matched = [p for p in candidates if src_rx.search(p)]
+    if not matched:
+        return [], []
+
+    clients: List[str] = []
+    for p in matched:
+        c = p.split(":", 1)[0] + ":"
+        if c not in clients:
+            clients.append(c)
+
+    chosen = HAL.preferred_jack_source_client(clients)
+    if not chosen:
+        return [], matched
+
+    selected = sorted([p for p in matched if p.startswith(chosen)], key=jack_port_sort_key)
+    return selected, matched
+
+
+def resolve_music_source_ports(
+    out_ports: List[str],
+    source_pattern: str,
+    excluded_prefixes: Tuple[str, ...],
+) -> Tuple[List[str], List[str]]:
+    """
+    Risolve in modo deterministico le porte sorgente musica su qualsiasi piattaforma:
+    1) Se è attivo AGGRO.VirtualSink (Linux), lo usa in via esclusiva e persistente.
+    2) Se è attivo il patchbay SonoBeam_Hub (BSD/Linux), usa in via esclusiva SonoBeam_Hub:mix_out_1/2.
+    3) Altrimenti cerca esclusivamente il pattern configurato, senza mai fare fallback ciechi su porte sconosciute.
+    """
+    aggro_ports = sorted(
+        [p for p in out_ports if p.lower().startswith("aggro.virtualsink:")],
+        key=jack_port_sort_key,
+    )
+    if aggro_ports:
+        return aggro_ports, aggro_ports
+
+    hub_mix = sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Hub:mix_out_")],
+        key=jack_port_sort_key,
+    )
+    if hub_mix:
+        return hub_mix, hub_mix
+
+    return resolve_raw_player_ports(out_ports, source_pattern, excluded_prefixes)
+
 def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str, str]]]]:
+
     """
     Interroga direttamente libjack in C (zero sottoprocessi) e solo in fallback usa
     pw-link o jack_lsp -c -p. Restituisce (raw_stdout, output_ports, input_ports, bidirectional_links).

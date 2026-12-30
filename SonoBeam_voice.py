@@ -33,11 +33,15 @@ from sonobeam_common import (
     find_ffmpeg_bin,
     get_jack_sample_rate,
     is_jack_running,
-    is_pid_lock_alive,
+        is_pid_lock_alive,
     jack_port_sort_key,
     read_jack_graph,
     remove_if_exists,
+    resolve_music_source_ports,
+    resolve_raw_player_ports,
 )
+from sonobeam_jack import ensure_persistent_jack_hub
+
 from sonobeam_hal import HAL
 
 @dataclass
@@ -134,19 +138,6 @@ _LAST_VOICE_JACK_SNAPSHOT: str = ""
 _LAST_VOICE_JACK_COUNTS: Tuple[int, int] = (0, 0)
 
 
-def _select_primary_music_client(matched_ports: List[str]) -> List[str]:
-    """Seleziona le porte del client musicale prioritario (es. AGGRO.VirtualSink o strawberry)."""
-    if not matched_ports:
-        return []
-    clients: List[str] = []
-    for p in matched_ports:
-        c = p.split(":", 1)[0] + ":"
-        if c not in clients:
-            clients.append(c)
-    chosen = HAL.preferred_jack_source_client(clients)
-    return sorted([p for p in matched_ports if p.startswith(chosen)], key=jack_port_sort_key)
-
-
 def route_voice_bus_in_series(
     cfg: VoiceMixerConfig,
     active: bool,
@@ -179,16 +170,20 @@ def route_voice_bus_in_series(
     cap_prefix = f"{cfg.capture_target_prefix.strip()}:"
     mon_prefix = f"{cfg.monitor_target_prefix.strip()}:"
 
-    pat_raw = (cfg.music_source_pattern or "strawberry|gst-launch|jackaudiosink").strip()
-    try:
-        src_rx = re.compile(pat_raw, re.IGNORECASE)
-    except re.error:
-        src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
-
-    candidate_music = [
-        p for p in out_ports
-        if not p.startswith((bus_prefix, bus_in_prefix, bus_out_prefix, bus_mon_prefix, cap_prefix, "SonoBeam_EQ_"))
-    ]
+    excluded = (bus_prefix, bus_in_prefix, bus_out_prefix, bus_mon_prefix, cap_prefix, "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
+    has_aggro = any(p.lower().startswith("aggro.virtualsink:") for p in out_ports)
+    if not has_aggro and ensure_persistent_jack_hub("SonoBeam_Hub"):
+        g_refresh = read_jack_graph()
+        if g_refresh is not None:
+            _, out_ports, in_ports, links = g_refresh
+    hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
+    if hub_music_in:
+        raw_players, _ = resolve_raw_player_ports(out_ports, cfg.music_source_pattern, excluded)
+        for idx, dst in enumerate(hub_music_in):
+            if raw_players:
+                src = raw_players[idx % len(raw_players)]
+                if (src, dst) not in links:
+                    HAL.connect_jack_ports(src, dst)
 
     eq_music_outs = sorted(
         [p for p in out_ports if p.startswith("SonoBeam_EQ_Music_Out:")],
@@ -198,10 +193,7 @@ def route_voice_bus_in_series(
         matched_music = eq_music_outs
         music_sources = eq_music_outs
     else:
-        matched_music = [p for p in candidate_music if src_rx.search(p)]
-        if not matched_music and "system:capture" not in pat_raw.lower():
-            matched_music = [p for p in candidate_music if not p.startswith("system:")]
-        music_sources = _select_primary_music_client(matched_music)
+        music_sources, matched_music = resolve_music_source_ports(out_ports, cfg.music_source_pattern, excluded)
 
     bus_inputs = sorted([p for p in in_ports if p.startswith(bus_in_prefix)], key=jack_port_sort_key)
     bus_outputs = sorted([p for p in out_ports if p.startswith(bus_out_prefix)], key=jack_port_sort_key)

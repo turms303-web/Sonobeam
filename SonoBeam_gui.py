@@ -2012,7 +2012,7 @@ class SonoBeamTkApp:
                         next_enc_retry = 0.0
                         _rotate_rec_segment()
 
-                if use_jack and (now - last_jack_route >= 2.0):
+                if use_jack and (now - last_jack_route >= 0.35):
                     last_jack_route = now
 
                     if "[TEST 440Hz" not in src_tag:

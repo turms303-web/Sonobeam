@@ -45,11 +45,26 @@ class BaseAudioHAL:
         """True se il server JACK è già gestito dal sistema (es. PipeWire su Kubuntu)."""
         return False
 
+    def is_hardware_input_port(self, port_name: str) -> bool:
+        """Identifica porte di ingresso fisico/microfonico da non agganciare mai come musica."""
+        low = port_name.lower()
+        return low.startswith((
+            "system:capture",
+            "alsa_input.",
+            "oss_input.",
+            "sndio_input.",
+            "sun_input.",
+        ))
+
     def preferred_jack_source_client(self, clients: List[str]) -> str:
-        """Restituisce il client sorgente prioritario tra quelli rilevati."""
-        if not clients:
+        """Restituisce il client sorgente prioritario tra quelli rilevati (escludendo ingressi hardware)."""
+        valid = [c for c in clients if not self.is_hardware_input_port(c)]
+        if not valid:
             return ""
-        return next((c for c in clients if "strawberry" in c.lower()), clients[0])
+        aggro = next((c for c in valid if "aggro.virtualsink" in c.lower()), "")
+        if aggro:
+            return aggro
+        return next((c for c in valid if "strawberry" in c.lower()), valid[0])
 
     def jack_backend_status(self) -> Optional[str]:
         """Restituisce lo stato testuale delle porte (None = usa jack_lsp standard)."""

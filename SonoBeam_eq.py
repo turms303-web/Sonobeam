@@ -37,7 +37,11 @@ from sonobeam_common import (
     jack_port_sort_key,
     read_jack_graph,
     remove_if_exists,
+    resolve_music_source_ports,
+    resolve_raw_player_ports,
 )
+from sonobeam_jack import ensure_persistent_jack_hub
+
 from sonobeam_hal import HAL
 
 def normalize_eq_role(role: str) -> str:
@@ -658,24 +662,26 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     vmix_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_In:")], key=jack_port_sort_key)
 
     if role == "music":
-        try:
-            rx = re.compile(music_pat, re.IGNORECASE)
-        except re.error:
-            rx = re.compile(re.escape(music_pat), re.IGNORECASE)
-        excluded = ("SonoBeam_EQ_", f"{voice_bus}_", f"{cap_name}:", "system:")
-        cand = [p for p in out_ports if not p.startswith(excluded) and rx.search(p)]
-        if not cand:
-            cand = [p for p in out_ports if not p.startswith(excluded)]
-        clients: List[str] = []
-        for p in cand:
-            c = p.split(":", 1)[0] + ":"
-            if c not in clients:
-                clients.append(c)
-        chosen = HAL.preferred_jack_source_client(clients)
-        src_ports = sorted([p for p in cand if p.startswith(chosen)], key=jack_port_sort_key) if chosen else []
+        excluded = ("SonoBeam_EQ_", f"{voice_bus}_", f"{cap_name}:", "SonoBeam_Hub:", "system:")
+        has_aggro = any(p.lower().startswith("aggro.virtualsink:") for p in out_ports)
+        if not has_aggro and ensure_persistent_jack_hub("SonoBeam_Hub"):
+            g_refresh = read_jack_graph()
+            if g_refresh is not None:
+                _, out_ports, in_ports, links = g_refresh
+        hub_music_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
+        if hub_music_in:
+            raw_players, _ = resolve_raw_player_ports(out_ports, music_pat, excluded)
+            for idx, dst in enumerate(hub_music_in):
+                if raw_players:
+                    src = raw_players[idx % len(raw_players)]
+                    if (src, dst) not in links:
+                        HAL.connect_jack_ports(src, dst)
+
+        src_ports, _ = resolve_music_source_ports(out_ports, music_pat, excluded)
 
         downstream_in = vmix_in if vmix_in else cap_in
         downstream_mon = [] if vmix_in else (mon_in if local_mon else [])
+
     else:
         if uses_usb:
             src_ports = []

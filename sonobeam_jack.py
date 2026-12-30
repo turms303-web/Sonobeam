@@ -402,6 +402,100 @@ int sb_jack_query_graph(const char *lib_path, const char *probe_name,
     dlclose(dl);
     return 0;
 }
+
+typedef struct sb_hub_ctx {
+    void *dl_handle;
+    fn_client_open p_open;
+    fn_client_close p_close;
+    fn_set_process_cb p_set_cb;
+    fn_port_register p_reg;
+    fn_port_get_buffer p_buf;
+    fn_activate p_act;
+    fn_deactivate p_deact;
+    jack_client_t *client;
+    jack_port_t *in_ports[6];
+    jack_port_t *out_ports[6];
+    volatile int running;
+} sb_hub_ctx_t;
+
+static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
+    sb_hub_ctx_t *h = (sb_hub_ctx_t *)arg;
+    if (!h || !h->running || nframes == 0) return 0;
+
+    const float *in_b[6];
+    float *out_b[6];
+    for (int i = 0; i < 6; i++) {
+        in_b[i] = h->in_ports[i] ? (const float *)h->p_buf(h->in_ports[i], nframes) : NULL;
+        out_b[i] = h->out_ports[i] ? (float *)h->p_buf(h->out_ports[i], nframes) : NULL;
+    }
+
+    for (jack_nframes_t s = 0; s < nframes; s++) {
+        float v_m1 = in_b[0] ? in_b[0][s] : 0.0f;
+        float v_m2 = in_b[1] ? in_b[1][s] : 0.0f;
+        float v_a1 = in_b[2] ? in_b[2][s] : 0.0f;
+        float v_a2 = in_b[3] ? in_b[3][s] : 0.0f;
+        float v_x1 = in_b[4] ? in_b[4][s] : 0.0f;
+        float v_x2 = in_b[5] ? in_b[5][s] : 0.0f;
+
+        if (out_b[0]) out_b[0][s] = v_m1;
+        if (out_b[1]) out_b[1][s] = v_m2;
+        if (out_b[2]) out_b[2][s] = v_a1;
+        if (out_b[3]) out_b[3][s] = v_a2;
+        if (out_b[4]) out_b[4][s] = v_m1 + v_a1 + v_x1;
+        if (out_b[5]) out_b[5][s] = v_m2 + v_a2 + v_x2;
+    }
+    return 0;
+}
+
+void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
+    void *dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) return NULL;
+    sb_hub_ctx_t *h = (sb_hub_ctx_t *)calloc(1, sizeof(sb_hub_ctx_t));
+    if (!h) { dlclose(dl); return NULL; }
+    h->dl_handle = dl;
+    h->p_open  = (fn_client_open)dlsym(dl, "jack_client_open");
+    h->p_close = (fn_client_close)dlsym(dl, "jack_client_close");
+    h->p_set_cb= (fn_set_process_cb)dlsym(dl, "jack_set_process_callback");
+    h->p_reg   = (fn_port_register)dlsym(dl, "jack_port_register");
+    h->p_buf   = (fn_port_get_buffer)dlsym(dl, "jack_port_get_buffer");
+    h->p_act   = (fn_activate)dlsym(dl, "jack_activate");
+    h->p_deact = (fn_deactivate)dlsym(dl, "jack_deactivate");
+    if (!h->p_open || !h->p_close || !h->p_set_cb || !h->p_reg || !h->p_buf || !h->p_act || !h->p_deact) {
+        dlclose(dl); free(h); return NULL;
+    }
+    int status = 0;
+    h->client = h->p_open(client_name, JACK_NO_START_SERVER, &status);
+    if (!h->client) { dlclose(dl); free(h); return NULL; }
+
+    const char *in_names[6]  = {"music_in_1", "music_in_2", "aux_in_1", "aux_in_2", "ext_in_1", "ext_in_2"};
+    const char *out_names[6] = {"music_out_1", "music_out_2", "aux_out_1", "aux_out_2", "mix_out_1", "mix_out_2"};
+    for (int i = 0; i < 6; i++) {
+        h->in_ports[i] = h->p_reg(h->client, in_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_INPUT, 0);
+        h->out_ports[i] = h->p_reg(h->client, out_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_OUTPUT, 0);
+        if (!h->in_ports[i] || !h->out_ports[i]) {
+            h->p_close(h->client); dlclose(dl); free(h); return NULL;
+        }
+    }
+    h->running = 1;
+    h->p_set_cb(h->client, rt_hub_process_cb, h);
+    if (h->p_act(h->client) != 0) {
+        h->running = 0; h->p_close(h->client); dlclose(dl); free(h); return NULL;
+    }
+    return h;
+}
+
+void sb_jack_hub_destroy(void *ptr) {
+    sb_hub_ctx_t *h = (sb_hub_ctx_t *)ptr;
+    if (!h) return;
+    h->running = 0;
+    if (h->client) {
+        h->p_deact(h->client);
+        h->p_close(h->client);
+        h->client = NULL;
+    }
+    if (h->dl_handle) dlclose(h->dl_handle);
+    free(h);
+}
 """
 
 _HELPER_LIB: Optional[ctypes.CDLL] = None
@@ -493,6 +587,10 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                 ctypes.POINTER(ctypes.c_int),
             ]
             lib.sb_jack_query_graph.restype = ctypes.c_int
+            lib.sb_jack_hub_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            lib.sb_jack_hub_create.restype = ctypes.c_void_p
+            lib.sb_jack_hub_destroy.argtypes = [ctypes.c_void_p]
+            lib.sb_jack_hub_destroy.restype = None
             _HELPER_LIB = lib
             return lib
         except OSError:
@@ -577,6 +675,11 @@ class JackCaptureFeeder:
     def _pump_loop(self) -> None:
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
+        if self.target_stdin is not None:
+            try:
+                os.set_blocking(self.target_stdin.fileno(), False)
+            except OSError:
+                pass
         while not self._closed and self._ctx and self.target_stdin is not None:
             got = int(self._helper.sb_jack_read_wait(ctypes.c_void_p(self._ctx), buf, max_floats, 40))
             if self._closed:
@@ -584,6 +687,8 @@ class JackCaptureFeeder:
             if got > 0:
                 try:
                     os.write(self.target_stdin.fileno(), ctypes.string_at(buf, got * 4))
+                except BlockingIOError:
+                    continue
                 except (OSError, ValueError):
                     self._closed = True
                     break
@@ -609,6 +714,39 @@ class JackCaptureFeeder:
         if ctx:
             self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
 
+_HUB_HANDLE: int = 0
+_HUB_LOCK = threading.Lock()
+
+
+def ensure_persistent_jack_hub(hub_name: str = "SonoBeam_Hub") -> bool:
+    """Attiva o verifica il patchbay multi-porta persistente SonoBeam_Hub in C."""
+    global _HUB_HANDLE
+    snap = query_native_jack_graph()
+    if snap is not None and f"{hub_name}:mix_out_1" in snap[0]:
+        return True
+    lib_path = _find_libjack_path()
+    helper = _get_c_helper()
+    if not lib_path or helper is None:
+        return False
+    with _HUB_LOCK:
+        if _HUB_HANDLE:
+            return True
+        ptr = helper.sb_jack_hub_create(lib_path.encode("utf-8"), hub_name.encode("utf-8"))
+        if ptr:
+            _HUB_HANDLE = int(ptr)
+            return True
+    return False
+
+
+def stop_persistent_jack_hub() -> None:
+    """Chiude l'istanza locale di SonoBeam_Hub se avviata da questo processo."""
+    global _HUB_HANDLE
+    helper = _get_c_helper()
+    with _HUB_LOCK:
+        ptr = _HUB_HANDLE
+        _HUB_HANDLE = 0
+    if ptr and helper is not None:
+        helper.sb_jack_hub_destroy(ctypes.c_void_p(ptr))
 
 class JackDuplexBridge:
     """Ponte nativo JACK 32-bit float con callback C lock-free per EQ e VoiceBus."""
@@ -644,6 +782,11 @@ class JackDuplexBridge:
     def _in_loop(self) -> None:
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
+        if self.proc.stdin is not None:
+            try:
+                os.set_blocking(self.proc.stdin.fileno(), False)
+            except OSError:
+                pass
         while not self._closed and self._ctx and self.proc.stdin is not None:
             got = int(self._helper.sb_jack_read_wait(ctypes.c_void_p(self._ctx), buf, max_floats, 40))
             if self._closed:
@@ -651,17 +794,24 @@ class JackDuplexBridge:
             if got > 0:
                 try:
                     os.write(self.proc.stdin.fileno(), ctypes.string_at(buf, got * 4))
+                except BlockingIOError:
+                    continue
                 except (OSError, ValueError):
                     break
 
     def _out_loop(self) -> None:
         pending = bytearray()
+        out_ch_cnt = max(1, sum(1 for _ in range(16)))
+        max_pending_bytes = max(32768, (self.sample_rate // 6) * 4 * 4)
         while not self._closed and self._ctx and self.proc.stdout is not None:
             try:
                 chunk = os.read(self.proc.stdout.fileno(), 16384)
                 if not chunk:
                     break
                 pending.extend(chunk)
+                if len(pending) > max_pending_bytes:
+                    trim = (len(pending) - max_pending_bytes) & ~15
+                    del pending[:trim]
                 n_floats = len(pending) // 4
                 if n_floats > 0:
                     raw_slice = bytes(pending[: n_floats * 4])
@@ -672,7 +822,7 @@ class JackDuplexBridge:
             except (BlockingIOError, OSError, ValueError):
                 if self._closed:
                     break
-                time.sleep(0.008)
+                time.sleep(0.005)
 
     def close(self) -> None:
         with self._lock:
