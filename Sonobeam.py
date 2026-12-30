@@ -169,7 +169,7 @@ class BroadcastConfig:
     kernel_blk_ms: int = 20           # Dimensione blocco buffer kernel in ms
     pad_device: str = field(default_factory=lambda: HAL.default_loopback)
     # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
-    capture_backend: str = "netbsd"   # "netbsd" (kernel nativo) | "jack" (32-bit float f32le)
+    capture_backend: str = field(default_factory=lambda: "jack" if HAL.uses_system_jack_daemon() else "netbsd")
     clock_source: str = "audio"       # "audio" (Scheda Audio hardware) | "system" (Timer di Sistema)
     jack_client_name: str = "SonoBeam_Capture"
     jack_driver: str = field(default_factory=lambda: HAL.jack_drivers[0])
@@ -581,20 +581,23 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
 
     hub_music_in = sorted([p for p in input_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
     if hub_music_in:
-        for idx, dst in enumerate(hub_music_in):
-            if raw_players:
-                src = raw_players[idx % len(raw_players)]
-                if (src, dst) not in existing_links:
-                    HAL.connect_jack_ports(src, dst)
-
-    if clk_src == "system":
-        clock_in = sorted([p for p in input_ports if p.startswith("SonoBeam_Clock:")], key=jack_port_sort_key)
-        hub_mix_out = sorted([p for p in output_ports if p.startswith("SonoBeam_Hub:mix_out_")], key=jack_port_sort_key)
-        if clock_in and hub_mix_out:
-            for idx, dst in enumerate(clock_in):
-                src = hub_mix_out[idx % len(hub_mix_out)]
-                if (src, dst) not in existing_links:
-                    HAL.connect_jack_ports(src, dst)
+        allowed_raw = set(raw_players)
+        for out_p in output_ports:
+            if out_p not in allowed_raw:
+                for dst in hub_music_in:
+                    if (out_p, dst) in existing_links:
+                        HAL.disconnect_jack_ports(out_p, dst)
+        if raw_players:
+            by_client: Dict[str, List[str]] = {}
+            for p in raw_players:
+                c_key = p.split(":", 1)[0]
+                by_client.setdefault(c_key, []).append(p)
+            for c_ports in by_client.values():
+                c_sorted = sorted(c_ports, key=jack_port_sort_key)
+                for idx, dst in enumerate(hub_music_in):
+                    src = c_sorted[idx % len(c_sorted)]
+                    if (src, dst) not in existing_links:
+                        HAL.connect_jack_ports(src, dst)
 
     voice_bus_ports = [p for p in output_ports if p.startswith(bus_out_prefix)]
 
@@ -1529,7 +1532,10 @@ def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, Br
         )
         brd_raw = raw.get("broadcast", {})
         cfg = BroadcastConfig(**{k: v for k, v in brd_raw.items() if k in BroadcastConfig.__dataclass_fields__})
+        if HAL.uses_system_jack_daemon():
+            cfg.capture_backend = "jack"
         return srv, cfg
+
     except (OSError, ValueError, TypeError):
         return None
 

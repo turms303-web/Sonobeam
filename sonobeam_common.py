@@ -228,19 +228,11 @@ def resolve_raw_player_ports(
     if not matched:
         return [], []
 
-    clients: List[str] = []
-    for p in matched:
-        c = p.split(":", 1)[0] + ":"
-        if c not in clients:
-            clients.append(c)
-
-    chosen = HAL.preferred_jack_source_client(clients)
-    if not chosen:
-        return [], matched
-
-    selected = sorted([p for p in matched if p.startswith(chosen)], key=jack_port_sort_key)
+    selected = sorted(
+        [p for p in matched if allow_hw or not HAL.is_hardware_input_port(p)],
+        key=jack_port_sort_key,
+    )
     return selected, matched
-
 
 def resolve_music_source_ports(
     out_ports: List[str],

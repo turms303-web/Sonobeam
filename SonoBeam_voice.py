@@ -692,18 +692,21 @@ class SonoBeamVoiceApp:
             ent_rt.bind("<Return>", lambda e: self._on_live_param_change())
             ent_rt.bind("<FocusOut>", lambda e: self._on_live_param_change())
 
-        ttk.Checkbutton(
+        self.chk_voice_mon = ttk.Checkbutton(
             r_rt1,
             text="Monitor",
             variable=self.var_local_mon,
             command=self._on_live_param_change,
-        ).pack(side="left", padx=(0, 3))
-        ttk.Checkbutton(
+        )
+        self.chk_voice_mon.pack(side="left", padx=(0, 3))
+        self.chk_voice_no_voice = ttk.Checkbutton(
             r_rt1,
             text="No Voce Mon",
             variable=self.var_mon_no_voice,
             command=self._on_live_param_change,
-        ).pack(side="left", padx=(0, 4))
+        )
+        self.chk_voice_no_voice.pack(side="left", padx=(0, 4))
+
         ttk.Button(r_rt1, text="Rileva USB", command=self._scan_usb_mics).pack(side="right")
 
         self.mics_row = ttk.Frame(self.root)
@@ -917,6 +920,11 @@ class SonoBeamVoiceApp:
                 self.restart_requested = True
 
     def _refresh_leds(self):
+        no_soundcard = (_get_active_clock_source() == "system")
+        if hasattr(self, "chk_voice_mon"):
+            self.chk_voice_mon.config(state="disabled" if no_soundcard else "normal")
+        if hasattr(self, "chk_voice_no_voice"):
+            self.chk_voice_no_voice.config(state="disabled" if no_soundcard else "normal")
         m1_on = self.var_m1_en.get() and not self.var_m1_mute.get()
         m2_on = self.var_m2_en.get() and not self.var_m2_mute.get()
         self.cv_m1.itemconfig(self.led_m1, fill="#00FF00" if m1_on else ("#FF8800" if self.var_m1_en.get() else "#555555"))
@@ -1000,9 +1008,14 @@ class SonoBeamVoiceApp:
                         self.root.after(0, lambda d=new_d2: self.var_m2_dev.set(d))
                     except RuntimeError:
                         pass
-            if changed and trigger_restart:
-                with self.state_lock:
-                    self.restart_requested = True
+            if changed:
+                try:
+                    self.root.after(0, lambda: save_voice_config(self._collect_cfg()))
+                except RuntimeError:
+                    pass
+                if trigger_restart:
+                    with self.state_lock:
+                        self.restart_requested = True
 
         # Scansione iniziale una tantum se i microfoni sono già collegati prima dell'avvio
         _sync_detected_usb_mics(trigger_restart=False)
@@ -1154,15 +1167,19 @@ class SonoBeamVoiceApp:
 
                 from sonobeam_jack import get_native_jack_graph_epoch
                 cur_ep = get_native_jack_graph_epoch()
-                graph_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_voice_jack_epoch", -1))
+                ep_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_voice_jack_epoch", -1))
+                graph_changed = ep_changed and (now - getattr(self, "_last_voice_jack_sync_t", 0.0) >= 0.15)
                 cur_eq_mics = _detect_active_eq_mics() if graph_changed else getattr(self, "_last_eq_mics_seen", set())
                 eq_mics_changed = (cur_eq_mics != getattr(self, "_last_eq_mics_seen", None))
                 if eq_mics_changed:
+                    self._last_voice_jack_epoch = cur_ep
+                    self._last_voice_jack_sync_t = now
                     self._last_eq_mics_seen = cur_eq_mics
                     with self.state_lock:
                         self.restart_requested = True
                 elif graph_changed:
                     self._last_voice_jack_epoch = cur_ep
+                    self._last_voice_jack_sync_t = now
                     cfg = self._collect_cfg()
                     route_voice_bus_in_series(cfg, active=True)
 
@@ -1228,6 +1245,11 @@ class SonoBeamVoiceApp:
                 8, 9, text=f"VOCE PEAK: {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
             )
 
+        no_sc = (_get_active_clock_source() == "system")
+        if hasattr(self, "chk_voice_mon"):
+            self.chk_voice_mon.config(state="disabled" if no_sc else "normal")
+        if hasattr(self, "chk_voice_no_voice"):
+            self.chk_voice_no_voice.config(state="disabled" if no_sc else "normal")
         self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
         self.root.after(60, self._poll_status)
 

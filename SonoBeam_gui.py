@@ -1008,7 +1008,7 @@ class SonoBeamTkApp:
         ttk.Label(r_jr1, text="Filtro Regex Porte Sorgente:", width=26).pack(side="left")
         ttk.Entry(r_jr1, textvariable=self.var_jack_src_pattern, width=36).pack(side="left", padx=4)
 
-        self.cv_jack_mon, self.led_jack_mon, _ = self._make_led_check(
+        self.cv_jack_mon, self.led_jack_mon, self.chk_jack_local_mon = self._make_led_check(
             f_jr,
             "Ascolto Locale Simultaneo: instrada Sorgente -> Uscita Hardware (Casse / Cuffie)",
             self.var_jack_local_mon,
@@ -1019,7 +1019,8 @@ class SonoBeamTkApp:
         r_jr2 = ttk.Frame(f_jr)
         r_jr2.pack(fill="x", padx=28, pady=(0, 6))
         ttk.Label(r_jr2, text="Prefisso Porte Ascolto Locale:", width=26).pack(side="left")
-        ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=22).pack(side="left", padx=4)
+        self.ent_jack_mon_target = ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=22)
+        self.ent_jack_mon_target.pack(side="left", padx=4)
         ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left", padx=10)
         ttk.Button(r_jr2, text="Apri Regia Voce / Mic", command=self._launch_voice_panel).pack(side="left", padx=6)
         ttk.Button(r_jr2, text="Apri Equalizzatore / DSP", command=self._launch_eq_panel).pack(side="left", padx=6)
@@ -1400,11 +1401,18 @@ class SonoBeamTkApp:
             self.cv_backend_native.itemconfig(self.led_backend_native, fill="#00FF00" if not is_jack_mode else "#555555")
         if hasattr(self, "cv_backend_jack"):
             self.cv_backend_jack.itemconfig(self.led_backend_jack, fill="#00FF00" if is_jack_mode else "#555555")
+        no_soundcard = ((self.var_clock_source.get() or "audio").strip().lower() == "system")
         if hasattr(self, "cv_jack_src"):
             self.cv_jack_src.itemconfig(self.led_jack_src, fill="#00FF00" if self.var_jack_auto_src.get() else "#555555")
         if hasattr(self, "cv_jack_mon"):
-            self.cv_jack_mon.itemconfig(self.led_jack_mon, fill="#00FF00" if self.var_jack_local_mon.get() else "#555555")
+            mon_visual_on = bool(self.var_jack_local_mon.get()) and not no_soundcard
+            self.cv_jack_mon.itemconfig(self.led_jack_mon, fill="#00FF00" if mon_visual_on else "#555555")
+        if hasattr(self, "chk_jack_local_mon"):
+            self.chk_jack_local_mon.config(state="disabled" if no_soundcard else "normal")
+        if hasattr(self, "ent_jack_mon_target"):
+            self.ent_jack_mon_target.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "cv_jack_srv"):
+
             jack_up = self.jack_running_cached
             self.cv_jack_srv.itemconfig(self.led_jack_srv, fill="#00FF00" if jack_up else "#555555")
             self.lbl_jack_state.config(
@@ -1789,7 +1797,7 @@ class SonoBeamTkApp:
             dither_method=self.var_dither_method.get(),
             kernel_blk_ms=_safe_int(self.var_kernel_blk_ms.get(), 20, 5, 200),
             pad_device=self.var_pad_dev.get().strip() or HAL.default_loopback,
-            capture_backend=self.var_capture_backend.get().strip() or "netbsd",
+            capture_backend="jack" if HAL.uses_system_jack_daemon() else (self.var_capture_backend.get().strip() or "netbsd"),
             clock_source=self.var_clock_source.get().strip() or "audio",
             jack_client_name=self.var_jack_client.get().strip() or "SonoBeam_Capture",
             jack_driver=self.var_jack_driver.get().strip() or HAL.jack_drivers[0],
@@ -1852,7 +1860,7 @@ class SonoBeamTkApp:
             self.var_dither_method.set(cfg.dither_method)
             self.var_kernel_blk_ms.set(str(cfg.kernel_blk_ms))
             self.var_pad_dev.set(cfg.pad_device)
-            self.var_capture_backend.set(cfg.capture_backend)
+            self.var_capture_backend.set("jack" if HAL.uses_system_jack_daemon() else cfg.capture_backend)
             self.var_clock_source.set(getattr(cfg, "clock_source", "audio"))
             self.var_jack_client.set(cfg.jack_client_name)
             self.var_jack_driver.set(cfg.jack_driver)
@@ -2127,10 +2135,13 @@ class SonoBeamTkApp:
                     cur_ep = get_native_jack_graph_epoch()
                     voice_alive = is_voice_lock_alive()
                     voice_toggled = (voice_alive != getattr(self, "_voice_was_active", False))
-                    graph_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_stream_jack_epoch", -1))
+                    ep_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_stream_jack_epoch", -1))
+                    graph_changed = ep_changed and (now - getattr(self, "_last_stream_jack_sync_t", 0.0) >= 0.15)
 
                     if "[TEST 440Hz" not in src_tag and (voice_toggled or graph_changed):
                         self._last_stream_jack_epoch = cur_ep
+                        self._last_stream_jack_sync_t = now
+
                         if not getattr(self, "_voice_was_active", False) and voice_alive:
                             self._voice_was_active = True
                         elif getattr(self, "_voice_was_active", False) and not voice_alive:
@@ -2532,7 +2543,8 @@ class SonoBeamTkApp:
         if self.jack_server_proc is not None and not is_voice_lock_alive():
             stop_jack_server(self.jack_server_proc)
             self.jack_server_proc = None
-        from sonobeam_jack import close_native_jack_probe
+        from sonobeam_jack import close_native_jack_probe, stop_persistent_jack_hub
+        stop_persistent_jack_hub()
         close_native_jack_probe()
         self.root.destroy()
 

@@ -1611,14 +1611,17 @@ class SonoBeamEQApp:
                     time.sleep(0.10)
 
                 from sonobeam_jack import get_native_jack_graph_epoch
+                now_eq = time.monotonic()
                 cur_ep = get_native_jack_graph_epoch()
-                graph_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_eq_jack_epoch", -1))
+                ep_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_eq_jack_epoch", -1))
+                graph_changed = ep_changed and (now_eq - getattr(self, "_last_eq_jack_sync_t", 0.0) >= 0.15)
                 cur_voice_state = is_voice_lock_alive()
                 if last_voice_state is None:
                     last_voice_state = cur_voice_state
                 voice_changed = (cur_voice_state != last_voice_state)
                 if voice_changed or graph_changed:
                     self._last_eq_jack_epoch = cur_ep
+                    self._last_eq_jack_sync_t = now_eq
                     last_voice_state = cur_voice_state
                     in_l, out_l = sync_eq_role_routing(self.cfg, active=True, uses_usb=uses_usb)
                     if voice_changed:
