@@ -1,12 +1,12 @@
-# SonoBeam v1.2.0 — Audio Control Center & Broadcast Studio (NetBSD / FreeBSD / OpenBSD / Kubuntu)
+# SonoBeam v1.2.1 — Audio Control Center & Broadcast Studio (NetBSD / FreeBSD / OpenBSD / Kubuntu)
 
 ![Release](https://shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen) ![License](https://shields.io/badge/license-BSD--2--Clause-blue) ![OS](https://shields.io/badge/OS-NetBSD%2011.1-orange) ![FreeBSD](https://shields.io/badge/OS-FreeBSD-AB2B28?logo=freebsd&logoColor=white) ![OpenBSD](https://shields.io/badge/OS-OpenBSD-F2CA30?logo=openbsd&logoColor=black) ![Kubuntu](https://shields.io/badge/OS-Kubuntu-0079C1?logo=kubuntu&logoColor=white) ![Python](https://shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white) ![Audio](https://shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2) ![Loudness](https://shields.io/badge/metering-EBU%20R128-success)
 
-Release multi-piattaforma (**v1.2.0**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
+Release multi-piattaforma (**v1.2.1**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
 
 ---
 
-## Novità e Miglioramenti (v1.2.0)
+## Novità e Miglioramenti (v1.2.1)
 
 * **Nuovo Hardware & OS Abstraction Layer (`sonobeam_hal.py`)**: introdotto un livello di astrazione nativo che rileva automaticamente il sistema operativo (`sys.platform`) e instrada le chiamate di configurazione hardware, il rilevamento dei microfoni USB, i demuxer di `ffmpeg` e i driver del server JACK verso il backend specifico (`NetBSDHAL`, `FreeBSDHAL`, `OpenBSDHAL`, `LinuxHAL`).
 * **Supporto Nativo Kubuntu / PipeWire (`pw-link` / `pw-metadata` / `pw-jack`)**: integrazione diretta con gli strumenti nativi preinstallati su Kubuntu (`pw-link` per la lettura e il cablaggio del grafo audio, `pw-metadata` per il sample rate attivo e `pw-jack` per i client `ffmpeg -f jack`), senza richiedere `jackd` né pacchetti aggiuntivi come `jack-tools`. Quando è attivo **`⚓ AGGRO: Virtual Sink`** (*Aggro Fortezza*), `LinuxHAL` lo aggancia automaticamente come sorgente prioritaria.
