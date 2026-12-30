@@ -53,10 +53,12 @@ from Sonobeam import (
     poll_strawberry_dbus,
     save_full_config,
     set_pad_loopback_state,
+    stop_encoder_process,
     start_jack_server,
     stop_jack_server,
     sync_jack_routing,
 )
+
 from sonobeam_hal import HAL
 
 DETTAGLI_TECNICI = {
@@ -294,7 +296,7 @@ class SonoBeamTkApp:
         self.jack_running_cached: bool = False
         self.jack_sample_rate_cached: int | None = None
         self._jack_probe_busy: bool = False
-        self.var_capture_backend = tk.StringVar(value="netbsd")
+        self.var_capture_backend = tk.StringVar(value="jack" if HAL.uses_system_jack_daemon() else "netbsd")
         self.var_jack_client = tk.StringVar(value="SonoBeam_Capture")
         self.var_jack_driver = tk.StringVar(value=HAL.jack_drivers[0])
         self.var_jack_device = tk.StringVar(value=HAL.default_device)
@@ -313,15 +315,15 @@ class SonoBeamTkApp:
         self.var_mount = tk.StringVar(value="/live.opus")
         self.var_user = tk.StringVar(value="source")
         self.var_pass = tk.StringVar(value="hackme")
-        self.var_srv_name = tk.StringVar(value="NetBSD Strawberry Radio")
+        self.var_srv_name = tk.StringVar(value="SonoBeam Live Radio")
         self.var_srv_genre = tk.StringVar(value="Live")
-        self.var_srv_url = tk.StringVar(value="https://netbsd.org")
+        self.var_srv_url = tk.StringVar(value="https://github.com")
 
         # Metadati e Registrazione (Zero-PCM Bit-Transparent)
         self.var_title = tk.StringVar(value="Artista - Titolo Brano")
         self.var_auto_dbus = tk.BooleanVar(value=True)
         self.var_record = tk.BooleanVar(value=False)
-        self.var_rec_path = tk.StringVar(value="broadcast_netbsd.opus")
+        self.var_rec_path = tk.StringVar(value="broadcast_live.opus")
         self.codec_leds: dict[str, tuple[tk.Canvas, int]] = {}
         self.tx_preset_leds: dict[str, tuple[tk.Canvas, int]] = {}
         self.var_active_tx_preset_id = tk.StringVar(value="")
@@ -365,7 +367,7 @@ class SonoBeamTkApp:
 
         tk.Label(
             hdr,
-            text="SonoBeam Fortezza — Audio Control Center (NetBSD 11.1)",
+            text=f"SonoBeam Fortezza — Audio Control Center ({HAL.os_name})",
             font=("Arial", 11, "bold"),
         ).pack(side="left")
 
@@ -769,22 +771,25 @@ class SonoBeamTkApp:
         self.cb_dith.pack(side="left", padx=5)
         self.cb_dith.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-dither"))
 
-        # --- TAB 5: KERNEL AUDIO (AUDIOCTL), CLOCK & LOOPBACK PAD(4) ---
+        # --- TAB 5: CLOCK & SORGENTE VIRTUALE (OS-AWARE: PipeWire Aggro su Linux, audioctl/pad su NetBSD) ---
         tab_kern = ttk.Frame(self.notebook)
-        self.notebook.add(tab_kern, text="Kernel Clock & Loopback (pad)")
+        tab5_title = "PipeWire & Aggro Sink" if HAL.supports_pipewire_aggro else (
+            "Kernel Clock & Loopback (pad)" if HAL.supports_pad_loopback else "Clock & Dispositivo Audio"
+        )
+        self.notebook.add(tab_kern, text=tab5_title)
 
         tk.Label(
             tab_kern,
-            text="Configurazione hardware/kernel audio(4) NetBSD tramite audioctl e dispositivo virtuale pad(4)",
+            text=f"Configurazione frequenza di campionamento e sorgente virtuale ({HAL.os_name})",
             font=("Arial", 10, "bold"),
         ).pack(anchor="w", padx=10, pady=6)
 
-        f_clk = ttk.LabelFrame(tab_kern, text="Famiglie Frequenza & Quantum Kernel (record.rate / record.blk_ms)")
+        f_clk = ttk.LabelFrame(tab_kern, text=f"Frequenza & Canali di Cattura ({HAL.default_device})")
         f_clk.pack(fill="x", padx=10, pady=4)
 
         r_k1 = ttk.Frame(f_clk)
         r_k1.pack(fill="x", padx=10, pady=4)
-        ttk.Label(r_k1, text="Sample Rate Kernel (/dev/audio):", width=34).pack(side="left")
+        ttk.Label(r_k1, text=f"Sample Rate ({HAL.default_device}):", width=34).pack(side="left")
         self.cb_kernel_rate = ttk.Combobox(r_k1, textvariable=self.var_rate, values=["22050", "44100", "48000", "96000"], state="readonly", width=10)
         self.cb_kernel_rate.pack(side="left", padx=5)
         self.cb_kernel_rate.bind("<<ComboboxSelected>>", self._on_kernel_rate_changed)
@@ -794,34 +799,50 @@ class SonoBeamTkApp:
         cb_ch.pack(side="left", padx=5)
         cb_ch.bind("<<ComboboxSelected>>", self._on_kernel_channels_changed)
 
-        r_k2 = ttk.Frame(f_clk)
-        r_k2.pack(fill="x", padx=10, pady=4)
+        if HAL.supports_kernel_config:
+            r_k2 = ttk.Frame(f_clk)
+            r_k2.pack(fill="x", padx=10, pady=4)
+            ttk.Label(r_k2, text="Blocco Buffer Kernel / Quantum (record.blk_ms):", width=34).pack(side="left")
+            ent_blk = ttk.Entry(r_k2, textvariable=self.var_kernel_blk_ms, width=10)
+            ent_blk.pack(side="left", padx=5)
+            ent_blk.bind("<FocusIn>", lambda e: self._set_tech_detail("kernel-clock"))
+            ttk.Button(r_k2, text="Applica Subito al Kernel (audioctl)", command=self._apply_kernel_now).pack(side="left", padx=12)
 
-        ttk.Label(r_k2, text="Blocco Buffer Kernel / Quantum (record.blk_ms):", width=34).pack(side="left")
-        ent_blk = ttk.Entry(r_k2, textvariable=self.var_kernel_blk_ms, width=10)
-        ent_blk.pack(side="left", padx=5)
-        ent_blk.bind("<FocusIn>", lambda e: self._set_tech_detail("kernel-clock"))
-        ttk.Button(r_k2, text="Applica Subito al Kernel (audioctl)", command=self._apply_kernel_now).pack(side="left", padx=12)
+        if HAL.supports_pad_loopback:
+            f_pad = ttk.LabelFrame(tab_kern, text="Dispositivo Virtuale Loopback NetBSD — pad(4) (10-pad-loopback.conf / .disable)")
+            f_pad.pack(fill="x", padx=10, pady=6)
 
-        f_pad = ttk.LabelFrame(tab_kern, text="Dispositivo Virtuale Loopback NetBSD — pad(4) (10-pad-loopback.conf / .disable)")
-        f_pad.pack(fill="x", padx=10, pady=6)
+            self.cv_pad, self.led_pad, _ = self._make_led_check(
+                f_pad,
+                "Abilita profilo Loopback Virtuale pad(4) (10-pad-loopback.conf)",
+                self.var_pad_active,
+                "pad-loopback",
+                cmd=lambda: self._toggle_pad_loopback(self.var_pad_active.get()),
+            )
 
-        self.cv_pad, self.led_pad, _ = self._make_led_check(
-            f_pad,
-            "Abilita profilo Loopback Virtuale pad(4) (10-pad-loopback.conf)",
-            self.var_pad_active,
-            "pad-loopback",
-            cmd=lambda: self._toggle_pad_loopback(self.var_pad_active.get()),
-        )
+            r_p1 = ttk.Frame(f_pad)
+            r_p1.pack(fill="x", padx=10, pady=4)
+            ttk.Label(r_p1, text="Device Loopback (es. /dev/pad0):", width=30).pack(side="left")
+            ttk.Entry(r_p1, textvariable=self.var_pad_dev, width=16).pack(side="left", padx=5)
+            ttk.Button(r_p1, text="Usa come Sorgente Cattura", command=self._use_pad_as_capture).pack(side="left", padx=8)
 
-        r_p1 = ttk.Frame(f_pad)
-        r_p1.pack(fill="x", padx=10, pady=4)
-        ttk.Label(r_p1, text="Device Loopback (es. /dev/pad0):", width=30).pack(side="left")
-        ttk.Entry(r_p1, textvariable=self.var_pad_dev, width=16).pack(side="left", padx=5)
-        ttk.Button(r_p1, text="Usa come Sorgente Cattura", command=self._use_pad_as_capture).pack(side="left", padx=8)
+            self.lbl_pad_path = tk.Label(f_pad, text="", font=("Arial", 9, "italic"))
+            self.lbl_pad_path.pack(anchor="w", padx=10, pady=(2, 6))
+        elif HAL.supports_pipewire_aggro:
+            f_aggro = ttk.LabelFrame(tab_kern, text="Integrazione PipeWire & Aggro Fortezza (AGGRO.VirtualSink)")
+            f_aggro.pack(fill="x", padx=10, pady=6)
 
-        self.lbl_pad_path = tk.Label(f_pad, text="", font=("Arial", 9, "italic"))
-        self.lbl_pad_path.pack(anchor="w", padx=10, pady=(2, 6))
+            r_ag1 = ttk.Frame(f_aggro)
+            r_ag1.pack(fill="x", padx=10, pady=6)
+            ttk.Label(
+                r_ag1,
+                text="Sorgente consigliata con Aggro Fortezza: AGGRO.VirtualSink.monitor (backend PipeWire/Pulse)",
+            ).pack(side="left")
+            ttk.Button(
+                r_ag1,
+                text="Usa AGGRO.VirtualSink.monitor",
+                command=lambda: [self.var_dev.set("AGGRO.VirtualSink.monitor"), self.var_capture_backend.set("netbsd"), self._refresh_leds_and_ui()],
+            ).pack(side="right")
 
         # --- TAB 6: JACK AUDIO SERVER (32-BIT FLOAT) & ASCOLTO LOCALE ---
         tab_jack = ttk.Frame(self.notebook)
@@ -838,66 +859,96 @@ class SonoBeamTkApp:
 
         r_jb1 = ttk.Frame(f_jb)
         r_jb1.pack(fill="x", padx=10, pady=4)
+        if not HAL.uses_system_jack_daemon():
+            self.cv_backend_native = tk.Canvas(r_jb1, width=14, height=14, highlightthickness=0)
+            self.cv_backend_native.pack(side="left", padx=(0, 6))
+            self.led_backend_native = self.cv_backend_native.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+
+            ttk.Radiobutton(
+                r_jb1,
+                text=HAL.backend_label,
+                variable=self.var_capture_backend,
+                value="netbsd",
+                command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")],
+            ).pack(side="left", padx=(0, 16))
+
         self.cv_backend_jack = tk.Canvas(r_jb1, width=14, height=14, highlightthickness=0)
         self.cv_backend_jack.pack(side="left", padx=(0, 6))
         self.led_backend_jack = self.cv_backend_jack.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
 
+        jack_radio_label = (
+            "PipeWire / JACK Nativo [32-bit Float f32le — Aggro VirtualSink]"
+            if HAL.uses_system_jack_daemon()
+            else "JACK Audio Server [32-bit Float f32le]"
+        )
         ttk.Radiobutton(
             r_jb1,
-            text=HAL.backend_label,
-            variable=self.var_capture_backend,
-            value="netbsd",
-            command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("kernel-clock")],
-        ).pack(side="left", padx=(0, 16))
-
-        ttk.Radiobutton(
-            r_jb1,
-            text="JACK Audio Server [32-bit Float f32le]",
+            text=jack_radio_label,
             variable=self.var_capture_backend,
             value="jack",
             command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("jack-32bit")],
         ).pack(side="left", padx=(0, 12))
 
+        from sonobeam_jack import is_native_libjack_available
+        jack_ok = self.has_ffmpeg_jack or (HAL.uses_system_jack_daemon() and is_native_libjack_available())
         tk.Label(
             r_jb1,
-            text="[ffmpeg -f jack OK]" if self.has_ffmpeg_jack else "[ffmpeg senza -f jack]",
+            text="[libjack 32-bit OK]" if jack_ok else "[libjack non rilevato]",
             font=("Arial", 8, "bold"),
-            fg="#007700" if self.has_ffmpeg_jack else "#cc0000",
+            fg="#007700" if jack_ok else "#cc0000",
         ).pack(side="right")
 
-        f_js = ttk.LabelFrame(tab_jack, text="Controllo Demone Server JACK (jackd su NetBSD)")
-        f_js.pack(fill="x", padx=10, pady=4)
 
-        r_js1 = ttk.Frame(f_js)
-        r_js1.pack(fill="x", padx=10, pady=4)
-        self.cv_jack_srv = tk.Canvas(r_js1, width=14, height=14, highlightthickness=0)
-        self.cv_jack_srv.pack(side="left", padx=(0, 6))
-        self.led_jack_srv = self.cv_jack_srv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+        if not HAL.uses_system_jack_daemon():
+            f_js = ttk.LabelFrame(tab_jack, text=f"Controllo Demone Server JACK (jackd su {HAL.os_name})")
+            f_js.pack(fill="x", padx=10, pady=4)
 
-        ttk.Label(r_js1, text="Driver:").pack(side="left")
-        ttk.Combobox(r_js1, textvariable=self.var_jack_driver, values=HAL.jack_drivers, state="readonly", width=8).pack(side="left", padx=(4, 12))
-        ttk.Label(r_js1, text="Device (sun):").pack(side="left")
-        ttk.Entry(r_js1, textvariable=self.var_jack_device, width=13).pack(side="left", padx=(4, 12))
-        ttk.Label(r_js1, text="Period:").pack(side="left")
-        ttk.Combobox(r_js1, textvariable=self.var_jack_period, values=["256", "512", "1024", "2048", "4096"], state="readonly", width=6).pack(side="left", padx=(4, 12))
-        ttk.Label(r_js1, text="Nperiods:").pack(side="left")
-        ttk.Combobox(r_js1, textvariable=self.var_jack_nperiods, values=["2", "3", "4"], state="readonly", width=4).pack(side="left", padx=(4, 12))
-        ttk.Label(r_js1, text="Client:").pack(side="left")
-        ttk.Entry(r_js1, textvariable=self.var_jack_client, width=18).pack(side="left", padx=4)
+            r_js1 = ttk.Frame(f_js)
+            r_js1.pack(fill="x", padx=10, pady=4)
+            self.cv_jack_srv = tk.Canvas(r_js1, width=14, height=14, highlightthickness=0)
+            self.cv_jack_srv.pack(side="left", padx=(0, 6))
+            self.led_jack_srv = self.cv_jack_srv.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
 
-        r_js2 = ttk.Frame(f_js)
-        r_js2.pack(fill="x", padx=10, pady=(2, 6))
-        ttk.Checkbutton(
-            r_js2,
-            text="Real-Time (-R)",
-            variable=self.var_jack_realtime,
-            command=lambda: self._set_tech_detail("jack-32bit"),
-        ).pack(side="left", padx=(0, 8))
-        ttk.Button(r_js2, text="Avvia Server JACK", command=self._start_jack_ui).pack(side="left", padx=(0, 6))
-        ttk.Button(r_js2, text="Ferma Server JACK", command=self._stop_jack_ui).pack(side="left", padx=6)
-        ttk.Button(r_js2, text="Ispeziona Porte (jack_lsp -c)", command=self._inspect_jack_live).pack(side="left", padx=6)
-        self.lbl_jack_state = tk.Label(r_js2, text="Stato jackd: verifica...", font=("Arial", 9, "italic"), fg="#444444")
-        self.lbl_jack_state.pack(side="left", padx=12)
+            ttk.Label(r_js1, text="Driver:").pack(side="left")
+            ttk.Combobox(r_js1, textvariable=self.var_jack_driver, values=HAL.jack_drivers, state="readonly", width=8).pack(side="left", padx=(4, 12))
+            ttk.Label(r_js1, text=f"Device ({HAL.jack_drivers[0]}):").pack(side="left")
+            ttk.Entry(r_js1, textvariable=self.var_jack_device, width=13).pack(side="left", padx=(4, 12))
+            ttk.Label(r_js1, text="Period:").pack(side="left")
+            ttk.Combobox(r_js1, textvariable=self.var_jack_period, values=["256", "512", "1024", "2048", "4096"], state="readonly", width=6).pack(side="left", padx=(4, 12))
+            ttk.Label(r_js1, text="Nperiods:").pack(side="left")
+            ttk.Combobox(r_js1, textvariable=self.var_jack_nperiods, values=["2", "3", "4"], state="readonly", width=4).pack(side="left", padx=(4, 12))
+            ttk.Label(r_js1, text="Client:").pack(side="left")
+            ttk.Entry(r_js1, textvariable=self.var_jack_client, width=18).pack(side="left", padx=4)
+
+            r_js2 = ttk.Frame(f_js)
+            r_js2.pack(fill="x", padx=10, pady=(2, 6))
+            ttk.Checkbutton(
+                r_js2,
+                text="Real-Time (-R)",
+                variable=self.var_jack_realtime,
+                command=lambda: self._set_tech_detail("jack-32bit"),
+            ).pack(side="left", padx=(0, 8))
+            ttk.Button(r_js2, text="Avvia Server JACK", command=self._start_jack_ui).pack(side="left", padx=(0, 6))
+            ttk.Button(r_js2, text="Ferma Server JACK", command=self._stop_jack_ui).pack(side="left", padx=6)
+            ttk.Button(r_js2, text="Ispeziona Porte (jack_lsp -c)", command=self._inspect_jack_live).pack(side="left", padx=6)
+            self.lbl_jack_state = tk.Label(r_js2, text="Stato jackd: verifica...", font=("Arial", 9, "italic"), fg="#444444")
+            self.lbl_jack_state.pack(side="left", padx=12)
+        else:
+            f_pw = ttk.LabelFrame(tab_jack, text="Grafo Nativo PipeWire / Aggro Fortezza (pw-link)")
+            f_pw.pack(fill="x", padx=10, pady=4)
+            r_pw1 = ttk.Frame(f_pw)
+            r_pw1.pack(fill="x", padx=10, pady=6)
+            self.cv_jack_srv = tk.Canvas(r_pw1, width=14, height=14, highlightthickness=0)
+            self.cv_jack_srv.pack(side="left", padx=(0, 6))
+            self.led_jack_srv = self.cv_jack_srv.create_oval(2, 2, 12, 12, fill="#00FF00", outline="#333333")
+            ttk.Button(r_pw1, text="Ispeziona Porte PipeWire (pw-link -iol)", command=self._inspect_jack_live).pack(side="left", padx=(0, 10))
+            self.lbl_jack_state = tk.Label(
+                r_pw1,
+                text="Server PipeWire nativo attivo (usa backend 'PipeWire / PulseAudio Nativo' per cattura senza errori)",
+                font=("Arial", 9, "italic"),
+                fg="#007700",
+            )
+            self.lbl_jack_state.pack(side="left")
 
         f_jr = ttk.LabelFrame(tab_jack, text="Router Audio: Cattura Broadcast 32-bit & Ascolto Locale Simultaneo")
         f_jr.pack(fill="x", padx=10, pady=4)
@@ -952,22 +1003,22 @@ class SonoBeamTkApp:
 
         ttk.Button(f_btns2, text="Salva Preset in presets.d/...", command=self.save_preset).pack(side="left", padx=6)
         ttk.Button(f_btns2, text="Carica Preset da presets.d/...", command=self.load_preset).pack(side="left", padx=6)
-        ttk.Button(f_btns2, text="Verifica Kernel Live (audioctl -a)", command=self._inspect_kernel_live).pack(side="left", padx=6)
+        ttk.Button(f_btns2, text=HAL.diag_button_label, command=self._inspect_kernel_live).pack(side="left", padx=6)
 
         self.lbl_files_info = tk.Label(tab_ctrl, text="", font=("Arial", 9, "italic"), fg="#444444", justify="left")
         self.lbl_files_info.pack(anchor="center", pady=8)
 
         # --- RIQUADRO FISSO CONDIVISO IN STILE AGGRO FORTEZZA ---
-        frame_exp = ttk.LabelFrame(self.root, text="Dettaglio Tecnico & Diagnostica Live (NetBSD / DSP / Codec)")
+        frame_exp = ttk.LabelFrame(self.root, text=f"Dettaglio Tecnico & Diagnostica Live ({HAL.os_name} / DSP / Codec)")
         frame_exp.pack(fill="both", expand=True, padx=10, pady=(0, 6))
 
         self.txt_exp = tk.Text(frame_exp, wrap="word", height=4, bg="#f4f4f4", font=("Arial", 9))
         self.txt_exp.pack(fill="both", expand=True, padx=6, pady=4)
         self.txt_exp.insert(
             "1.0",
-            "Benvenuto in SonoBeam Fortezza — Audio Control Center (NetBSD 11.1).\n"
+            f"Benvenuto in SonoBeam Fortezza — Audio Control Center ({HAL.os_name}).\n"
             "Gerarchia attiva: 1. Opus -> 2. Ogg Vorbis -> 3. AAC -> 4. MP3 -> 5. FLAC -> 6. WAV.\n"
-            "Seleziona un preset TX, un codec o un parametro DSP/Kernel per visualizzare i dettagli tecnici.",
+            "Seleziona un preset TX, un codec o un parametro DSP/Audio per visualizzare i dettagli tecnici.",
         )
         self.txt_exp.config(state="disabled")
 
@@ -1250,6 +1301,8 @@ class SonoBeamTkApp:
             )
 
         is_jack_mode = (self.var_capture_backend.get().lower() == "jack")
+        if hasattr(self, "cv_backend_native"):
+            self.cv_backend_native.itemconfig(self.led_backend_native, fill="#00FF00" if not is_jack_mode else "#555555")
         if hasattr(self, "cv_backend_jack"):
             self.cv_backend_jack.itemconfig(self.led_backend_jack, fill="#00FF00" if is_jack_mode else "#555555")
         if hasattr(self, "cv_jack_src"):
@@ -1939,6 +1992,7 @@ class SonoBeamTkApp:
 
                 if use_jack and (now - last_jack_route >= 2.0):
                     last_jack_route = now
+
                     if "[TEST 440Hz" not in src_tag:
                         voice_alive = is_voice_lock_alive()
                         if not getattr(self, "_voice_was_active", False) and voice_alive:
@@ -1967,13 +2021,7 @@ class SonoBeamTkApp:
 
                 if sender.consume_encoder_restart():
                     if enc_proc is not None:
-                        try:
-                            enc_proc.terminate()
-                            enc_proc.wait(timeout=1.5)
-                        except subprocess.TimeoutExpired:
-                            enc_proc.kill()
-                        except OSError:
-                            pass
+                        stop_encoder_process(enc_proc)
                         enc_proc = None
                         with self.state_lock:
                             self.active_enc_proc = None
@@ -1982,7 +2030,9 @@ class SonoBeamTkApp:
                     _rotate_rec_segment()
 
                 if enc_proc is not None and enc_proc.poll() is not None:
+                    stop_encoder_process(enc_proc)
                     if enc_proc.stderr is not None:
+
                         try:
                             rem_err = os.read(enc_proc.stderr.fileno(), 16384)
                             if rem_err:
@@ -2158,6 +2208,13 @@ class SonoBeamTkApp:
         finally:
 
             if enc_proc:
+                feeder = getattr(enc_proc, "_jack_feeder", None)
+                if feeder is not None:
+                    try:
+                        feeder.close()
+                    except Exception:
+                        pass
+                    setattr(enc_proc, "_jack_feeder", None)
                 try:
                     enc_proc.terminate()
                     tail_data, _ = enc_proc.communicate(timeout=2)
@@ -2170,6 +2227,7 @@ class SonoBeamTkApp:
                     enc_proc.kill()
                 except OSError:
                     pass
+
 
             if rec_fp:
                 try:

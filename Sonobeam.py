@@ -98,9 +98,9 @@ class ProtocolQualityConfig:
 
 @dataclass
 class ServerConfig:
-    name: str = "NetBSD Strawberry Radio"
+    name: str = "SonoBeam Live Radio"
     genre: str = "Live"
-    url: str = "https://netbsd.org"
+    url: str = "https://github.com"
     proto: str = "icecast"  # "icecast" | "shoutcast"
     host: str = "127.0.0.1"
     port: int = 8000
@@ -109,7 +109,6 @@ class ServerConfig:
     password: str = "hackme"
     public: bool = False
     quality: ProtocolQualityConfig = field(default_factory=ProtocolQualityConfig)
-
 
 @dataclass
 class BroadcastConfig:
@@ -176,7 +175,7 @@ class BroadcastConfig:
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
     auto_dbus: bool = True
     record_local: bool = False
-    record_path: str = "broadcast_netbsd.opus"
+    record_path: str = "broadcast_live.opus"
     song_title: str = "Artista - Titolo Brano"
 
 @dataclass
@@ -587,6 +586,11 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=jack_port_sort_key)
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
     mon_inputs = sorted([p for p in input_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
+    if not mon_inputs and mon_prefix == "system:playback":
+        mon_inputs = sorted(
+            [p for p in input_ports if p.startswith("alsa_output.") and ":playback_" in p],
+            key=jack_port_sort_key,
+        )
 
     # Se il Bus Voce è attivo, delega il cablaggio al modulo dedicato
     # ed invalida lo snapshot per il futuro ripristino diretto.
@@ -618,6 +622,12 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     mon_links = 0
 
     if cfg.jack_auto_connect_source and matched_sources and cap_inputs:
+        allowed_src_set = set(matched_sources)
+        for out_p in output_ports:
+            if out_p not in allowed_src_set:
+                for dst in cap_inputs:
+                    if (out_p, dst) in existing_links:
+                        HAL.disconnect_jack_ports(out_p, dst)
         for idx, dst in enumerate(cap_inputs):
             src = matched_sources[idx % len(matched_sources)]
             if (src, dst) in existing_links:
@@ -708,15 +718,29 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         "-nostats",
         "-loglevel",
         "info",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
     ]
 
     src_tag = ""
+    use_native_jack_feeder = False
     if use_jack:
         if is_jack_running():
             client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
-            cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
-            src_tag = " [JACK 32-bit]"
+            from sonobeam_jack import is_native_libjack_available
+            if HAL.uses_system_jack_daemon() and is_native_libjack_available():
+                cmd += ["-f", "f32le", "-ar", str(in_rate), "-ac", str(in_ch), "-i", "pipe:0"]
+                use_native_jack_feeder = True
 
+            else:
+                cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
+            src_tag = " [JACK 32-bit]"
         else:
             cl_layout = "mono" if in_ch == 1 else "stereo"
             cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
@@ -786,9 +810,9 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     else:
         cmd += [
             "-filter_complex",
-            "[0:a]ebur128=peak=true,anullsink",
+            "[0:a]asplit=2[enc][eb];[eb]ebur128=peak=true,anullsink",
             "-map",
-            "0:a",
+            "[enc]",
             "-ar",
             str(out_rate),
             "-ac",
@@ -883,19 +907,30 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     else:
         cmd += ["-c:a", "aac", "-b:a", f"{cfg.bitrate_kbps}k", "-f", "adts"]
 
-    cmd.append("pipe:1")
-    if use_jack:
+    if codec in ("opus", "vorbis"):
+        cmd += ["-page_duration", "20000"]
+    cmd += ["-flush_packets", "1", "pipe:1"]
+
+    if use_jack and not use_native_jack_feeder:
         cmd = HAL.wrap_jack_cmd(cmd)
 
     try:
         proc = subprocess.Popen(
             cmd,
-
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if use_native_jack_feeder else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
         )
+        if use_native_jack_feeder:
+            from sonobeam_jack import JackCaptureFeeder
+            client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
+            try:
+                feeder = JackCaptureFeeder(client_name, in_ch, proc.stdin)
+                setattr(proc, "_jack_feeder", feeder)
+            except Exception:
+                proc.terminate()
+                return None, src_tag
         if proc.stdout is not None:
             os.set_blocking(proc.stdout.fileno(), False)
         if proc.stderr is not None:
@@ -903,6 +938,27 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         return proc, src_tag
     except OSError:
         return None, src_tag
+
+
+def stop_encoder_process(proc: Optional[subprocess.Popen], timeout: float = 1.5) -> None:
+    """Chiude prima l'eventuale JackCaptureFeeder nativo e poi arresta il processo ffmpeg."""
+    if proc is None:
+        return
+    feeder = getattr(proc, "_jack_feeder", None)
+    if feeder is not None:
+        try:
+            feeder.close()
+        except Exception:
+            pass
+        setattr(proc, "_jack_feeder", None)
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        except OSError:
+            pass
 
 class BroadcastSender:
     """

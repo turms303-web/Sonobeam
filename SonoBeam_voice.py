@@ -209,7 +209,6 @@ def route_voice_bus_in_series(
     cap_inputs = sorted([p for p in in_ports if p.startswith(cap_prefix)], key=jack_port_sort_key)
     mon_inputs = sorted([p for p in in_ports if p.startswith(mon_prefix)], key=jack_port_sort_key)
 
-
     in_links = 0
     out_links = 0
 
@@ -301,6 +300,7 @@ def route_voice_bus_in_series(
             eq_m_out = sorted([p for p in out_ports if p.startswith(f"SonoBeam_EQ_{mic_tag}_Out:")], key=jack_port_sort_key)
             vmix_m_in = sorted([p for p in in_ports if p.startswith(f"{bus_base}_{mic_tag}_In:")], key=jack_port_sort_key)
             if eq_m_out and vmix_m_in:
+
                 for idx, dst in enumerate(vmix_m_in):
                     src = eq_m_out[idx % len(eq_m_out)]
                     if (src, dst) not in links:
@@ -403,19 +403,30 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
     bus_out_name = f"{bus_base}_Out"
     bus_mon_name = f"{bus_base}_Mon"
 
+    from sonobeam_jack import JackDuplexBridge, is_native_libjack_available
+    use_native_bridge = HAL.uses_system_jack_daemon() and is_native_libjack_available()
+
     cmd: List[str] = [
         ffmpeg_bin,
         "-hide_banner",
         "-nostats",
         "-loglevel",
         "info",
-        "-f",
-        "jack",
-        "-ac",
-        "2",
-        "-i",
-        bus_in_name,
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
     ]
+
+    in_groups: List[Tuple[str, int]] = [(f"{bus_base}_In", 2)]
+    if use_native_bridge:
+        cmd += ["-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"]
+    else:
+        cmd += ["-f", "jack", "-ac", "2", "-i", bus_in_name]
 
     eq_mics_live = _detect_active_eq_mics()
     active_mics: List[Tuple[int, str, float, bool]] = []
@@ -429,16 +440,14 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
             continue
         if m_id in eq_mics_live:
             in_idx = 1 + len(active_mics)
-            cmd += [
-                "-f",
-                "jack",
-                "-ac",
-                "2",
-                "-i",
-                f"{bus_base}_Mic{m_id}_In",
-            ]
+            if use_native_bridge:
+                in_groups.append((f"{bus_base}_Mic{m_id}_In", 2))
+                cmd += ["-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"]
+            else:
+                cmd += ["-f", "jack", "-ac", "2", "-i", f"{bus_base}_Mic{m_id}_In"]
             active_mics.append((in_idx, f"Mic{m_id}(EQ)", m_gain, True))
             continue
+
         if not m_dev:
             continue
         safe_ch = max(1, min(2, m_ch))
@@ -527,33 +536,48 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
     else:
         final_pad = "[out_bus]"
 
-    cmd += [
-        "-filter_complex",
-        ";".join(fc),
-        "-map",
-        final_pad,
-        "-f",
-        "jack",
-        bus_out_name,
-        "-map",
-        "[mon_bus]",
-        "-f",
-        "jack",
-        bus_mon_name,
-    ]
+    if use_native_bridge:
+        fc.append(f"{final_pad}[mon_bus]amerge=inputs=2[bridge_out]")
+        cmd += ["-filter_complex", ";".join(fc), "-map", "[bridge_out]", "-f", "f32le", "-ar", str(rate), "-ac", str(target_ch + 2), "-flush_packets", "1", "pipe:1"]
+
+    else:
+        cmd += [
+            "-filter_complex",
+            ";".join(fc),
+            "-map",
+            final_pad,
+            "-f",
+            "jack",
+            bus_out_name,
+            "-map",
+            "[mon_bus]",
+            "-f",
+            "jack",
+            bus_mon_name,
+        ]
 
     try:
         proc = subprocess.Popen(
-            HAL.wrap_jack_cmd(cmd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            cmd if use_native_bridge else HAL.wrap_jack_cmd(cmd),
+            stdin=subprocess.PIPE if use_native_bridge else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if use_native_bridge else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
         )
+        if use_native_bridge:
+            out_groups = [(f"{bus_base}_Out", target_ch), (f"{bus_base}_Mon", 2)]
+            try:
+                bridge = JackDuplexBridge(bus_base, in_groups, out_groups, proc)
+                setattr(proc, "_jack_bridge", bridge)
+            except Exception as b_exc:
+                proc.terminate()
+                return None, f"Errore bridge JACK {bus_base}: {b_exc}"
         m_desc = "+".join(m[1] for m in active_mics) if active_mics else "Bypass (nessun mic attivo)"
         return proc, f"Bus Voce attivo: {m_desc}" + (" [DUCKING ON]" if (active_mics and cfg.duck_enable) else "")
     except OSError as exc:
         return None, f"Errore avvio ffmpeg VoiceBus: {exc}"
+
+
 def _safe_int(val, default: int, lo: int, hi: int) -> int:
     try:
         n = int(str(val).strip())
@@ -573,7 +597,7 @@ def _safe_float(val, default: float, lo: float, hi: float) -> float:
 class SonoBeamVoiceApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("SonoBeam Voice — Regia Microfoni & Auto-Ducking (NetBSD 11.1)")
+        self.root.title(f"SonoBeam Voice — Regia Microfoni & Auto-Ducking ({HAL.os_name})")
         self.root.geometry("760x490")
         self.root.resizable(False, False)
 
@@ -967,6 +991,10 @@ class SonoBeamVoiceApp:
                     self.restart_requested = False
 
                 if need_restart and proc is not None:
+                    bridge = getattr(proc, "_jack_bridge", None)
+                    if bridge is not None:
+                        bridge.close()
+                        setattr(proc, "_jack_bridge", None)
                     try:
                         proc.terminate()
                         proc.wait(timeout=1.5)
@@ -979,6 +1007,7 @@ class SonoBeamVoiceApp:
                     except OSError:
                         pass
                     proc = None
+
                     stderr_buf = ""
                     last_ffmpeg_err = ""
                     backoff_sec = 0.25
@@ -1103,8 +1132,11 @@ class SonoBeamVoiceApp:
                     route_voice_bus_in_series(cfg, active=True)
 
         finally:
-
             if proc is not None:
+                bridge = getattr(proc, "_jack_bridge", None)
+                if bridge is not None:
+                    bridge.close()
+                    setattr(proc, "_jack_bridge", None)
                 try:
                     proc.terminate()
                     proc.wait(timeout=1.5)
@@ -1116,6 +1148,7 @@ class SonoBeamVoiceApp:
                         pass
                 except OSError:
                     pass
+
             cfg_end = self._collect_cfg()
             route_voice_bus_in_series(
                 cfg_end,

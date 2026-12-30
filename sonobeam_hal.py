@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 class BaseAudioHAL:
@@ -21,6 +21,8 @@ class BaseAudioHAL:
     default_loopback: str = "/dev/pad0"
     supports_kernel_config: bool = False
     supports_pad_loopback: bool = False
+    supports_pipewire_aggro: bool = False
+    diag_button_label: str = "Verifica Dispositivo Audio"
     jack_drivers: List[str] = ["dummy"]
 
     def detect_capture_devices(self) -> List[Tuple[str, str]]:
@@ -90,7 +92,6 @@ class BaseAudioHAL:
             return False
 
     def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
-
         raise NotImplementedError
 
     def build_jackd_args(
@@ -341,12 +342,15 @@ class OpenBSDHAL(BaseAudioHAL):
 
 class LinuxHAL(BaseAudioHAL):
     os_name = "Kubuntu / Linux"
-    backend_label = "Linux ALSA / PipeWire [16-bit]"
+    backend_label = "Linux ALSA [16-bit s16le]"
     default_device = "default"
     default_mic1 = "hw:1,0"
     default_mic2 = "hw:2,0"
     default_loopback = "hw:Loopback,1,0"
+    supports_pipewire_aggro = True
+    diag_button_label = "Verifica Grafo Live (pw-top)"
     jack_drivers = ["pipewire", "alsa", "dummy"]
+
 
     def _pw_jack_bin(self) -> str:
         return shutil.which("pw-jack") or ""
@@ -366,30 +370,24 @@ class LinuxHAL(BaseAudioHAL):
     def preferred_jack_source_client(self, clients: List[str]) -> str:
         if not clients:
             return ""
-        # Priorità ad AGGRO.VirtualSink (Aggro Fortezza), poi Strawberry
         aggro = next((c for c in clients if "aggro.virtualsink" in c.lower()), "")
         if aggro:
             return aggro
         return next((c for c in clients if "strawberry" in c.lower()), clients[0])
 
     def jack_backend_status(self) -> Optional[str]:
-        if shutil.which("jack_lsp"):
-            return None
         pw_link = self._pw_link_bin()
-        if not pw_link:
-            return "pw-link / jack_lsp non trovati."
-        try:
-            res = subprocess.run([pw_link, "-iol"], capture_output=True, text=True, timeout=2.0, check=False)
-            if res.returncode != 0:
-                return f"PipeWire non raggiungibile: {res.stderr.strip()}"
-            lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip()]
-            return "\n".join(lines[:36]) if lines else "PipeWire attivo (nessuna porta registrata)."
-        except (OSError, subprocess.SubprocessError) as exc:
-            return f"Errore pw-link: {exc}"
+        if pw_link:
+            try:
+                res = subprocess.run([pw_link, "-iol"], capture_output=True, text=True, timeout=2.0, check=False)
+                if res.returncode == 0:
+                    lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip() and "midi" not in ln.lower()]
+                    return "\n".join(lines[:36]) if lines else "PipeWire attivo (nessuna porta audio registrata)."
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return None
 
     def read_native_jack_graph(self):
-        if shutil.which("jack_lsp"):
-            return None
         pw_link = self._pw_link_bin()
         if not pw_link:
             return None
@@ -402,8 +400,8 @@ class LinuxHAL(BaseAudioHAL):
         except (OSError, subprocess.SubprocessError):
             return None
 
-        out_ports = [ln.strip() for ln in res_o.stdout.splitlines() if ln.strip()]
-        in_ports = [ln.strip() for ln in res_i.stdout.splitlines() if ln.strip()]
+        out_ports = [ln.strip() for ln in res_o.stdout.splitlines() if ln.strip() and "midi" not in ln.lower()]
+        in_ports = [ln.strip() for ln in res_i.stdout.splitlines() if ln.strip() and "midi" not in ln.lower()]
         links = set()
         cur_src = None
         for raw in res_l.stdout.splitlines():
@@ -416,12 +414,10 @@ class LinuxHAL(BaseAudioHAL):
                     if dst:
                         links.add((cur_src, dst))
                         links.add((dst, cur_src))
-        raw_sig = res_o.stdout + "\n" + res_i.stdout + "\n" + res_l.stdout
+        raw_sig = "\n".join(out_ports) + "\n" + "\n".join(in_ports) + "\n" + res_l.stdout
         return raw_sig, out_ports, in_ports, links
 
     def get_native_jack_sample_rate(self):
-        if shutil.which("jack_samplerate"):
-            return None
         pw_meta = shutil.which("pw-metadata")
         if not pw_meta:
             return None
@@ -439,55 +435,73 @@ class LinuxHAL(BaseAudioHAL):
         return None
 
     def connect_jack_ports(self, src: str, dst: str) -> bool:
-        if shutil.which("jack_connect"):
-            return super().connect_jack_ports(src, dst)
         pw_link = self._pw_link_bin()
-        if not pw_link:
-            return False
-        try:
-            res = subprocess.run([pw_link, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        if pw_link:
+            try:
+                res = subprocess.run([pw_link, src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                return res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+        return super().connect_jack_ports(src, dst)
 
     def disconnect_jack_ports(self, src: str, dst: str) -> bool:
-        if shutil.which("jack_disconnect"):
-            return super().disconnect_jack_ports(src, dst)
         pw_link = self._pw_link_bin()
-        if not pw_link:
-            return False
-        try:
-            res = subprocess.run([pw_link, "-d", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        if pw_link:
+            try:
+                res = subprocess.run([pw_link, "-d", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                return res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+        return super().disconnect_jack_ports(src, dst)
 
     def detect_capture_devices(self) -> List[Tuple[str, str]]:
         found: List[Tuple[str, str]] = []
-        arecord_bin = shutil.which("arecord")
-        if arecord_bin:
+        pactl_bin = shutil.which("pactl")
+        if pactl_bin:
             try:
-                res = subprocess.run([arecord_bin, "-l"], capture_output=True, text=True, timeout=2.0, check=False)
+                res = subprocess.run([pactl_bin, "list", "short", "sources"], capture_output=True, text=True, timeout=2.0, check=False)
                 for line in res.stdout.splitlines():
-                    m = re.match(r"^card\s+(\d+):\s*[^\[]+\[([^\]]+)\],\s*device\s+(\d+):\s*[^\[]+\[([^\]]+)\]", line)
-                    if m:
-                        card_id, card_name, dev_id, dev_name = m.groups()
-                        if "hdmi" in card_name.lower() or "hdmi" in dev_name.lower():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        src_name = parts[1].strip()
+                        if src_name.endswith(".monitor") or "hdmi" in src_name.lower():
                             continue
-                        found.append((f"hw:{card_id},{dev_id}", f"{card_name} — {dev_name}"))
+                        found.append((src_name, f"PipeWire/Pulse Input: {src_name}"))
             except (OSError, subprocess.SubprocessError):
                 pass
         return found
 
-    def read_device_status(self, dev: str) -> str:
-        arecord_bin = shutil.which("arecord")
-        if not arecord_bin:
-            return f"Dispositivo Linux ALSA: {dev}"
+    def is_device_available(self, dev: str) -> bool:
+        clean_dev = (dev or "").strip()
+        if not clean_dev:
+            return False
+        if clean_dev.startswith(("hw:", "plughw:")):
+            return True
+        pactl_bin = shutil.which("pactl")
+        if not pactl_bin:
+            return True
         try:
-            res = subprocess.run([arecord_bin, "-l"], capture_output=True, text=True, timeout=2.0, check=False)
-            return res.stdout.strip() or f"Nessuna scheda ALSA rilevata ({dev})."
-        except (OSError, subprocess.SubprocessError) as exc:
-            return f"Errore arecord ({dev}): {exc}"
+            res = subprocess.run([pactl_bin, "list", "short", "sources"], capture_output=True, text=True, timeout=1.5, check=False)
+            if res.returncode != 0:
+                return False
+            if clean_dev == "default":
+                return True
+            sources = [ln.split("\t")[1].strip() for ln in res.stdout.splitlines() if "\t" in ln]
+            return clean_dev in sources
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def read_device_status(self, dev: str) -> str:
+        pw_top = shutil.which("pw-top")
+        if pw_top:
+            try:
+                res = subprocess.run([pw_top, "-b", "-n", "2"], capture_output=True, text=True, timeout=4.0, check=False)
+                lines = [r for r in res.stdout.splitlines() if r.strip()]
+                if lines:
+                    return "\n".join(lines[-25:])
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return f"Dispositivo Linux PipeWire: {dev}"
 
     def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
         clean_dev = (dev or self.default_device).strip()
@@ -502,7 +516,7 @@ class LinuxHAL(BaseAudioHAL):
         self, driver: str, sample_rate: int, period: int, nperiods: int, device: str
     ) -> List[str]:
         dev = (device or self.default_device).strip()
-        if dev == "/dev/audio":
+        if dev in ("/dev/audio", "AGGRO.VirtualSink.monitor"):
             dev = "hw:0"
         return ["-d", "alsa", "-d", dev, "-r", str(sample_rate), "-p", str(period), "-n", str(nperiods)]
 

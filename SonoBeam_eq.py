@@ -449,35 +449,54 @@ def build_eq_bus_pipeline(
         "-nostats",
         "-loglevel",
         "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
     ]
+
+
+    from sonobeam_jack import JackDuplexBridge, is_native_libjack_available
+    use_native_bridge = HAL.uses_system_jack_daemon() and is_native_libjack_available()
 
     if uses_usb and usb_mic is not None:
         usb_dev, usb_ch = usb_mic
         cmd += HAL.build_ffmpeg_input_args(usb_dev, rate, usb_ch, queue_size=512)
         src_desc = f"USB {usb_dev}"
+    elif use_native_bridge:
+        cmd += ["-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"]
+        src_desc = "JACK 32-bit"
     else:
-
         cmd += ["-f", "jack", "-ac", "2", "-i", in_name]
         src_desc = "JACK"
 
-    cmd += [
-        "-filter_complex",
-        ";".join(fc),
-        "-map",
-        "[out_bus]",
-        "-f",
-        "jack",
-        out_name,
-    ]
+    cmd += ["-filter_complex", ";".join(fc), "-map", "[out_bus]"]
+    if use_native_bridge:
+        cmd += ["-f", "f32le", "-ar", str(rate), "-ac", "2", "-flush_packets", "1", "pipe:1"]
+    else:
+        cmd += ["-f", "jack", out_name]
 
     try:
         proc = subprocess.Popen(
-            HAL.wrap_jack_cmd(cmd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            cmd if use_native_bridge else HAL.wrap_jack_cmd(cmd),
+            stdin=subprocess.PIPE if (use_native_bridge and not uses_usb) else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if use_native_bridge else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
         )
+        if use_native_bridge:
+            in_grps = [] if uses_usb else [(f"{bus_base_name}_In", 2)]
+            out_grps = [(f"{bus_base_name}_Out", 2)]
+            try:
+                bridge = JackDuplexBridge(bus_base_name, in_grps, out_grps, proc)
+                setattr(proc, "_jack_bridge", bridge)
+            except Exception as b_exc:
+                proc.terminate()
+                return None, f"Errore bridge JACK {bus_base_name}: {b_exc}", uses_usb
         if proc.stderr is not None:
             os.set_blocking(proc.stderr.fileno(), False)
         return proc, f"{bus_base_name} attivo [{src_desc}] ({bank.process_mode.upper()}, 64-bit DSP)", uses_usb
@@ -631,8 +650,7 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
     _, out_ports, in_ports, links = graph
     role = normalize_eq_role(cfg.role)
     bus_base = cfg.bus_name.strip() or default_bus_name_for_role(role)
-    eq_in = sorted([p for p in in_ports if p.startswith(f"{bus_base}_In:")], key=jack_port_sort_key)
-    eq_out = sorted([p for p in out_ports if p.startswith(f"{bus_base}_Out:")], key=jack_port_sort_key)
+    eq_in, eq_out = list_own_jack_ports(bus_base)
 
     music_pat, cap_name, mon_name, local_mon, voice_bus = _read_runtime_routing_prefs()
     cap_in = sorted([p for p in in_ports if p.startswith(f"{cap_name}:")], key=jack_port_sort_key)
@@ -671,6 +689,7 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
             mic_tag = "Mic1" if role == "mic1" else "Mic2"
             vmix_mic_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_{mic_tag}_In:")], key=jack_port_sort_key)
             downstream_in = vmix_mic_in
+
         else:
             downstream_in = cap_in
         downstream_mon = []
@@ -833,8 +852,9 @@ class SonoBeamEQApp:
         self.peer_procs: Dict[str, subprocess.Popen] = {}
 
         self.root.title(
-            f"SonoBeam EQ [{self.role_label}] — Parametrico 32 Bande Standalone ({self.cfg.bus_name})"
+            f"SonoBeam EQ [{self.role_label}] — Parametrico 32 Bande ({HAL.os_name} | {self.cfg.bus_name})"
         )
+
         self.root.geometry("1230x625")
         self.root.resizable(False, False)
 
@@ -1453,14 +1473,20 @@ class SonoBeamEQApp:
             self.btn_master.configure(text="ATTIVA BUS EQ", bg="#007700")
 
     def _stop_proc(self, proc: Optional[subprocess.Popen]):
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            except OSError:
-                pass
+        if proc is not None:
+            bridge = getattr(proc, "_jack_bridge", None)
+            if bridge is not None:
+                bridge.close()
+                setattr(proc, "_jack_bridge", None)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                except OSError:
+                    pass
+
 
     def _eq_loop(self, stop_ev: threading.Event):
         proc: Optional[subprocess.Popen] = None

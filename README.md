@@ -5,8 +5,8 @@
 
 ![Release](https://shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen) ![License](https://shields.io/badge/license-BSD--2--Clause-blue) ![OS](https://shields.io/badge/OS-NetBSD%2011.1-orange) ![FreeBSD](https://shields.io/badge/OS-FreeBSD-AB2B28?logo=freebsd&logoColor=white) ![OpenBSD](https://shields.io/badge/OS-OpenBSD-F2CA30?logo=openbsd&logoColor=black) ![Kubuntu](https://shields.io/badge/OS-Kubuntu-0079C1?logo=kubuntu&logoColor=white) ![Python](https://shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white) ![Audio](https://shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2) ![Loudness](https://shields.io/badge/metering-EBU%20R128-success)
 
-**SonoBeam** (v1.2.0) è uno studio di trasmissione radiofonica e centro di controllo audio multi-piattaforma per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`), un equalizzatore parametrico standalone a 32 bande (`SonoBeam_eq.py`), un modulo condiviso per configurazioni sicure e routing JACK (`sonobeam_common.py`) e un livello di astrazione hardware/OS (`sonobeam_hal.py`):
-* **Pipeline di cattura, metering e codifica**: un singolo processo `ffmpeg` (`ffmpeg6` / `ffmpeg`) acquisisce direttamente dalla sorgente audio, invia il flusso nativo `0:a` all'encoder di rete (senza `asplit` in modalità bypass) e alimenta in parallelo il misuratore **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e `True Peak`) su `stderr`.
+**SonoBeam** (v1.2.0) è uno studio di trasmissione radiofonica e centro di controllo audio multi-piattaforma per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**. Unisce un motore encoder a riga di comando (`Sonobeam.py`), un'interfaccia grafica principale a schede in stile *Aggro Fortezza* (`SonoBeam_gui.py`), un pannello autonomo per la regia vocale a 2 microfoni con auto-ducking (`SonoBeam_voice.py`), un equalizzatore parametrico standalone a 32 bande (`SonoBeam_eq.py`), un client nativo `libjack` a 32-bit float con callback C lock-free (`sonobeam_jack.py`), un modulo condiviso per configurazioni sicure e routing JACK (`sonobeam_common.py`) e un livello di astrazione hardware/OS (`sonobeam_hal.py`):
+* **Pipeline di cattura, metering e codifica a bassa latenza**: un singolo processo `ffmpeg` (`ffmpeg6` / `ffmpeg`) acquisisce direttamente dalla sorgente audio (`-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0` e `-flush_packets 1`), invia il flusso nativo all'encoder di rete in modalità bit-transparent e alimenta in parallelo il misuratore **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e `True Peak`) su `stderr`.
 * **Catena Studio 32-bit Float (`f32le`) via JACK Audio Server** con **ascolto locale simultaneo** (casse/cuffie + streaming) senza alcun troncamento a 16 bit.
 * **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: elaborazione DSP interna a **64-bit float (`dblp`)** con grafico logaritmico in tempo reale, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** (con solo Mid/Side) e **3 sessioni separate e auto-collegate** per **Musica**, **Mic 1** e **Mic 2**.
 * **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: modulo separato "clicca e vai" per dirette e podcast con **2 microfoni USB indipendenti** (Conduttore + Ospite), compensazione anti-drift asincrona (`aresample=async=1`), uscita monitor dedicata senza ritorno voce (`SonoBeam_VoiceBus_Mon` / `No Voce Mon`) e attenuazione automatica della musica (`sidechaincompress` pilotato da filtro passa-alto `highpass=f=85:poles=2` anti-pop sul solo ramo sidechain) che si inserisce in serie via JACK senza interrompere lo stream.
@@ -17,7 +17,8 @@
 
 ## Architettura dei File
 
-* **`sonobeam_hal.py`**: *Hardware & OS Abstraction Layer* che rileva automaticamente il sistema operativo (`sys.platform`) e astrae configurazione dispositivi, rilevamento microfoni USB, argomenti demuxer di `ffmpeg`, driver `jackd` e wrapper `pw-jack` per **NetBSD**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
+* **`sonobeam_jack.py`**: ponte nativo `libjack` a **32-bit float (`f32le`)** con callback real-time in **C puro lock-free** (`libsonobeam_jack_*.so`, compilato automaticamente al primo avvio in `~/.config/sonobeam/`). Permette a `Sonobeam.py`, `SonoBeam_eq.py` e `SonoBeam_voice.py` di registrare porte audio JACK/PipeWire native senza toccare il GIL di Python e aggirando i limiti del demuxer `-f jack` di `ffmpeg` su PipeWire.
+* **`sonobeam_hal.py`**: *Hardware & OS Abstraction Layer* che rileva automaticamente il sistema operativo (`sys.platform`) e astrae configurazione dispositivi, rilevamento microfoni USB, argomenti demuxer di `ffmpeg`, driver `jackd` e bridge PipeWire per **NetBSD**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
 * **`sonobeam_common.py`**: modulo condiviso per percorsi di configurazione (`0700`), lock inter-processo (`fcntl.flock`), scrittura atomica con permessi stretti `0600`, detection con cache di `ffmpeg` e lettura unificata del grafo `jack_lsp -c -p`.
 * **`Sonobeam.py`**: motore core, gestione connessione Icecast/Shoutcast con riconnessione automatica (inclusa rigenerazione pulita dell'header per flussi Ogg/FLAC/WAV) e buffer limitato, pipeline diretta `ffmpeg`/SoXR (`build_ffmpeg_pipeline`) con parser `ebur128` e codifica **FLAC 24-bit** reale su JACK, gestione server `jackd`, routing stereo JACK deterministico (compatibile con `SonoBeam_VoiceBus` e `SonoBeam_EQ_Music`), polling D-Bus asincrono non bloccante e client CLI con backoff anti-loop e diagnostica errori.
 * **`SonoBeam_gui.py`**: interfaccia grafica Tkinter/ttk compatta (`1180x650`) organizzata in **7 schede** con misuratore EBU R128 (Momentary LUFS, Integrated LUFS, True Peak), LED di stato e attivazione per codec/opzioni/preset TX, avvio diretto del pannello regia vocale (`Apri Regia Voce / Mic`) e dell'equalizzatore (`Apri Equalizzatore / DSP`), oltre al riquadro condiviso di diagnostica live.
@@ -46,11 +47,11 @@
 pkgin install ffmpeg6 jack gst-plugins1-jack dbus py311-Tk
 ```
 
-### 2. Kubuntu / Linux (`PipeWire` nativo `pw-link` / `pw-jack`)
-Su **Kubuntu** (22.10 / 24.04 / 26.04 LTS), PipeWire e `pw-jack` sono già integrati nel sistema. SonoBeam utilizza direttamente i comandi nativi di PipeWire (**`pw-link`** e **`pw-metadata`**) per ispezionare il grafo, leggere il sample rate attivo e collegare automaticamente le porte audio, **senza richiedere `jackd` né `jack-tools`**:
+### 2. Kubuntu / Linux (`PipeWire` nativo `pw-link` / `libjack` 32-bit Float)
+Su **Kubuntu** (22.10 / 24.04 / 26.04 LTS), PipeWire e la libreria client `libjack.so.0` (`pipewire-jack`) sono già integrati nel sistema. SonoBeam utilizza direttamente **`pw-link`**, **`pw-metadata`** e il ponte C nativo lock-free (`sonobeam_jack.py`, compilato al primo avvio con `gcc`) per lavorare a **32-bit float (`F32P`)** senza richiedere `pw-jack`, `jackd` né `jack-tools`:
 ```sh
 sudo apt update
-sudo apt install ffmpeg python3-tk dbus-x11 alsa-utils
+sudo apt install ffmpeg gcc python3-tk dbus-x11 alsa-utils
 ```
 
 ### 3. FreeBSD (`OSS /dev/dsp` / `jackd -d oss`)
@@ -67,8 +68,7 @@ pkg_add ffmpeg jack gstreamer1-plugins-jack python3-tkinter dbus
 Quando utilizzi **SonoBeam** su Kubuntu insieme ad **[Aggro Fortezza](https://github.com/turms303-web/AGGRO-Hi-Fi)** (pannello di controllo SPA per PipeWire e WirePlumber):
 1. **Controllo SPA & Master Clock in Aggro Fortezza:** imposti la frequenza master (`44100` o `48000 Hz`), il filtro FIR SPA (`resample.quality`, `window`, `kaiser`) e attivi **`⚓ AGGRO: Virtual Sink`** (`AGGRO.VirtualSink`).
 2. **Sorgente in Strawberry:** imposti l'uscita audio di Strawberry su **`⚓ AGGRO: Virtual Sink`**.
-3. **Aggancio automatico in SonoBeam:** selezionando **`JACK Audio Server [32-bit Float f32le]`** nella scheda *JACK & Ascolto Locale* di SonoBeam, l'HAL rileva automaticamente `AGGRO.VirtualSink` come sorgente prioritaria e la collega via `pw-link` a `SonoBeam_Capture` (oppure in serie attraverso `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music`), senza bisogno di avviare alcun server JACK manuale.
-
+3. **Aggancio automatico in SonoBeam:** su Kubuntu è attivo di default il backend **`PipeWire / JACK Nativo [32-bit Float f32le — Aggro VirtualSink]`** nella scheda *JACK & Ascolto Locale*. Avviando normalmente `python3 SonoBeam_gui.py`, l'HAL rileva automaticamente `AGGRO.VirtualSink` come sorgente prioritaria a 32-bit float (`F32P`), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
 
 ---
 
