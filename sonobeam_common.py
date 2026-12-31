@@ -329,18 +329,25 @@ def resolve_music_source_ports(
 ) -> Tuple[List[str], List[str]]:
     """
     Risolve in modo deterministico le porte sorgente musica su qualsiasi piattaforma:
-    1) Se è attivo il patchbay SonoBeam_Hub (BSD/Linux), usa in via esclusiva SonoBeam_Hub:mix_out_1/2.
+    1) Se è attivo il patchbay SonoBeam_Hub (BSD/Linux), usa in via esclusiva SonoBeam_Hub:broadcast_out_1/2.
     2) Altrimenti cerca esclusivamente il pattern configurato, senza mai fare fallback ciechi su porte sconosciute.
     """
-    hub_mix = sorted(
-        [p for p in out_ports if p.startswith("SonoBeam_Hub:mix_out_")],
+    hub_brd = sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Hub:broadcast_out_")],
         key=jack_port_sort_key,
     )
-    if hub_mix:
-        return hub_mix, hub_mix
+    if hub_brd:
+        return hub_brd, hub_brd
 
     return resolve_raw_player_ports(out_ports, source_pattern, excluded_prefixes)
 
+
+def resolve_hub_monitor_ports(out_ports: List[str]) -> List[str]:
+    """Restituisce le porte di monitoraggio dedicato dell'Hub C (SonoBeam_Hub:monitor_out_1/2)."""
+    return sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Hub:monitor_out_")],
+        key=jack_port_sort_key,
+    )
 
 def resolve_hardware_playback_ports(
     in_ports: List[str],

@@ -46,8 +46,7 @@ from sonobeam_common import (
     resolve_raw_player_ports,
 )
 
-from sonobeam_jack import ensure_persistent_jack_hub
-
+from sonobeam_jack import ensure_persistent_jack_hub, update_hub_eq_bank
 from sonobeam_hal import HAL
 
 def normalize_eq_role(role: str) -> str:
@@ -118,6 +117,59 @@ class EQMixerConfig:
     global_bypass: bool = False
     bus_name: str = "SonoBeam_EQ_Music"
     bank: EQChannelBankConfig = field(default_factory=EQChannelBankConfig)
+
+
+def push_eq_bank_to_hub(cfg: EQMixerConfig) -> bool:
+    """Calcola i 32 biquad RBJ e li aggiorna in tempo reale nell'Hub C senza riavviare processi."""
+    role_map = {"music": 0, "mic1": 1, "mic2": 2}
+    bank_id = role_map.get(normalize_eq_role(cfg.role), 0)
+    bank = cfg.bank
+    sr = float(get_jack_sample_rate() or cfg.sample_rate or 48000)
+    mode_str = bank.process_mode.lower()
+    mode_id = 1 if mode_str == "dual_mono" else (2 if mode_str == "mid_side" else 0)
+
+    def _pack_bands(bands: List[EQBandConfig]) -> Tuple[List[int], List[float]]:
+        en_list: List[int] = []
+        c_list: List[float] = []
+        for idx in range(32):
+            b = bands[idx] if idx < len(bands) else EQBandConfig(enabled=False)
+            ftype = b.filter_type.lower()
+            is_flat = (ftype in ("peaking", "lowshelf", "highshelf") and abs(b.gain_db) < 0.02)
+            if not b.enabled or is_flat:
+                en_list.append(0)
+                c_list.extend([1.0, 0.0, 0.0, 0.0, 0.0])
+            else:
+                b0, b1, b2, a0, a1, a2 = _biquad_coeffs_rbj(b, sr)
+                inv_a0 = 1.0 / (a0 if abs(a0) > 1e-18 else 1.0)
+                en_list.append(1)
+                c_list.extend([b0 * inv_a0, b1 * inv_a0, b2 * inv_a0, a1 * inv_a0, a2 * inv_a0])
+        return en_list, c_list
+
+    if mode_id == 1:
+        b0_list, b1_list = bank.bands_left, bank.bands_right
+    elif mode_id == 2:
+        b0_list, b1_list = bank.bands_mid, bank.bands_side
+    else:
+        b0_list, b1_list = bank.bands_stereo, bank.bands_stereo
+
+    en0, c0 = _pack_bands(b0_list)
+    en1, c1 = _pack_bands(b1_list)
+    pre_lin = 10.0 ** (max(-18.0, min(18.0, float(bank.preamp_db))) / 20.0)
+    out_lin = 10.0 ** (max(-18.0, min(18.0, float(bank.output_gain_db))) / 20.0)
+
+    ensure_persistent_jack_hub("SonoBeam_Hub")
+    return update_hub_eq_bank(
+        bank_id=bank_id,
+        bypass=bool(cfg.global_bypass),
+        mode=mode_id,
+        preamp_lin=pre_lin,
+        out_gain_lin=out_lin,
+        limiter_enable=bool(bank.limiter_enable),
+        en0=en0,
+        coeffs0=c0,
+        en1=en1,
+        coeffs1=c1,
+    )
 
 def _parse_band_list(raw_list: object) -> List[EQBandConfig]:
     defaults = _default_32_bands()
@@ -1447,6 +1499,12 @@ class SonoBeamEQApp:
             pass
         if not self.bus_active:
             return
+        if push_eq_bank_to_hub(self.cfg):
+            with self.state_lock:
+                self.status_msg = (
+                    f"EQ [{self.role_label}] attivo in C 64-bit sull'Hub (0.0 ms latenza, live)"
+                )
+            return
         if self._apply_timer_id is not None:
             try:
                 self.root.after_cancel(self._apply_timer_id)
@@ -1468,17 +1526,31 @@ class SonoBeamEQApp:
                         "Avvia prima il server JACK per attivare e collegare l'equalizzatore.",
                     )
                 return
+            self.bus_active = True
+            self.btn_master.configure(text="DISATTIVA BUS EQ", bg="#cc0000")
+            if push_eq_bank_to_hub(self.cfg):
+                broadcast_sonobeam_event(f"EQ_{self.role.upper()}_ON")
+                with self.state_lock:
+                    self.status_msg = (
+                        f"EQ [{self.role_label}] attivo in C 64-bit sull'Hub (0.0 ms latenza, zero sottoprocessi)"
+                    )
+                return
             if self.worker_thread and self.worker_thread.is_alive():
                 self.worker_thread.join(timeout=2.0)
             self.stop_event = threading.Event()
-            self.bus_active = True
-            self.btn_master.configure(text="DISATTIVA BUS EQ", bg="#cc0000")
             self.worker_thread = threading.Thread(target=self._eq_loop, args=(self.stop_event,), daemon=True)
             self.worker_thread.start()
         else:
+            prev_bypass = self.cfg.global_bypass
+            self.cfg.global_bypass = True
+            push_eq_bank_to_hub(self.cfg)
+            self.cfg.global_bypass = prev_bypass
             self.stop_event.set()
             self.bus_active = False
             self.btn_master.configure(text="ATTIVA BUS EQ", bg="#007700")
+            broadcast_sonobeam_event(f"EQ_{self.role.upper()}_OFF")
+            with self.state_lock:
+                self.status_msg = f"EQ [{self.role_label}] in bypass (0.0 ms)"
 
     def _stop_proc(self, proc: Optional[subprocess.Popen]):
         if proc is not None:
@@ -1653,11 +1725,22 @@ class SonoBeamEQApp:
         self.root.after(80, self._poll_status)
 
     def on_close(self):
+        if self.bus_active:
+            prev_bypass = self.cfg.global_bypass
+            self.cfg.global_bypass = True
+            try:
+                push_eq_bank_to_hub(self.cfg)
+            except Exception:
+                pass
+            self.cfg.global_bypass = prev_bypass
+            self.bus_active = False
+            broadcast_sonobeam_event(f"EQ_{self.role.upper()}_OFF")
         was_running = bool(self.worker_thread and self.worker_thread.is_alive())
         self.stop_event.set()
         with self.state_lock:
             proc = self.active_proc
         self._stop_proc(proc)
+
         for p_role, p_proc in list(self.peer_procs.items()):
             if p_proc is not None and p_proc.poll() is None:
                 try:

@@ -341,6 +341,8 @@ class SonoBeamTkApp:
         self.var_srv_desc = tk.StringVar(value="SonoBeam Broadcast Stream")
         self.var_srv_genre = tk.StringVar(value="Live")
         self.var_srv_url = tk.StringVar(value="https://github.com")
+        self.var_use_ssl = tk.BooleanVar(value=False)
+        self.var_ssl_verify = tk.BooleanVar(value=True)
 
         # Metadati e Registrazione (Zero-PCM Bit-Transparent)
         self.var_title = tk.StringVar(value="Artista - Titolo Brano")
@@ -529,7 +531,19 @@ class SonoBeamTkApp:
         r2 = ttk.Frame(srv_frame)
         r2.pack(fill="x", padx=8, pady=(2, 6))
         ttk.Label(r2, text="Descrizione:", width=11).pack(side="left")
-        ttk.Entry(r2, textvariable=self.var_srv_desc, width=96).pack(side="left", fill="x", expand=True)
+        ttk.Entry(r2, textvariable=self.var_srv_desc, width=64).pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Checkbutton(
+            r2,
+            text="SSL / TLS (HTTPS)",
+            variable=self.var_use_ssl,
+            command=self._on_ssl_toggled,
+        ).pack(side="left", padx=(0, 8))
+        self.chk_ssl_verify = ttk.Checkbutton(
+            r2,
+            text="Verifica Certificato",
+            variable=self.var_ssl_verify,
+        )
+        self.chk_ssl_verify.pack(side="left")
 
         mon_tx_frame = ttk.LabelFrame(tab_main, text="Monitoraggio Server & Settaggio Trasmissione Attivo")
         mon_tx_frame.pack(fill="x", padx=10, pady=(4, 6))
@@ -1465,6 +1479,8 @@ class SonoBeamTkApp:
                     activebackground="#92400e",
                 )
 
+        if hasattr(self, "chk_ssl_verify"):
+            self.chk_ssl_verify.config(state="normal" if self.var_use_ssl.get() else "disabled")
         if hasattr(self, "cv_dbus"):
             self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
         if hasattr(self, "cv_rec"):
@@ -1712,6 +1728,25 @@ class SonoBeamTkApp:
             sync_jack_routing(self._build_broadcast_config(), force=True)
 
     def _sync_jack_monitor_to_disk(self):
+        mon_on = bool(self.var_jack_local_mon.get())
+        try:
+            if not is_voice_lock_alive():
+                from sonobeam_jack import update_hub_voice_ctrl
+                update_hub_voice_ctrl(
+                    mic1_active=False,
+                    mic2_active=False,
+                    mic1_gain_lin=1.0,
+                    mic2_gain_lin=1.0,
+                    duck_enable=False,
+                    duck_thresh_lin=0.03981,
+                    duck_range_lin=0.25119,
+                    duck_att_coeff=0.001,
+                    duck_rel_coeff=0.00005,
+                    monitor_enable=mon_on,
+                    monitor_exclude_voice=True,
+                )
+        except Exception:
+            pass
         try:
             loaded = load_full_config(CONFIG_PATH)
             if loaded is not None:
@@ -1719,7 +1754,7 @@ class SonoBeamTkApp:
             else:
                 srv_disk = self._build_server_config()
                 cfg_disk = self._build_broadcast_config()
-            cfg_disk.jack_local_monitor = bool(self.var_jack_local_mon.get())
+            cfg_disk.jack_local_monitor = mon_on
             save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
             broadcast_sonobeam_event("MON_CHANGED")
         except OSError:
@@ -1847,6 +1882,8 @@ class SonoBeamTkApp:
             mount=norm_mount,
             user=self.var_user.get().strip() or "source",
             password=self.var_pass.get(),
+            use_ssl=bool(self.var_use_ssl.get()),
+            ssl_verify=bool(self.var_ssl_verify.get()),
             quality=q_cfg,
         )
 
@@ -1995,6 +2032,16 @@ class SonoBeamTkApp:
 
             self._suppress_manual_tier_reset = False
 
+    def _on_ssl_toggled(self):
+        ssl_on = bool(self.var_use_ssl.get())
+        cur_p = self.var_port.get().strip()
+        if ssl_on and cur_p == "8000":
+            self.var_port.set("8443")
+        elif not ssl_on and cur_p == "8443":
+            self.var_port.set("8000")
+        if hasattr(self, "chk_ssl_verify"):
+            self.chk_ssl_verify.config(state="normal" if ssl_on else "disabled")
+
     def _apply_server_config_to_vars(self, srv: ServerConfig):
         self.var_proto.set(srv.proto)
         self.var_host.set(srv.host)
@@ -2006,6 +2053,10 @@ class SonoBeamTkApp:
         self.var_srv_desc.set(getattr(srv, "description", "SonoBeam Broadcast Stream"))
         self.var_srv_genre.set(srv.genre)
         self.var_srv_url.set(srv.url or "https://netbsd.org")
+        self.var_use_ssl.set(bool(getattr(srv, "use_ssl", False)))
+        self.var_ssl_verify.set(bool(getattr(srv, "ssl_verify", True)))
+        if hasattr(self, "chk_ssl_verify"):
+            self.chk_ssl_verify.config(state="normal" if self.var_use_ssl.get() else "disabled")
 
     def _load_saved_startup_config(self):
         loaded = load_full_config(CONFIG_PATH)
@@ -2017,6 +2068,24 @@ class SonoBeamTkApp:
             ok, msg = HAL.apply_clock_source(clk_src, int(cfg.sample_rate))
             if hasattr(self, "lbl_clock_status"):
                 self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
+        try:
+            if not is_voice_lock_alive():
+                from sonobeam_jack import update_hub_voice_ctrl
+                update_hub_voice_ctrl(
+                    mic1_active=False,
+                    mic2_active=False,
+                    mic1_gain_lin=1.0,
+                    mic2_gain_lin=1.0,
+                    duck_enable=False,
+                    duck_thresh_lin=0.03981,
+                    duck_range_lin=0.25119,
+                    duck_att_coeff=0.001,
+                    duck_rel_coeff=0.00005,
+                    monitor_enable=bool(self.var_jack_local_mon.get()),
+                    monitor_exclude_voice=True,
+                )
+        except Exception:
+            pass
 
     def _save_all_config(self):
         try:
@@ -2551,7 +2620,13 @@ class SonoBeamTkApp:
 
         eco_on = bool(self.var_eco_mode.get())
         is_mono = (self.var_channels.get() == "1")
-        if eco_on:
+        is_jack_be = (self.var_capture_backend.get().lower() == "jack")
+        if eco_on and is_jack_be:
+            from sonobeam_jack import get_hub_peaks_db
+            hub_ml, hub_mr, _ = get_hub_peaks_db()
+            self.vu_left.draw(hub_ml, hub_ml)
+            self.vu_right.draw(-96.0 if is_mono else hub_mr, -96.0 if is_mono else hub_mr)
+        elif eco_on:
             self.vu_left.draw(-96.0, -96.0)
             self.vu_right.draw(-96.0, -96.0)
         else:
@@ -2559,10 +2634,15 @@ class SonoBeamTkApp:
             self.vu_right.draw(-96.0 if is_mono else rms_r, -96.0 if is_mono else pk_r)
 
         if hasattr(self, "lbl_ebur128"):
-            if eco_on:
+            if eco_on and is_jack_be:
+                self.lbl_ebur128.configure(
+                    text="Peak Meter C Hub (0% CPU): Attivo | EBU R128 (ffmpeg): Standby"
+                )
+            elif eco_on:
                 self.lbl_ebur128.configure(
                     text="EBU R128 (ffmpeg): Disattivato — Modalità Eco / Low-CPU attiva"
                 )
+
             else:
                 c_act = self.var_codec.get().lower()
                 is_jack_be = (self.var_capture_backend.get().lower() == "jack")

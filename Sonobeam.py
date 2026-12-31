@@ -16,6 +16,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -118,7 +119,18 @@ class ServerConfig:
     user: str = "source"
     password: str = "hackme"
     public: bool = False
+    use_ssl: bool = False
+    ssl_verify: bool = True
     quality: ProtocolQualityConfig = field(default_factory=ProtocolQualityConfig)
+
+
+def _build_ssl_context(verify: bool = True) -> ssl.SSLContext:
+    """Crea un contesto TLS moderno compatibile con Icecast2/Shoutcast HTTPS."""
+    ctx = ssl.create_default_context()
+    if not verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 @dataclass
 class BroadcastConfig:
@@ -617,37 +629,13 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
                     if (src, dst) not in existing_links:
                         HAL.connect_jack_ports(src, dst)
 
-    voice_bus_ports = [p for p in output_ports if p.startswith(bus_out_prefix)]
-
-    voice_bus_active = (
-        is_voice_lock_alive()
-        or bool(voice_bus_ports)
-        or any(p.startswith(bus_in_prefix) for p in input_ports)
-    )
-
     cap_inputs = sorted([p for p in input_ports if p.startswith(own_prefix)], key=jack_port_sort_key)
-
-    # Se il Bus Voce è attivo, delega il cablaggio a valle al modulo dedicato
-    if voice_bus_active:
-        cap_links = sum(
-            1 for dst in cap_inputs if any((src, dst) in existing_links for src in output_ports)
-        )
-        mon_links = sum(
-            1 for dst in mon_inputs if any((src, dst) in existing_links for src in output_ports)
-        )
-        _LAST_JACK_GRAPH_SNAPSHOT = state_sig
-        _LAST_JACK_COUNTS = (cap_links, mon_links)
-        return cap_links, mon_links
-
-    eq_music_outs = sorted(
-        [p for p in output_ports if p.startswith("SonoBeam_EQ_Music_Out:")],
+    matched_sources, _ = resolve_music_source_ports(output_ports, cfg.jack_source_pattern, excluded)
+    hub_mon_outs = sorted(
+        [p for p in output_ports if p.startswith("SonoBeam_Hub:monitor_out_")],
         key=jack_port_sort_key,
     )
-
-    if eq_music_outs:
-        matched_sources = eq_music_outs
-    else:
-        matched_sources, _ = resolve_music_source_ports(output_ports, cfg.jack_source_pattern, excluded)
+    mon_sources = hub_mon_outs if hub_mon_outs else matched_sources
 
     cap_links = 0
     mon_links = 0
@@ -669,15 +657,15 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
 
     allow_hw_monitor = bool(cfg.jack_local_monitor) and (clk_src != "system")
     if mon_inputs:
-        allowed_mon_set = set(matched_sources) if (allow_hw_monitor and matched_sources) else set()
+        allowed_mon_set = set(mon_sources) if (allow_hw_monitor and mon_sources) else set()
         for out_p in output_ports:
             if out_p not in allowed_mon_set:
                 for dst in mon_inputs:
                     if (out_p, dst) in existing_links:
                         HAL.disconnect_jack_ports(out_p, dst)
-        if allow_hw_monitor and matched_sources:
+        if allow_hw_monitor and mon_sources:
             for idx, dst in enumerate(mon_inputs):
-                src = matched_sources[idx % len(matched_sources)]
+                src = mon_sources[idx % len(mon_sources)]
                 if (src, dst) in existing_links:
                     mon_links += 1
                     continue
@@ -1087,14 +1075,17 @@ class BroadcastSender:
                     s.close()
                     return None
                 s.setblocking(True)
-                s.settimeout(2.0)
+                s.settimeout(3.0)
                 try:
                     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 except OSError:
                     pass
+                if bool(getattr(self.srv, "use_ssl", False)):
+                    ctx = _build_ssl_context(verify=bool(getattr(self.srv, "ssl_verify", True)))
+                    s = ctx.wrap_socket(s, server_hostname=self.srv.host)
                 return s
-            except OSError as exc:
+            except (OSError, ssl.SSLError) as exc:
                 last_err = exc
                 if s is not None:
                     try:
@@ -1330,6 +1321,16 @@ class BroadcastSender:
         mount = self.srv.mount
         user = self.srv.user
         password = self.srv.password
+        use_ssl = bool(getattr(self.srv, "use_ssl", False))
+        ssl_verify = bool(getattr(self.srv, "ssl_verify", True))
+
+        def _open_meta_conn():
+            raw_s = socket.create_connection((host, port), timeout=3.0)
+            raw_s.settimeout(3.0)
+            if use_ssl:
+                ctx = _build_ssl_context(verify=ssl_verify)
+                return ctx.wrap_socket(raw_s, server_hostname=host)
+            return raw_s
 
         def _send_meta_worker():
             next_title = clean_title
@@ -1338,8 +1339,7 @@ class BroadcastSender:
                 ok = False
 
                 try:
-                    with socket.create_connection((host, port), timeout=2.5) as ms:
-                        ms.settimeout(2.5)
+                    with _open_meta_conn() as ms:
                         if proto == "icecast":
                             q_mount = urllib.parse.quote(mount)
                             auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
@@ -1363,8 +1363,7 @@ class BroadcastSender:
                         if "200" in resp_meta:
                             ok = True
                         elif proto != "icecast":
-                            with socket.create_connection((host, port), timeout=2.5) as ms_v1:
-                                ms_v1.settimeout(2.5)
+                            with _open_meta_conn() as ms_v1:
                                 req_v1 = (
                                     f"GET /admin.cgi?pass={q_pass}&mode=updinfo&song={q_song} HTTP/1.0\r\n"
                                     f"Host: {host}:{port}\r\n"
@@ -1374,7 +1373,7 @@ class BroadcastSender:
                                 ms_v1.sendall(req_v1.encode("latin-1", errors="replace"))
                                 resp_v1 = ms_v1.recv(1024).decode("latin-1", errors="ignore")
                                 ok = "200" in resp_v1
-                except OSError:
+                except (OSError, ssl.SSLError):
                     ok = False
 
                 with self._lock:
@@ -1641,7 +1640,16 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
         return None
     port = int(srv.port or 8000)
     proto = (srv.proto or "icecast").strip().lower()
-    base_url = f"http://{host}:{port}"
+    use_ssl = bool(getattr(srv, "use_ssl", False))
+    ssl_verify = bool(getattr(srv, "ssl_verify", True))
+    scheme = "https" if use_ssl else "http"
+    base_url = f"{scheme}://{host}:{port}"
+    ssl_ctx = _build_ssl_context(verify=ssl_verify) if use_ssl else None
+
+    def _open_url(req_obj):
+        if ssl_ctx is not None:
+            return urllib.request.urlopen(req_obj, timeout=timeout, context=ssl_ctx)
+        return urllib.request.urlopen(req_obj, timeout=timeout)
 
     if proto == "icecast":
         target_mount = srv.mount.strip() or "/live.opus"
@@ -1652,8 +1660,9 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
                 f"{base_url}/status-json.xsl",
                 headers={"User-Agent": "Sonobeam/1.2.0"},
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_url(req) as resp:
                 raw_json = json.loads(resp.read(65536).decode("utf-8", errors="ignore"))
+
             icestats = raw_json.get("icestats", {})
             sources = icestats.get("source", [])
             if isinstance(sources, dict):
@@ -1682,8 +1691,9 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
                     "User-Agent": "Sonobeam/1.2.0",
                 },
             )
-            with urllib.request.urlopen(req_xml, timeout=timeout) as resp_xml:
+            with _open_url(req_xml) as resp_xml:
                 root = ET.fromstring(resp_xml.read(65536))
+
             for src_el in root.findall("source"):
                 if src_el.attrib.get("mount") == target_mount:
                     cur_txt = src_el.findtext("listeners")
@@ -1702,7 +1712,7 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
             f"{base_url}/stats?json=1&sid=1",
             headers={"User-Agent": "Mozilla/5.0 (Sonobeam/1.2.0)"},
         )
-        with urllib.request.urlopen(req_sc, timeout=timeout) as resp_sc:
+        with _open_url(req_sc) as resp_sc:
             sc_json = json.loads(resp_sc.read(32768).decode("utf-8", errors="ignore"))
         if isinstance(sc_json, dict) and "currentlisteners" in sc_json:
             cur_l = int(sc_json.get("currentlisteners", 0))
@@ -1717,8 +1727,9 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
             f"{base_url}/7.html",
             headers={"User-Agent": "Mozilla/5.0 (Sonobeam/1.2.0)"},
         )
-        with urllib.request.urlopen(req_7, timeout=timeout) as resp_7:
+        with _open_url(req_7) as resp_7:
             html_txt = resp_7.read(4096).decode("latin-1", errors="ignore")
+
         m_body = re.search(r"<body[^>]*>(.*?)</body>", html_txt, re.IGNORECASE | re.DOTALL)
         csv_part = (m_body.group(1) if m_body else html_txt).strip()
         parts = csv_part.split(",")
@@ -1821,6 +1832,8 @@ def main():
     parser.add_argument("--blk-ms", type=int, default=None)
     parser.add_argument("--record", default=None)
     parser.add_argument("--title", default=None)
+    parser.add_argument("--ssl", action="store_true", help="Abilita connessione cifrata SSL/TLS (HTTPS)")
+    parser.add_argument("--ssl-no-verify", action="store_true", help="Accetta certificati SSL/TLS self-signed")
     parser.add_argument("--eco", action="store_true", help="Modalità Low-CPU (disattiva EBU R128 — default)")
     parser.add_argument("--ebur128", action="store_true", help="Attiva misuratore EBU R128 (solo fase di testing)")
 
@@ -1834,6 +1847,10 @@ def main():
     srv = base_srv
     cfg = base_cfg
 
+    if args.ssl:
+        srv.use_ssl = True
+    if args.ssl_no_verify:
+        srv.ssl_verify = False
     if args.proto is not None:
         srv.proto = args.proto
     if args.host is not None:

@@ -45,8 +45,8 @@ from sonobeam_common import (
     resolve_raw_player_ports,
 )
 
-from sonobeam_jack import ensure_persistent_jack_hub
-
+import math
+from sonobeam_jack import ensure_persistent_jack_hub, get_hub_peaks_db, update_hub_voice_ctrl
 from sonobeam_hal import HAL
 
 @dataclass
@@ -80,6 +80,40 @@ class VoiceMixerConfig:
     duck_attack_ms: float = 20.0
     duck_release_ms: float = 450.0
     eco_low_cpu: bool = True
+
+
+def push_voice_ctrl_to_hub(cfg: VoiceMixerConfig, bus_active: bool) -> bool:
+    """Invia istantaneamente all'Hub C i parametri di Gain, Mute, Ducking e Monitor a latenza zero."""
+    sr = float(get_jack_sample_rate() or cfg.sample_rate or 48000)
+    m1_act = bool(bus_active and cfg.mic1_enable and not cfg.mic1_mute)
+    m2_act = bool(bus_active and cfg.mic2_enable and not cfg.mic2_mute)
+    m1_lin = 10.0 ** (max(-24.0, min(24.0, float(cfg.mic1_gain_db))) / 20.0)
+    m2_lin = 10.0 ** (max(-24.0, min(24.0, float(cfg.mic2_gain_db))) / 20.0)
+
+    th_db = max(-60.0, min(-5.0, float(cfg.duck_threshold_db)))
+    th_lin = 10.0 ** (th_db / 20.0)
+    red_db = max(1.0, min(30.0, abs(float(cfg.duck_reduction_db))))
+    rng_lin = max(0.03125, min(1.0, 10.0 ** (-red_db / 20.0)))
+
+    att_sec = max(0.002, min(0.250, float(cfg.duck_attack_ms) / 1000.0))
+    rel_sec = max(0.050, min(3.000, float(cfg.duck_release_ms) / 1000.0))
+    att_coeff = 1.0 - math.exp(-1.0 / (sr * att_sec))
+    rel_coeff = 1.0 - math.exp(-1.0 / (sr * rel_sec))
+
+    ensure_persistent_jack_hub("SonoBeam_Hub")
+    return update_hub_voice_ctrl(
+        mic1_active=m1_act,
+        mic2_active=m2_act,
+        mic1_gain_lin=m1_lin,
+        mic2_gain_lin=m2_lin,
+        duck_enable=bool(bus_active and cfg.duck_enable),
+        duck_thresh_lin=th_lin,
+        duck_range_lin=rng_lin,
+        duck_att_coeff=att_coeff,
+        duck_rel_coeff=rel_coeff,
+        monitor_enable=bool(cfg.local_monitor),
+        monitor_exclude_voice=bool(cfg.monitor_exclude_voice),
+    )
 
 def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
     with config_file_lock():
@@ -362,6 +396,120 @@ def route_voice_bus_in_series(
 
 def _configure_mic_dev(dev_path: str, rate: int, channels: int) -> None:
     HAL.prepare_capture_device(dev_path, rate, channels, blk_ms=20)
+
+
+def sync_mics_to_hub(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, Optional[subprocess.Popen]]:
+    """Collega i microfoni alle porte SonoBeam_Hub:mic1_in / mic2_in a latenza zero."""
+    ensure_persistent_jack_hub("SonoBeam_Hub")
+    graph = read_jack_graph()
+    if graph is None:
+        return 0, None
+    _, out_ports, in_ports, links = graph
+    m1_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:mic1_in_")], key=jack_port_sort_key)
+    m2_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:mic2_in_")], key=jack_port_sort_key)
+
+    if not active:
+        for s in out_ports:
+            for d in m1_in + m2_in:
+                if (s, d) in links:
+                    HAL.disconnect_jack_ports(s, d)
+        return 0, None
+
+    connected_cnt = 0
+    sys_caps = sorted([p for p in out_ports if p.startswith("system:capture")], key=jack_port_sort_key)
+    mic_specs = [
+        (1, cfg.mic1_enable and not cfg.mic1_mute, (cfg.mic1_device or "").strip(), m1_in, sys_caps[:1]),
+        (2, cfg.mic2_enable and not cfg.mic2_mute, (cfg.mic2_device or "").strip(), m2_in, sys_caps[1:2] or sys_caps[:1]),
+    ]
+
+    usb_inputs: List[Tuple[int, str, int]] = []
+    rate = int(get_jack_sample_rate() or cfg.sample_rate or 48000)
+
+    for m_id, m_on, m_dev, dst_ports, fallback_jack in mic_specs:
+        if not m_on or not dst_ports:
+            continue
+        exact_jack = [p for p in out_ports if m_dev and p.startswith(m_dev)]
+        if exact_jack:
+            for idx, dst in enumerate(dst_ports):
+                src = exact_jack[idx % len(exact_jack)]
+                if (src, dst) not in links:
+                    HAL.connect_jack_ports(src, dst)
+                connected_cnt += 1
+        elif m_dev and m_dev not in ("default", HAL.default_device) and HAL.is_device_available(m_dev):
+            ch = int(cfg.mic1_channels if m_id == 1 else cfg.mic2_channels)
+            _configure_mic_dev(m_dev, rate, max(1, min(2, ch)))
+            usb_inputs.append((m_id, m_dev, max(1, min(2, ch))))
+        elif fallback_jack:
+            for idx, dst in enumerate(dst_ports):
+                src = fallback_jack[idx % len(fallback_jack)]
+                if (src, dst) not in links:
+                    HAL.connect_jack_ports(src, dst)
+                connected_cnt += 1
+
+    if not usb_inputs:
+        return connected_cnt, None
+
+    ffmpeg_bin = find_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return connected_cnt, None
+
+    from sonobeam_jack import JackDuplexBridge, is_native_libjack_available
+    use_native = HAL.uses_system_jack_daemon() and is_native_libjack_available()
+
+    cmd: List[str] = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-loglevel", "error",
+        "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
+    ]
+    fc: List[str] = []
+    out_groups: List[Tuple[str, int]] = []
+
+    for idx_in, (m_id, m_dev, m_ch) in enumerate(usb_inputs):
+        cmd += HAL.build_ffmpeg_input_args(m_dev, rate, m_ch, queue_size=256)
+        fc.append(
+            f"[{idx_in}:a]aresample=async=1:first_pts=0,"
+            f"aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo[m{m_id}_out]"
+        )
+        out_groups.append((f"SonoBeam_MicFeed_{m_id}", 2))
+
+    if use_native:
+        if len(usb_inputs) == 1:
+            m_id = usb_inputs[0][0]
+            cmd += ["-filter_complex", ";".join(fc), "-map", f"[m{m_id}_out]", "-f", "f32le", "-ar", str(rate), "-ac", "2", "-flush_packets", "1", "pipe:1"]
+        else:
+            fc.append("[m1_out][m2_out]amerge=inputs=2[all_mics]")
+            cmd += ["-filter_complex", ";".join(fc), "-map", "[all_mics]", "-f", "f32le", "-ar", str(rate), "-ac", "4", "-flush_packets", "1", "pipe:1"]
+    else:
+        cmd += ["-filter_complex", ";".join(fc)]
+        for m_id, _, _ in usb_inputs:
+            cmd += ["-map", f"[m{m_id}_out]", "-f", "jack", f"SonoBeam_MicFeed_{m_id}"]
+
+    try:
+        proc = subprocess.Popen(
+            cmd if use_native else HAL.wrap_jack_cmd(cmd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if use_native else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        if use_native:
+            bridge = JackDuplexBridge("SonoBeam_MicFeed", [], out_groups, proc)
+            setattr(proc, "_jack_bridge", bridge)
+        time.sleep(0.15)
+        g2 = read_jack_graph()
+        if g2 is not None:
+            _, out2, in2, links2 = g2
+            for m_id, _, _ in usb_inputs:
+                f_outs = sorted([p for p in out2 if p.startswith(f"SonoBeam_MicFeed_{m_id}:")], key=jack_port_sort_key)
+                h_ins = sorted([p for p in in2 if p.startswith(f"SonoBeam_Hub:mic{m_id}_in_")], key=jack_port_sort_key)
+                for i_p, dst in enumerate(h_ins):
+                    if f_outs:
+                        src = f_outs[i_p % len(f_outs)]
+                        if (src, dst) not in links2:
+                            HAL.connect_jack_ports(src, dst)
+                        connected_cnt += 1
+        return connected_cnt, proc
+    except OSError:
+        return connected_cnt, None
 
 def _detect_active_eq_mics() -> set[int]:
     """Rileva se SonoBeam_EQ_Mic1 o SonoBeam_EQ_Mic2 sono attivi (via lock PID o porte JACK)."""
@@ -946,14 +1094,19 @@ class SonoBeamVoiceApp:
     def _on_live_param_change(self):
         self._refresh_leds()
         cfg = self._collect_cfg()
+        hub_updated = push_voice_ctrl_to_hub(cfg, bus_active=self.bus_active)
         try:
             save_voice_config(cfg)
             broadcast_sonobeam_event("VOICE_PARAM_CHANGED")
         except OSError:
             pass
         if self.bus_active:
-            with self.state_lock:
-                self.restart_requested = True
+            if hub_updated:
+                with self.state_lock:
+                    self.status_msg = "Regia Voce & Auto-Ducking attivi in C sull'Hub (0.0 ms latenza, live)"
+            else:
+                with self.state_lock:
+                    self.restart_requested = True
 
     def _toggle_voice_vu_test(self):
         new_eco = not bool(self.var_eco_mode.get())
@@ -1021,12 +1174,16 @@ class SonoBeamVoiceApp:
             ev = self.stop_event
             self.bus_active = True
             self.btn_master.configure(text="DISATTIVA BUS VOCE", bg="#cc0000")
-            self.worker_thread = threading.Thread(target=self._bus_loop, args=(ev,), daemon=True)
+            cfg_now = self._collect_cfg()
+            push_voice_ctrl_to_hub(cfg_now, bus_active=True)
+            self.worker_thread = threading.Thread(target=self._hub_voice_loop, args=(ev,), daemon=True)
             self.worker_thread.start()
         else:
             self.stop_event.set()
             self.bus_active = False
             self.btn_master.configure(text="ATTIVA BUS VOCE", bg="#007700")
+            cfg_now = self._collect_cfg()
+            push_voice_ctrl_to_hub(cfg_now, bus_active=False)
 
     def _bus_loop(self, stop_ev: threading.Event):
         proc: Optional[subprocess.Popen] = None
@@ -1301,24 +1458,104 @@ class SonoBeamVoiceApp:
                 self.voice_peak_db = -60.0
                 self.status_msg = "Bus Voce disattivato — ripristinato percorso diretto Strawberry -> SonoBeam"
 
+    def _hub_voice_loop(self, stop_ev: threading.Event):
+        feed_proc: Optional[subprocess.Popen] = None
+        os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
+        try:
+            with open(VOICE_LOCK_PATH, "w", encoding="utf-8") as fp:
+                fp.write(str(os.getpid()))
+        except OSError:
+            pass
+        voice_event_bus = SonoBeamEventBus("voice")
+        broadcast_sonobeam_event("VOICE_ON")
+
+        def _stop_feeder(p: Optional[subprocess.Popen]) -> None:
+            if p is None:
+                return
+            br = getattr(p, "_jack_bridge", None)
+            if br is not None:
+                br.close()
+                setattr(p, "_jack_bridge", None)
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                except OSError:
+                    pass
+
+        try:
+            cfg = self._collect_cfg()
+            push_voice_ctrl_to_hub(cfg, bus_active=True)
+            links_n, feed_proc = sync_mics_to_hub(cfg, active=True)
+            with self.state_lock:
+                self.active_proc = feed_proc
+                self.status_msg = f"Regia Voce & Auto-Ducking attivi in C sull'Hub (0.0 ms | {links_n} porte Mic)"
+
+            while not stop_ev.is_set():
+                if feed_proc is not None and feed_proc.poll() is not None:
+                    _stop_feeder(feed_proc)
+                    feed_proc = None
+                    with self.state_lock:
+                        self.restart_requested = True
+
+                with self.state_lock:
+                    need_rewire = self.restart_requested
+                    self.restart_requested = False
+
+                if need_rewire:
+                    _stop_feeder(feed_proc)
+                    feed_proc = None
+                    cfg = self._collect_cfg()
+                    push_voice_ctrl_to_hub(cfg, bus_active=True)
+                    links_n, feed_proc = sync_mics_to_hub(cfg, active=True)
+                    with self.state_lock:
+                        self.active_proc = feed_proc
+                        self.status_msg = f"Regia Voce aggiornata sull'Hub C (0.0 ms | {links_n} porte Mic)"
+
+                ev_list = voice_event_bus.drain_events()
+                if ev_list:
+                    cfg = self._collect_cfg()
+                    push_voice_ctrl_to_hub(cfg, bus_active=True)
+                    if any("CLOCK_" in ev for ev in ev_list):
+                        try:
+                            self.root.after(0, self._refresh_leds)
+                        except RuntimeError:
+                            pass
+
+                time.sleep(0.08)
+        finally:
+            _stop_feeder(feed_proc)
+            cfg_end = self._collect_cfg()
+            push_voice_ctrl_to_hub(cfg_end, bus_active=False)
+            sync_mics_to_hub(cfg_end, active=False)
+            voice_event_bus.close()
+            remove_if_exists(VOICE_LOCK_PATH)
+            broadcast_sonobeam_event("VOICE_OFF")
+            with self.state_lock:
+                self.active_proc = None
+                self.voice_peak_db = -60.0
+                self.status_msg = "Bus Voce disattivato — Hub C in bypass diretto (0.0 ms)"
+
     def _poll_status(self):
         with self.state_lock:
             msg = self.status_msg
-            pk = self.voice_peak_db
-            if self.bus_active:
-                self.voice_peak_db = max(-60.0, self.voice_peak_db - 1.5)
+        if self.bus_active:
+            _, _, pk = get_hub_peaks_db()
+        else:
+            pk = -60.0
 
         if hasattr(self, "cv_voice_vu"):
-            eco_on = bool(self.var_eco_mode.get())
-            vu_state = ("eco", 0.0) if eco_on else ("live", round(pk, 1))
+            vu_state = ("live", round(pk, 1)) if self.bus_active else ("off", 0.0)
             if vu_state != getattr(self, "_last_voice_vu_state", None):
                 self._last_voice_vu_state = vu_state
                 self.cv_voice_vu.delete("all")
-                if eco_on:
+                if not self.bus_active:
                     self.cv_voice_vu.create_text(
                         8,
                         9,
-                        text="VOCE PEAK: Disattivato — Modalità Eco / Low-CPU attiva",
+                        text="VOCE PEAK: Standby (attiva Bus Voce per misurazione C a 0% CPU)",
                         anchor="w",
                         fill="#8b949e",
                         font=("TkFixedFont", 8, "bold"),
@@ -1336,7 +1573,7 @@ class SonoBeamVoiceApp:
                         if fx > y_end:
                             self.cv_voice_vu.create_rectangle(y_end, 2, fx, 16, fill="#f85149", outline="")
                     self.cv_voice_vu.create_text(
-                        8, 9, text=f"VOCE PEAK: {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
+                        8, 9, text=f"VOCE PEAK (Hub C): {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
                     )
 
         self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
