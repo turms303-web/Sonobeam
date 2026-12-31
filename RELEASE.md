@@ -17,12 +17,17 @@ Release multi-piattaforma (**v1.2.0**) di **SonoBeam Fortezza**, lo studio di tr
 
 ---
 
-## Tool Consigliato per Massimizzare la Fedeltà Opus — The-Opus-Cleaner-Hi-Fi
+## Tool Consigliato per Massimizzare la Fedeltà Opus — The-Opus-Cleaner-Hi-Fi & Strawberry
 
-Per sfruttare al 100% la catena **bit-transparent a 32-bit float** e il misuratore **EBU R128** di SonoBeam con librerie musicali o registrazioni in formato **`.opus`**, si consiglia caldamente di affiancare **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)**:
+Per sfruttare al 100% la catena **bit-transparent a 32-bit float** e il misuratore **EBU R128** di SonoBeam con librerie musicali in formato **`.opus`**, si consiglia di affiancare **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)** in comunione con **Strawberry Music Player**:
 
-* **Azzeramento Lossless dell'Output Gain (`-bsf:a opus_metadata=gain=0`)**: rimuove l'offset di volume scritto nell'header dello stream `.opus` e i tag ReplayGain/R128 (`-map_metadata -1 -map_metadata:s:a -1`) tramite copia diretta (`-c:a copy`) senza alcuna ricodifica.
-* **Loudness EBU R128 Non Alterata**: evita attenuzioni o boost involontari applicati dai decoder dei player, garantendo che i valori `Momentary LUFS`, `Integrated LUFS` e `True Peak` letti da SonoBeam rispecchino la dinamica reale del master originale.
+* **Sinergia con Strawberry (Diagnosi Reale EBU R128)**: **Strawberry** è attualmente l'unico player con una **diagnosi reale e trasparente dello standard EBU R128**, permettendo di verificare l'effettiva loudness dei file senza attenuazioni opache applicate dal decoder.
+* **Azzeramento Lossless dell'Output Gain (`-bsf:a opus_metadata=gain=0`)**: riporta a `0 dB` l'offset scritto nell'header `.opus` ed elimina i tag ReplayGain/R128 (`-map_metadata -1 -map_metadata:s:a -1`) tramite copia diretta (`-c:a copy`) senza ricodifica.
+* **Calibrazione LUFS per Fascia di Bitrate**:
+  * **`<= 96 kbps` -> `-18` / `-16 LUFS` (`-1.5 dBTP`)**: lascia ampio headroom all'encoder per evitare saturazione psicoacustica e artefatti sui transienti quando i bit disponibili sono pochi.
+  * **`128 kbps` -> `-16` / `-15 LUFS` (`-1.0 dBTP`)**: compromesso ideale tra volume percepito e pulizia della scena stereo per streaming standard.
+  * **`192 kbps` -> `-15` / `-14 LUFS` (`-1.0 dBTP`)**: sfrutta la trasparenza del codec mantenendo piena dinamica secondo lo standard broadcast moderno.
+  * **`256 – 320+ kbps` / Lossless -> `-14` / `-13 LUFS` (o dinamica nativa, `-1.0 dBTP`)**: l'abbondanza di banda consente di preservare integralmente i picchi e la dinamica originale del master ripulito.
 
 ---
 

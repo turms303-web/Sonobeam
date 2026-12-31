@@ -15,13 +15,24 @@
 
 ---
 
-## Tool Consigliato per Librerie `.opus` — The-Opus-Cleaner-Hi-Fi
+## Tool Consigliato per Librerie `.opus` — The-Opus-Cleaner-Hi-Fi & Strawberry
 
-Per tirare fuori il massimo da **SonoBeam** quando trasmetti librerie in formato **`.opus`** (sia da file locali che dai file registrati localmente durante le dirette), è **caldamente consigliato** pre-processare i brani con **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)**:
+Per tirare fuori il massimo da **SonoBeam** quando trasmetti librerie in formato **`.opus`**, è **caldamente consigliato** pre-processare i brani con **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)** e riprodurli tramite **Strawberry Music Player**:
 
-* **Perché è fondamentale per SonoBeam**: molti file `.opus` scaricati o codificati con tool di terze parti contengono un valore di **Output Gain** non nullo nell'header Opus o tag ReplayGain/R128 che forzano il player (Strawberry, VLC, mpv, browser) ad attenuare o amplificare artificialmente il segnale prima ancora che entri nel patchbay `SonoBeam_Hub`.
-* **Azzeramento Header & Misurazione EBU R128 Reale**: attraverso il bitstream filter lossless `-bsf:a opus_metadata=gain=0` e la rimozione integrale dei metadati accessori (`-map_metadata -1 -map_metadata:s:a -1`), riporta l'header a `0 dB` **senza alcuna ricodifica** (`-c:a copy`), garantendo che il flusso audio che entra nella catena **32-bit float** di SonoBeam sia 100% fedelmente all'originale e che il misuratore **EBU R128** (`Momentary LUFS` / `Integrated LUFS` / `True Peak`) rifletta la loudness reale del brano.
+* **Perché in comunione con Strawberry**: **Strawberry** è attualmente l'unico player che integra una **diagnosi reale e trasparente dello standard EBU R128** senza alterare la catena audio a 32-bit float. Mentre altri player o browser applicano silenziosamente attenuazioni nascoste leggendo l'header Opus (`Output Gain`), Strawberry consente di leggere e gestire la loudness reale dei brani e di confrontarla direttamente con il misuratore EBU R128 (`Momentary LUFS`, `Integrated LUFS`, `True Peak`) di SonoBeam.
+* **Azzeramento Header (`-bsf:a opus_metadata=gain=0`)**: molti file `.opus` scaricati o codificati da terzi contengono un `Output Gain` non nullo nell'header o tag ReplayGain/R128 che falsano il livello in ingresso. Attraverso il bitstream filter lossless `-bsf:a opus_metadata=gain=0` e la pulizia completa dei metadati accessori (`-map_metadata -1 -map_metadata:s:a -1`), **The-Opus-Cleaner-Hi-Fi** riporta l'header a `0 dB` **senza alcuna ricodifica** (`-c:a copy`), garantendo un flusso 100% bit-transparent.
 * *(Nota: l'utility sovrascrive i file elaborati rimuovendo copertine e tag; esegui il cleaning su una copia dedicata alla messa in onda radiofonica se desideri conservare i tag nella libreria personale).*
+
+### Target LUFS Consigliati in Base al Bitrate (kbps)
+
+Per evitare clipping inter-sample (*True Peak* > `-1.0 dBTP`) e artefatti di compressione nei codec lossy, regola il livello di uscita della catena (tramite Strawberry / preamp EQ) secondo questi riferimenti **Integrated LUFS**:
+
+| Fascia Bitrate | Target LUFS Consigliato | True Peak Max | Perché questo valore |
+| :--- | :--- | :--- | :--- |
+| **Basso Bitrate (`<= 96 kbps`)** | **`-18` / `-16 LUFS`** | `-1.5 dBTP` | A bitrate ridotti l'encoder ha meno bit per rappresentare i transienti complessi e le alte frequenze: mantenere un headroom più ampio (`-18` / `-16 LUFS`) impedisce al modello psicoacustico di andare in saturazione e riduce drasticamente il *pre-echo* e la distorsione metallica. |
+| **Bitrate Standard (`128 kbps`)** | **`-16` / `-15 LUFS`** | `-1.0 dBTP` | Equilibrio ottimale per lo streaming web/mobile (standard AES TD1008): garantisce volume competitivo senza schiacciare la micro-dinamica, lasciando al codec il margine necessario per codificare con precisione la scena stereo. |
+| **Alta Qualità (`192 kbps`)** | **`-15` / `-14 LUFS`** | `-1.0 dBTP` | A 192 kbps (specie con Opus) il codec raggiunge quasi la trasparenza percettiva: `-14 LUFS` (standard Spotify/YouTube/Broadcast moderno) offre impatto e presenza piena mantenendo intacta l'escursione dinamica dei brani ripuliti con *The-Opus-Cleaner-Hi-Fi*. |
+| **Massima Fedeltà (`256 – 320+ kbps` / Lossless)** | **`-14` / `-13 LUFS`** *(fino a dinamica nativa)* | `-1.0 dBTP` | Con banda ampia o lossless (Opus 256k, Vorbis Q9, MP3 320k Stereo, FLAC/WAV), l'encoder non soffre di carenza di bit sui picchi: è possibile spingere fino a `-13 LUFS` o lasciare respirare la dinamica originale del master senza alcuna colorazione artificiale. |
 
 ---
 
@@ -156,7 +167,7 @@ exec dbus-launch --exit-with-session startxfce4
 1. Apri la scheda **JACK & Ascolto Locale** in `SonoBeam_gui.py`.
 2. Seleziona il backend **PipeWire / JACK Audio Server [32-bit Float f32le]** (su Kubuntu/Linux è già attivo di default; su BSD seleziona il driver `sun`, `oss` o `sndio` e clicca su **Avvia Server JACK**).
 3. Spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**.
-4. Nel tuo **player audio o browser** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave): su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit**; su BSD seleziona **JACK Audio Connection Kit** (oppure usa `/dev/pad0` su NetBSD per player privi di JACK). Lascia disattivati ReplayGain/EBU R128 ed equalizzatore del player (e pulisci eventuali librerie `.opus` con **[The-Opus-Cleaner-Hi-Fi](https://github.com)**) per un percorso **100% bit-transparent** fino all'encoder.
+4. Nel tuo **player audio o browser** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave): su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit**; su BSD seleziona **JACK Audio Connection Kit** (oppure usa `/dev/pad0` su NetBSD per player privi di JACK). Lascia disattivati ReplayGain/EBU R128 ed equalizzatore del player (e pulisci eventuali librerie `.opus` con **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)**) per un percorso **100% bit-transparent** fino all'encoder.
 5. Avvia la riproduzione nel player e clicca su **AVVIA STREAM** in SonoBeam:
    * L'audio viaggia a **32-bit float** attraverso il patchbay persistente **`SonoBeam_Hub`** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
    * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali (`system:playback` / `alsa_output.*`).

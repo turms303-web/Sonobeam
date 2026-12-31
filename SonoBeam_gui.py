@@ -110,26 +110,30 @@ DETTAGLI_TECNICI = {
     ),
 
     "preset-tx-96": (
-
         "• Preset 96 kbps TX (Bassa Banda — Opus / Vorbis Privilegiati):\n"
         "- Privilegia Opus 96 kbps VBR (48 kHz) con filtro SoXR anti-ringing a fase minima e dither disattivato.\n"
+        "- Target EBU R128 consigliato: -18 / -16 LUFS (Max -1.5 dBTP) per evitare saturazione psicoacustica e pre-echo sui transienti.\n"
         "- Se cambi codec manualmente dopo aver attivato questo preset, il sistema adatta automaticamente i parametri a 96 kbps (con MP3 in Joint Stereo)."
     ),
     "preset-tx-128": (
         "• Preset 128 kbps TX (Standard Streaming — Opus Privilegiato):\n"
         "- Privilegia Opus 128 kbps VBR (48 kHz) per trasparenza elevata con banda contenuta.\n"
+        "- Target EBU R128 consigliato: -16 / -15 LUFS (Max -1.0 dBTP — standard AES TD1008) per bilanciare volume e pulizia della scena stereo.\n"
         "- Adatta automaticamente Vorbis (Q4), AAC (128k LC) o MP3 (128k Joint Stereo) in caso di cambio codec."
     ),
     "preset-tx-192": (
         "• Preset 192 kbps TX (Alta Qualità Broadcast — Opus Privilegiato):\n"
         "- Privilegia Opus 192 kbps VBR (48 kHz) con precisione SoXR a 24 bit.\n"
+        "- Target EBU R128 consigliato: -15 / -14 LUFS (Max -1.0 dBTP) per sfruttare la quasi-trasparenza del codec mantenendo piena dinamica.\n"
         "- Adatta automaticamente Vorbis (Q6), AAC (192k LC) o MP3 (192k Joint Stereo High Quality) al cambio codec."
     ),
     "preset-tx-320": (
         "• Preset 320 kbps TX (Master Studio — Trasparenza Massima):\n"
         "- Privilegia Opus 256 kbps VBR (tetto trasparente Opus) con precisione DSP a 28 bit VHQ.\n"
+        "- Target EBU R128 consigliato: -14 / -13 LUFS o dinamica nativa (Max -1.0 dBTP) per preservare integralmente i picchi dei master ripuliti.\n"
         "- Se selezioni MP3, commuta automaticamente su 320 kbps CBR in modalità Stereo puro (L/R indipendenti)."
     ),
+
 }
 
 def _safe_int(val: Any, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
