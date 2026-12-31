@@ -35,7 +35,9 @@ from sonobeam_common import (
     PRESETS_DIR,
     VOICE_CONFIG_PATH,
     VOICE_LOCK_PATH,
+    SonoBeamEventBus,
     atomic_write_text,
+    attach_players_to_hub_only,
     config_file_lock,
     disconnect_players_from_hardware,
     ensure_secure_config_dir,
@@ -564,8 +566,6 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     )
     if not force and state_sig == _LAST_JACK_GRAPH_SNAPSHOT:
         return _LAST_JACK_COUNTS
-
-    HAL.apply_clock_source(clk_src, int(getattr(cfg, "sample_rate", 48000)))
 
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     bus_in_prefix = f"{bus_base}_In:"
@@ -1939,7 +1939,8 @@ def main():
     last_jack_route = time.monotonic()
     last_fallback_probe = time.monotonic()
     last_ui_draw = 0.0
-    voice_was_active = False
+    voice_was_active = is_voice_lock_alive()
+    event_bus = SonoBeamEventBus("cli")
 
     def _rotate_rec_segment():
         nonlocal rec_fp, rec_part
@@ -2004,27 +2005,25 @@ def main():
                 if sender.update_song_title(pending_dbus_track):
                     pending_dbus_track = None
 
-            if use_jack:
-                from sonobeam_jack import get_native_jack_graph_epoch
-                cur_ep = get_native_jack_graph_epoch()
-                voice_alive = is_voice_lock_alive()
-                voice_toggled = (voice_alive != voice_was_active)
-                graph_changed = (cur_ep > 0 and cur_ep != getattr(main, "_last_cli_jack_epoch", -1)) or (
-                    cur_ep == 0 and (now - last_jack_route >= 2.0)
-                )
-                if "[TEST 440Hz" not in src_tag and (voice_toggled or graph_changed):
-                    last_jack_route = now
-                    main._last_cli_jack_epoch = cur_ep
-                    if not voice_was_active and voice_alive:
-                        voice_was_active = True
-                    elif voice_was_active and not voice_alive:
-                        voice_was_active = False
+            if use_jack and "[TEST 440Hz" not in src_tag:
+                ev_list = event_bus.drain_events()
+                if ev_list:
+                    voice_alive = is_voice_lock_alive()
+                    if voice_was_active and not voice_alive:
                         reloaded = load_full_config(args.config)
                         if reloaded is not None:
                             cfg.jack_local_monitor = bool(reloaded[1].jack_local_monitor)
-                        sync_jack_routing(cfg, force=True)
-                    else:
-                        sync_jack_routing(cfg)
+                    voice_was_active = voice_alive
+                    sync_jack_routing(cfg, force=True)
+                else:
+                    from sonobeam_jack import get_native_jack_graph_epoch
+                    cur_ep = get_native_jack_graph_epoch()
+                    if cur_ep > 0 and cur_ep != getattr(main, "_last_cli_jack_epoch", -1):
+                        main._last_cli_jack_epoch = cur_ep
+                        if cfg.jack_auto_connect_source:
+                            bus_b = get_active_voice_bus_name()
+                            excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                            attach_players_to_hub_only(cfg.jack_source_pattern, excl, cfg.jack_monitor_target)
 
             if sender.consume_encoder_restart():
                 if enc_proc is not None:
@@ -2181,6 +2180,7 @@ def main():
                 sys.stdout.write("\nPremi Ctrl+C per fermare.\n")
                 sys.stdout.flush()
     finally:
+        event_bus.close()
         if enc_proc:
             stop_encoder_process(enc_proc)
             enc_proc = None
@@ -2191,7 +2191,6 @@ def main():
             except OSError:
                 pass
         sender.close()
-
 
 if __name__ == "__main__":
     main()

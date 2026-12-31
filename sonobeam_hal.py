@@ -99,7 +99,14 @@ class BaseAudioHAL:
         return None
 
     def connect_jack_ports(self, src: str, dst: str) -> bool:
-        """Collega due porte JACK/PipeWire."""
+        """Collega due porte JACK/PipeWire tramite libjack C nativa (fallback jack_connect)."""
+        try:
+            from sonobeam_jack import native_jack_link
+            nat = native_jack_link(src, dst, connect=True)
+            if nat is True:
+                return True
+        except Exception:
+            pass
         conn_bin = shutil.which("jack_connect")
         if not conn_bin:
             return False
@@ -113,7 +120,14 @@ class BaseAudioHAL:
             return False
 
     def disconnect_jack_ports(self, src: str, dst: str) -> bool:
-        """Scollega due porte JACK/PipeWire."""
+        """Scollega due porte JACK/PipeWire tramite libjack C nativa (fallback jack_disconnect)."""
+        try:
+            from sonobeam_jack import native_jack_link
+            nat = native_jack_link(src, dst, connect=False)
+            if nat is True:
+                return True
+        except Exception:
+            pass
         disc_bin = shutil.which("jack_disconnect")
         if not disc_bin:
             return False
@@ -125,6 +139,7 @@ class BaseAudioHAL:
             return res.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
+
 
     def build_ffmpeg_input_args(self, dev: str, rate: int, channels: int, queue_size: int = 0) -> List[str]:
         raise NotImplementedError
@@ -542,11 +557,18 @@ class LinuxHAL(BaseAudioHAL):
 
     def apply_clock_source(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
         src = (clock_source or "audio").strip().lower()
+        rate = max(8000, min(192000, int(sample_rate)))
+        cache_key = (src, rate)
+        if getattr(self, "_last_applied_clock", None) == cache_key:
+            if src == "system":
+                return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+            return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
+        self._last_applied_clock = cache_key
         pactl_bin = shutil.which("pactl")
         pw_meta = shutil.which("pw-metadata")
-        rate = max(8000, min(192000, int(sample_rate)))
 
         if src == "system":
+
             if pw_meta:
                 try:
                     subprocess.run(
@@ -624,6 +646,8 @@ class LinuxHAL(BaseAudioHAL):
         return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
 
     def connect_jack_ports(self, src: str, dst: str) -> bool:
+        if super().connect_jack_ports(src, dst):
+            return True
         pw_link = self._pw_link_bin()
         if pw_link:
             try:
@@ -631,9 +655,11 @@ class LinuxHAL(BaseAudioHAL):
                 return res.returncode == 0
             except (OSError, subprocess.SubprocessError):
                 return False
-        return super().connect_jack_ports(src, dst)
+        return False
 
     def disconnect_jack_ports(self, src: str, dst: str) -> bool:
+        if super().disconnect_jack_ports(src, dst):
+            return True
         pw_link = self._pw_link_bin()
         if pw_link:
             try:
@@ -641,7 +667,8 @@ class LinuxHAL(BaseAudioHAL):
                 return res.returncode == 0
             except (OSError, subprocess.SubprocessError):
                 return False
-        return super().disconnect_jack_ports(src, dst)
+        return False
+
 
     def detect_capture_devices(self) -> List[Tuple[str, str]]:
         found: List[Tuple[str, str]] = []

@@ -10,7 +10,9 @@ import fcntl
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import subprocess
 import threading
 from typing import Dict, List, Optional, Set, Tuple
@@ -30,6 +32,7 @@ PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")
 VOICE_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".voice-bus-active")
 CONFIG_LOCK_PATH = os.path.join(BASE_CONFIG_DIR, ".config.lock")
 JACK_PID_PATH = os.path.join(BASE_CONFIG_DIR, ".jackd.pid")
+IPC_DIR = os.path.join(BASE_CONFIG_DIR, "ipc.d")
 
 _FFMPEG_BIN_CACHE: Optional[str] = None
 _FFMPEG_CHECKED: bool = False
@@ -114,7 +117,92 @@ def is_voice_lock_alive() -> bool:
     return is_pid_lock_alive(VOICE_LOCK_PATH)
 
 
+class SonoBeamEventBus:
+    """Canale datagram Unix locale per notifiche istantanee inter-processo (zero polling su file)."""
+
+    def __init__(self, role_tag: str) -> None:
+        self.role_tag = role_tag
+        os.makedirs(IPC_DIR, mode=0o700, exist_ok=True)
+        self.sock_path = os.path.join(IPC_DIR, f"{role_tag}_{os.getpid()}.sock")
+        remove_if_exists(self.sock_path)
+        self.sock: Optional[socket.socket] = None
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            s.bind(self.sock_path)
+            os.chmod(self.sock_path, 0o600)
+            s.setblocking(False)
+            self.sock = s
+        except OSError:
+            self.sock = None
+
+    def fileno(self) -> int:
+        return self.sock.fileno() if self.sock is not None else -1
+
+    def drain_events(self) -> List[str]:
+        if self.sock is None:
+            return []
+        events: List[str] = []
+        while True:
+            try:
+                data = self.sock.recv(512)
+                if not data:
+                    break
+                msg = data.decode("utf-8", errors="ignore").strip()
+                if msg:
+                    events.append(msg)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+        return events
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        remove_if_exists(self.sock_path)
+
+
+def broadcast_sonobeam_event(event_name: str) -> None:
+    """Invia un evento immediato a tutti i moduli SonoBeam attivi (GUI, Voice, EQ)."""
+    if not os.path.isdir(IPC_DIR):
+        return
+    payload = event_name.encode("utf-8")
+    try:
+        tx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        tx.setblocking(False)
+    except OSError:
+        return
+    try:
+        for fname in os.listdir(IPC_DIR):
+            if not fname.endswith(".sock"):
+                continue
+            target = os.path.join(IPC_DIR, fname)
+            try:
+                tx.sendto(payload, target)
+            except OSError:
+                m_pid = re.search(r"_(\d+)\.sock$", fname)
+                if m_pid:
+                    try:
+                        os.kill(int(m_pid.group(1)), 0)
+                    except ProcessLookupError:
+                        remove_if_exists(target)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    finally:
+        try:
+            tx.close()
+        except OSError:
+            pass
+
+
 def find_ffmpeg_bin() -> Optional[str]:
+
     """Individua e memorizza in cache il binario ffmpeg disponibile su NetBSD."""
     global _FFMPEG_BIN_CACHE, _FFMPEG_CHECKED
     if _FFMPEG_CHECKED:
@@ -288,6 +376,39 @@ def disconnect_players_from_hardware(
         for dst in hw_playback_ports:
             if (p_src, dst) in existing_links:
                 HAL.disconnect_jack_ports(p_src, dst)
+
+
+def attach_players_to_hub_only(
+    source_pattern: str,
+    excluded_prefixes: Tuple[str, ...],
+    monitor_target: str = "system:playback",
+) -> None:
+    """
+    Aggancia esclusivamente i nuovi stream del player (es. Strawberry al cambio brano)
+    a SonoBeam_Hub:music_in_1/2 e scollega l'eventuale uscita diretta verso l'hardware,
+    senza ricalcolare né toccare la catena interna.
+    """
+    graph = read_jack_graph()
+    if graph is None:
+        return
+    _, out_ports, in_ports, links = graph
+    hub_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
+    if not hub_in:
+        return
+    raw_players, all_matched = resolve_raw_player_ports(out_ports, source_pattern, excluded_prefixes)
+    if not raw_players and not all_matched:
+        return
+    mon_inputs = resolve_hardware_playback_ports(in_ports, monitor_target)
+    disconnect_players_from_hardware(all_matched, mon_inputs, links)
+    by_client: Dict[str, List[str]] = {}
+    for p in raw_players:
+        by_client.setdefault(p.split(":", 1)[0], []).append(p)
+    for c_ports in by_client.values():
+        c_sorted = sorted(c_ports, key=jack_port_sort_key)
+        for idx, dst in enumerate(hub_in):
+            src = c_sorted[idx % len(c_sorted)]
+            if (src, dst) not in links:
+                HAL.connect_jack_ports(src, dst)
 
 def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str, str]]]]:
 

@@ -384,12 +384,13 @@ static fn_port_flags g_p_flags = NULL;
 static fn_port_get_all_connections g_p_conns = NULL;
 static fn_free g_p_free = NULL;
 static fn_activate g_p_act = NULL;
+static fn_connect g_p_conn = NULL;
+static fn_disconnect g_p_disc = NULL;
 static fn_set_port_reg_cb g_p_reg_cb = NULL;
 static fn_set_port_conn_cb g_p_conn_cb = NULL;
 static fn_on_shutdown g_p_shut_cb = NULL;
 static volatile uint64_t g_graph_epoch = 1;
 static volatile int g_probe_alive = 0;
-
 static void on_probe_port_reg(jack_port_id_t port, int reg, void *arg) {
     (void)port; (void)reg; (void)arg;
     __sync_fetch_and_add(&g_graph_epoch, 1);
@@ -449,6 +450,8 @@ int sb_jack_query_graph(const char *lib_path, const char *probe_name,
         g_p_conns   = (fn_port_get_all_connections)dlsym(g_probe_dl, "jack_port_get_all_connections");
         g_p_free    = (fn_free)dlsym(g_probe_dl, "jack_free");
         g_p_act     = (fn_activate)dlsym(g_probe_dl, "jack_activate");
+        g_p_conn    = (fn_connect)dlsym(g_probe_dl, "jack_connect");
+        g_p_disc    = (fn_disconnect)dlsym(g_probe_dl, "jack_disconnect");
         g_p_reg_cb  = (fn_set_port_reg_cb)dlsym(g_probe_dl, "jack_set_port_registration_callback");
         g_p_conn_cb = (fn_set_port_conn_cb)dlsym(g_probe_dl, "jack_set_port_connect_callback");
         g_p_shut_cb = (fn_on_shutdown)dlsym(g_probe_dl, "jack_on_shutdown");
@@ -508,7 +511,22 @@ int sb_jack_query_graph(const char *lib_path, const char *probe_name,
     return 0;
 }
 
+int sb_jack_native_link(const char *src, const char *dst, int do_connect) {
+    int rc = -1;
+    pthread_mutex_lock(&g_probe_mtx);
+    if (g_probe_cli && g_probe_alive) {
+        if (do_connect && g_p_conn) {
+            rc = g_p_conn(g_probe_cli, src, dst);
+        } else if (!do_connect && g_p_disc) {
+            rc = g_p_disc(g_probe_cli, src, dst);
+        }
+    }
+    pthread_mutex_unlock(&g_probe_mtx);
+    return rc;
+}
+
 typedef struct sb_hub_ctx {
+
     void *dl_handle;
     fn_client_open p_open;
     fn_client_close p_close;
@@ -710,6 +728,8 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                 ctypes.POINTER(ctypes.c_int),
             ]
             lib.sb_jack_query_graph.restype = ctypes.c_int
+            lib.sb_jack_native_link.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            lib.sb_jack_native_link.restype = ctypes.c_int
             lib.sb_jack_hub_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
             lib.sb_jack_hub_create.restype = ctypes.c_void_p
             lib.sb_jack_hub_destroy.argtypes = [ctypes.c_void_p]
@@ -745,6 +765,18 @@ def get_native_jack_graph_epoch() -> int:
     if helper is None:
         return 0
     return int(helper.sb_jack_get_graph_epoch())
+
+
+def native_jack_link(src: str, dst: str, connect: bool = True) -> Optional[bool]:
+    helper = _get_c_helper()
+    if helper is None:
+        return None
+    if _CACHED_GRAPH_DATA is None:
+        query_native_jack_graph()
+    rc = int(helper.sb_jack_native_link(src.encode("utf-8"), dst.encode("utf-8"), 1 if connect else 0))
+    if rc == 0:
+        return True
+    return None
 
 def query_native_jack_graph(force: bool = False):
     """Restituisce lo snapshot del grafo JACK; rilegge le porte solo se è arrivato un evento callback."""

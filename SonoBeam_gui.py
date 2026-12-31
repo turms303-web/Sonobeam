@@ -19,6 +19,11 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+from sonobeam_common import (
+    SonoBeamEventBus,
+    attach_players_to_hub_only,
+    broadcast_sonobeam_event,
+)
 from Sonobeam import (
     BACKUP_PATH,
     BASE_CONFIG_DIR,
@@ -35,14 +40,15 @@ from Sonobeam import (
     adapt_codec_to_tier,
     build_ffmpeg_pipeline,
     configure_netbsd_audio,
-        detect_ffmpeg_encoders,
+    detect_ffmpeg_encoders,
     detect_ffmpeg_jack_input,
     effective_output_params,
     effective_quality_summary,
     extract_ffmpeg_error_line,
     fetch_server_listeners,
+    get_active_voice_bus_name,
     get_jack_sample_rate,
-        initialize_config_env,
+    initialize_config_env,
     is_jack_running,
     is_pad_loopback_active,
     is_voice_lock_alive,
@@ -165,9 +171,14 @@ class VuMeterCanvas(tk.Canvas):
         self.label = label
         self.bar_w = width
         self.bar_h = height
+        self._last_drawn: tuple[float, float] | None = None
         self.draw(-96.0, -96.0)
 
     def draw(self, rms_db: float, peak_hold_db: float):
+        cur_pair = (round(rms_db, 1), round(peak_hold_db, 1))
+        if cur_pair == self._last_drawn:
+            return
+        self._last_drawn = cur_pair
         self.delete("all")
 
         norm = min(1.0, max(0.0, (rms_db + 60.0) / 60.0))
@@ -333,6 +344,7 @@ class SonoBeamTkApp:
         self.tx_preset_leds: dict[str, tuple[tk.Canvas, int]] = {}
         self.var_active_tx_preset_id = tk.StringVar(value="")
         self._suppress_manual_tier_reset = False
+        self._ui_event_bus = SonoBeamEventBus("gui_ui")
         self._build_ui()
         self._bind_manual_codec_traces()
         self._load_saved_startup_config()
@@ -1192,6 +1204,7 @@ class SonoBeamTkApp:
         except OSError:
             pass
 
+        broadcast_sonobeam_event("CLOCK_CHANGED")
         if is_jack_running():
             sync_jack_routing(self._build_broadcast_config(), force=True)
         if hasattr(self, "lbl_clock_status"):
@@ -1612,7 +1625,7 @@ class SonoBeamTkApp:
                 cfg_disk = self._build_broadcast_config()
             cfg_disk.jack_local_monitor = bool(self.var_jack_local_mon.get())
             save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
-            self._last_conf_mtime = os.path.getmtime(CONFIG_PATH)
+            broadcast_sonobeam_event("MON_CHANGED")
         except OSError:
             pass
 
@@ -2097,6 +2110,8 @@ class SonoBeamTkApp:
                 self._manual_override_active = False
         last_jack_route = time.monotonic()
         last_fallback_probe = time.monotonic()
+        self._voice_was_active = is_voice_lock_alive()
+        stream_event_bus = SonoBeamEventBus("gui_stream")
 
         def _rotate_rec_segment():
             nonlocal rec_fp, rec_part
@@ -2130,43 +2145,38 @@ class SonoBeamTkApp:
                         next_enc_retry = 0.0
                         _rotate_rec_segment()
 
-                if use_jack:
-                    from sonobeam_jack import get_native_jack_graph_epoch
-                    cur_ep = get_native_jack_graph_epoch()
-                    voice_alive = is_voice_lock_alive()
-                    voice_toggled = (voice_alive != getattr(self, "_voice_was_active", False))
-                    ep_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_stream_jack_epoch", -1))
-                    graph_changed = ep_changed and (now - getattr(self, "_last_stream_jack_sync_t", 0.0) >= 0.15)
-
-                    if "[TEST 440Hz" not in src_tag and (voice_toggled or graph_changed):
-                        self._last_stream_jack_epoch = cur_ep
-                        self._last_stream_jack_sync_t = now
-
-                        if not getattr(self, "_voice_was_active", False) and voice_alive:
-                            self._voice_was_active = True
-                        elif getattr(self, "_voice_was_active", False) and not voice_alive:
-                            self._voice_was_active = False
+                if use_jack and "[TEST 440Hz" not in src_tag:
+                    ev_list = stream_event_bus.drain_events()
+                    if ev_list:
+                        voice_alive = is_voice_lock_alive()
+                        if getattr(self, "_voice_was_active", False) and not voice_alive:
                             reloaded = load_full_config(CONFIG_PATH)
                             if reloaded is not None:
                                 mon_disk = bool(reloaded[1].jack_local_monitor)
                                 with self.state_lock:
                                     self.live_jack_local_mon = mon_disk
-                                try:
-                                    self.root.after(0, lambda m=mon_disk: self.var_jack_local_mon.set(m))
-                                except RuntimeError:
-                                    pass
                                 cfg.jack_local_monitor = mon_disk
-                                sync_jack_routing(cfg, force=True)
-                                continue
-
+                        self._voice_was_active = voice_alive
                         with self.state_lock:
                             cfg.clock_source = self.live_clock_source
                             cfg.jack_auto_connect_source = self.live_jack_auto_src
                             cfg.jack_source_pattern = self.live_jack_src_pattern or cfg.jack_source_pattern
                             cfg.jack_local_monitor = self.live_jack_local_mon
                             cfg.jack_monitor_target = self.live_jack_mon_target or cfg.jack_monitor_target
-                        sync_jack_routing(cfg)
-
+                        sync_jack_routing(cfg, force=True)
+                    else:
+                        from sonobeam_jack import get_native_jack_graph_epoch
+                        cur_ep = get_native_jack_graph_epoch()
+                        if cur_ep > 0 and cur_ep != getattr(self, "_last_stream_jack_epoch", -1):
+                            self._last_stream_jack_epoch = cur_ep
+                            with self.state_lock:
+                                auto_src = self.live_jack_auto_src
+                                src_pat = self.live_jack_src_pattern or cfg.jack_source_pattern
+                                mon_tgt = self.live_jack_mon_target or cfg.jack_monitor_target
+                            if auto_src:
+                                bus_b = get_active_voice_bus_name()
+                                excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                                attach_players_to_hub_only(src_pat, excl, mon_tgt)
 
                 if sender.consume_encoder_restart():
                     if enc_proc is not None:
@@ -2359,6 +2369,7 @@ class SonoBeamTkApp:
                         )
 
         finally:
+            stream_event_bus.close()
             if enc_proc:
                 stop_encoder_process(enc_proc)
                 enc_proc = None
@@ -2382,25 +2393,17 @@ class SonoBeamTkApp:
         j_src_pat = self.var_jack_src_pattern.get().strip()
         j_mon_tgt = self.var_jack_mon_target.get().strip()
 
-        voice_alive = is_voice_lock_alive()
-        was_voice_alive = getattr(self, "_ui_voice_was_alive", False)
-        if voice_alive or was_voice_alive:
-            self._ui_voice_was_alive = voice_alive
-            try:
-                mtime = os.path.getmtime(CONFIG_PATH)
-                if mtime != getattr(self, "_last_conf_mtime", 0.0):
-                    self._last_conf_mtime = mtime
-                    reloaded = load_full_config(CONFIG_PATH)
-                    if reloaded is not None:
-                        disk_mon = bool(reloaded[1].jack_local_monitor)
-                        if bool(self.var_jack_local_mon.get()) != disk_mon:
-                            self.var_jack_local_mon.set(disk_mon)
-                            if hasattr(self, "cv_jack_mon"):
-                                self.cv_jack_mon.itemconfig(
-                                    self.led_jack_mon, fill="#00FF00" if disk_mon else "#555555"
-                                )
-            except OSError:
-                pass
+        ui_events = self._ui_event_bus.drain_events()
+        if ui_events:
+            reloaded = load_full_config(CONFIG_PATH)
+            if reloaded is not None:
+                disk_mon = bool(reloaded[1].jack_local_monitor)
+                if bool(self.var_jack_local_mon.get()) != disk_mon:
+                    self.var_jack_local_mon.set(disk_mon)
+                    if hasattr(self, "cv_jack_mon"):
+                        self.cv_jack_mon.itemconfig(
+                            self.led_jack_mon, fill="#00FF00" if disk_mon else "#555555"
+                        )
 
         j_local_mon = bool(self.var_jack_local_mon.get())
 
@@ -2495,10 +2498,12 @@ class SonoBeamTkApp:
         self.root.after(40, self._poll_ui)
 
     def on_close(self):
+        self._ui_event_bus.close()
         try:
             HAL.apply_clock_source("audio", _safe_int(self.var_rate.get(), 48000, 8000, 192000))
         except Exception:
             pass
+
         self.stop_event.set()
         with self.state_lock:
             sender = self.active_sender

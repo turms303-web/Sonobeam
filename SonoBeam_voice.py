@@ -27,7 +27,10 @@ from sonobeam_common import (
     CONFIG_PATH as MAIN_CONFIG_PATH,
     VOICE_CONFIG_PATH,
     VOICE_LOCK_PATH,
+    SonoBeamEventBus,
     atomic_write_json,
+    attach_players_to_hub_only,
+    broadcast_sonobeam_event,
     config_file_lock,
     ensure_secure_config_dir,
     find_ffmpeg_bin,
@@ -913,6 +916,7 @@ class SonoBeamVoiceApp:
         cfg = self._collect_cfg()
         try:
             save_voice_config(cfg)
+            broadcast_sonobeam_event("VOICE_PARAM_CHANGED")
         except OSError:
             pass
         if self.bus_active:
@@ -984,6 +988,8 @@ class SonoBeamVoiceApp:
                 fp.write(str(os.getpid()))
         except OSError:
             pass
+        voice_event_bus = SonoBeamEventBus("voice")
+        broadcast_sonobeam_event("VOICE_ON")
 
         def _sync_detected_usb_mics(trigger_restart: bool) -> None:
             devs = detect_usb_audio_devices()
@@ -1165,23 +1171,33 @@ class SonoBeamVoiceApp:
                 else:
                     time.sleep(0.05)
 
-                from sonobeam_jack import get_native_jack_graph_epoch
-                cur_ep = get_native_jack_graph_epoch()
-                ep_changed = (cur_ep == 0) or (cur_ep != getattr(self, "_last_voice_jack_epoch", -1))
-                graph_changed = ep_changed and (now - getattr(self, "_last_voice_jack_sync_t", 0.0) >= 0.15)
-                cur_eq_mics = _detect_active_eq_mics() if graph_changed else getattr(self, "_last_eq_mics_seen", set())
-                eq_mics_changed = (cur_eq_mics != getattr(self, "_last_eq_mics_seen", None))
-                if eq_mics_changed:
-                    self._last_voice_jack_epoch = cur_ep
-                    self._last_voice_jack_sync_t = now
-                    self._last_eq_mics_seen = cur_eq_mics
-                    with self.state_lock:
-                        self.restart_requested = True
-                elif graph_changed:
-                    self._last_voice_jack_epoch = cur_ep
-                    self._last_voice_jack_sync_t = now
-                    cfg = self._collect_cfg()
-                    route_voice_bus_in_series(cfg, active=True)
+                ev_list = voice_event_bus.drain_events()
+                if ev_list:
+
+                    if any("CLOCK_" in ev for ev in ev_list):
+                        try:
+                            self.root.after(0, self._refresh_leds)
+                        except RuntimeError:
+                            pass
+                    if any("EQ_" in ev for ev in ev_list):
+                        cur_eq_mics = _detect_active_eq_mics()
+                        if cur_eq_mics != getattr(self, "_last_eq_mics_seen", None):
+                            self._last_eq_mics_seen = cur_eq_mics
+                            with self.state_lock:
+                                self.restart_requested = True
+                    else:
+                        cfg = self._collect_cfg()
+                        route_voice_bus_in_series(cfg, active=True, force=True)
+
+                else:
+                    from sonobeam_jack import get_native_jack_graph_epoch
+                    cur_ep = get_native_jack_graph_epoch()
+                    if cur_ep > 0 and cur_ep != getattr(self, "_last_voice_jack_epoch", -1):
+                        self._last_voice_jack_epoch = cur_ep
+                        cfg = self._collect_cfg()
+                        bus_b = cfg.jack_bus_name.strip() or "SonoBeam_VoiceBus"
+                        excl = (f"{bus_b}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", f"{cfg.capture_target_prefix}:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                        attach_players_to_hub_only(cfg.music_source_pattern, excl, cfg.monitor_target_prefix)
 
         finally:
             if proc is not None:
@@ -1209,11 +1225,13 @@ class SonoBeamVoiceApp:
                 restore_monitor_override=bool(self.initial_main_monitor),
             )
 
+            voice_event_bus.close()
             try:
                 if os.path.lexists(VOICE_LOCK_PATH):
                     os.remove(VOICE_LOCK_PATH)
             except OSError:
                 pass
+            broadcast_sonobeam_event("VOICE_OFF")
 
             with self.state_lock:
 
@@ -1245,11 +1263,6 @@ class SonoBeamVoiceApp:
                 8, 9, text=f"VOCE PEAK: {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
             )
 
-        no_sc = (_get_active_clock_source() == "system")
-        if hasattr(self, "chk_voice_mon"):
-            self.chk_voice_mon.config(state="disabled" if no_sc else "normal")
-        if hasattr(self, "chk_voice_no_voice"):
-            self.chk_voice_no_voice.config(state="disabled" if no_sc else "normal")
         self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
         self.root.after(60, self._poll_status)
 
