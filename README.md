@@ -15,7 +15,18 @@
 
 ---
 
+## Tool Consigliato per Librerie `.opus` — The-Opus-Cleaner-Hi-Fi
+
+Per tirare fuori il massimo da **SonoBeam** quando trasmetti librerie in formato **`.opus`** (sia da file locali che dai file registrati localmente durante le dirette), è **caldamente consigliato** pre-processare i brani con **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)**:
+
+* **Perché è fondamentale per SonoBeam**: molti file `.opus` scaricati o codificati con tool di terze parti contengono un valore di **Output Gain** non nullo nell'header Opus o tag ReplayGain/R128 che forzano il player (Strawberry, VLC, mpv, browser) ad attenuare o amplificare artificialmente il segnale prima ancora che entri nel patchbay `SonoBeam_Hub`.
+* **Azzeramento Header & Misurazione EBU R128 Reale**: attraverso il bitstream filter lossless `-bsf:a opus_metadata=gain=0` e la rimozione integrale dei metadati accessori (`-map_metadata -1 -map_metadata:s:a -1`), riporta l'header a `0 dB` **senza alcuna ricodifica** (`-c:a copy`), garantendo che il flusso audio che entra nella catena **32-bit float** di SonoBeam sia 100% fedelmente all'originale e che il misuratore **EBU R128** (`Momentary LUFS` / `Integrated LUFS` / `True Peak`) rifletta la loudness reale del brano.
+* *(Nota: l'utility sovrascrive i file elaborati rimuovendo copertine e tag; esegui il cleaning su una copia dedicata alla messa in onda radiofonica se desideri conservare i tag nella libreria personale).*
+
+---
+
 ## Architettura dei File
+
 
 * **`sonobeam_jack.py`**: ponte nativo `libjack` a **32-bit float (`f32le`)** con callback real-time in **C puro lock-free** (`libsonobeam_jack_*.so`, compilato automaticamente al primo avvio in `~/.config/sonobeam/`). Permette a `Sonobeam.py`, `SonoBeam_eq.py` e `SonoBeam_voice.py` di registrare porte audio JACK/PipeWire native senza toccare il GIL di Python e aggirando i limiti del demuxer `-f jack` di `ffmpeg` su PipeWire.
 * **`sonobeam_hal.py`**: *Hardware & OS Abstraction Layer* che rileva automaticamente il sistema operativo (`sys.platform`) e astrae configurazione dispositivi, rilevamento microfoni USB, argomenti demuxer di `ffmpeg`, driver `jackd` e bridge PipeWire per **NetBSD**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
@@ -48,12 +59,12 @@ pkgin install ffmpeg6 jack gst-plugins1-jack dbus py311-Tk
 ```
 
 ### 2. Kubuntu / Linux (`PipeWire` nativo `pw-link` / `libjack` 32-bit Float)
-Su **Kubuntu** (22.10 / 24.04 / 26.04 LTS), PipeWire e la libreria client `libjack.so.0` (`pipewire-jack`) sono già integrati nel sistema. SonoBeam utilizza direttamente **`pw-link`**, **`pw-metadata`** e il ponte C nativo lock-free (`sonobeam_jack.py`, compilato al primo avvio con `gcc`) per lavorare a **32-bit float (`F32P`)** senza richiedere `pw-jack`, `jackd` né `jack-tools`:
+Su **Kubuntu** (22.10 / 24.04 / 26.04 LTS), PipeWire e la libreria client `libjack.so.0` (`pipewire-jack`) sono già integrati nel sistema. SonoBeam utilizza direttamente **`pw-link`**, **`pw-metadata`** e il ponte C nativo lock-free (`sonobeam_jack.py`, compilato al primo avvio con `gcc`) per lavorare esclusivamente a **32-bit float (`F32P`)** senza richiedere `pw-jack`, `jackd` né `jack-tools`:
 ```sh
 sudo apt update
 sudo apt install ffmpeg gcc python3-tk dbus-x11 alsa-utils
 ```
-Avviando normalmente `python3 SonoBeam_gui.py`, su Kubuntu è attivo di default il backend **`PipeWire / JACK Nativo [32-bit Float f32le]`** nella scheda *JACK & Ascolto Locale*: il patchbay persistente **`SonoBeam_Hub`** aggancia automaticamente **qualsiasi player audio o browser attivo** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave, anche se lasciati sull'uscita predefinita di sistema, dando precedenza automatica a Strawberry solo se sono aperti più player contemporaneamente), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
+Avviando normalmente `python3 SonoBeam_gui.py`, su Kubuntu il vecchio backend **ALSA 16-bit è stato dismesso e rimosso dall'interfaccia** a favore dell'unico motore nativo **`PipeWire / JACK Nativo [32-bit Float f32le — SonoBeam_Hub]`** nella scheda *JACK & Ascolto Locale* (ALSA resta impiegato solo internamente per l'accesso diretto ai microfoni USB `hw:X,0` nella Regia Vocale / EQ e per identificare le uscite hardware `alsa_output.*` su PipeWire). Il patchbay persistente **`SonoBeam_Hub`** aggancia automaticamente **qualsiasi player audio o browser attivo** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave, anche se lasciati sull'uscita predefinita di sistema, dando precedenza automatica a Strawberry solo se sono aperti più player contemporaneamente), instrada l'ascolto locale simultaneo verso le casse (`alsa_output.*`) e gestisce l'inserimento in serie di `SonoBeam_VoiceBus` ed `SonoBeam_EQ_Music` senza bisogno di avviare `jackd` né `pw-jack`.
 
 ### 3. FreeBSD (`OSS /dev/dsp` / `jackd -d oss`)
 ```sh
@@ -145,7 +156,7 @@ exec dbus-launch --exit-with-session startxfce4
 1. Apri la scheda **JACK & Ascolto Locale** in `SonoBeam_gui.py`.
 2. Seleziona il backend **PipeWire / JACK Audio Server [32-bit Float f32le]** (su Kubuntu/Linux è già attivo di default; su BSD seleziona il driver `sun`, `oss` o `sndio` e clicca su **Avvia Server JACK**).
 3. Spunta sia **Auto-connetti Sorgente** sia **Ascolto Locale Simultaneo**.
-4. Nel tuo **player audio o browser** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave): su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit**; su BSD seleziona **JACK Audio Connection Kit** (oppure usa `/dev/pad0` su NetBSD per player privi di JACK). Lascia disattivati ReplayGain/EBU R128 ed equalizzatore del player per un percorso **100% bit-transparent** fino all'encoder.
+4. Nel tuo **player audio o browser** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, Firefox, Chromium/Chrome/Brave): su Kubuntu puoi lasciare l'uscita su **Predefinito** (PipeWire) oppure scegliere **JACK Audio Connection Kit**; su BSD seleziona **JACK Audio Connection Kit** (oppure usa `/dev/pad0` su NetBSD per player privi di JACK). Lascia disattivati ReplayGain/EBU R128 ed equalizzatore del player (e pulisci eventuali librerie `.opus` con **[The-Opus-Cleaner-Hi-Fi](https://github.com)**) per un percorso **100% bit-transparent** fino all'encoder.
 5. Avvia la riproduzione nel player e clicca su **AVVIA STREAM** in SonoBeam:
    * L'audio viaggia a **32-bit float** attraverso il patchbay persistente **`SonoBeam_Hub`** direttamente dentro `ffmpeg` senza troncamenti a 16 bit.
    * Contemporaneamente ascolti il flusso sulle tue casse o cuffie locali (`system:playback` / `alsa_output.*`).

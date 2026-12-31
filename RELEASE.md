@@ -11,13 +11,23 @@ Release multi-piattaforma (**v1.2.0**) di **SonoBeam Fortezza**, lo studio di tr
 * **Supporto Multi-Player & Browser Universale (Audio + D-Bus MPRIS)**: SonoBeam non è più vincolato a un singolo player. Il router JACK/PipeWire (`SonoBeam_Hub`) e il polling dei metadati D-Bus (`org.mpris.MediaPlayer2.*`) rilevano e agganciano automaticamente qualsiasi player audio o browser attivo (**Strawberry**, **VLC**, **Audacious**, **Rhythmbox**, **Clementine**, **Elisa**, **DeaDBeeF**, **Spotify**, **mpv**, **Firefox**, **Chromium/Chrome/Brave**, GStreamer), assegnando precedenza automatica a Strawberry solo quando sono aperti più player contemporaneamente.
 * **Client Nativo `libjack` a 32-bit Float con Callback C Lock-Free (`sonobeam_jack.py`)**: introdotto un ponte C puro (`libsonobeam_jack_*.so`, compilato automaticamente in `~/.config/sonobeam/`) che gestisce il callback real-time audio senza acquisire il GIL di Python. Garantisce cattura e routing nativi a **32-bit float (`F32P`)** su PipeWire-JACK (`SonoBeam_Capture`, `SonoBeam_EQ_*`, `SonoBeam_VoiceBus_*`) senza `pw-jack`, senza crash `SEGV` allo stop/chiusura e con pipeline `ffmpeg` a bassissima latenza (`-fflags nobuffer -probesize 32 -analyzeduration 0 -flush_packets 1`).
 * **Nuovo Hardware & OS Abstraction Layer (`sonobeam_hal.py`)**: introdotto un livello di astrazione nativo che rileva automaticamente il sistema operativo (`sys.platform`) e instrada le chiamate di configurazione hardware, il rilevamento dei microfoni USB, i demuxer di `ffmpeg` e i driver del server JACK verso il backend specifico (`NetBSDHAL`, `FreeBSDHAL`, `OpenBSDHAL`, `LinuxHAL`).
-* **Supporto Nativo Kubuntu / PipeWire (`pw-link` / `pw-metadata`)**: integrazione diretta con `pw-link`, `pw-metadata` e rilevamento automatico delle casse `alsa_output.*` per l'ascolto locale simultaneo, senza richiedere `jackd` né `jack-tools`.
+* **Supporto Nativo Kubuntu / PipeWire (`pw-link` / `pw-metadata`) & Dismissione ALSA 16-bit**: integrazione diretta con `pw-link`, `pw-metadata` e rilevamento automatico delle casse `alsa_output.*` per l'ascolto locale simultaneo, senza richiedere `jackd` né `jack-tools`. Su Linux/Kubuntu il vecchio backend di cattura ALSA a 16-bit è stato rimosso dall'interfaccia a favore dell'unico motore nativo **PipeWire / JACK a 32-bit float** (`ALSA` rimane utilizzato solo internamente per l'accesso diretto ai microfoni USB `hw:X,0` e per i nodi hardware `alsa_output.*`).
 * **Supporto Nativo FreeBSD (OSS) & OpenBSD (`sndio`)**: integrazione diretta con `/dev/dsp*` (`/dev/sndstat`, `jackd -d oss`) su FreeBSD e con `snd/0` (`sndioctl`, `jackd -d sndio`) su OpenBSD.
 * **Uscita Monitor Locale Dedicata senza Ritorno Voce (`SonoBeam_VoiceBus_Mon` / `No Voce Mon`)**: aggiunta nella Regia Vocale (`SonoBeam_voice.py`) una seconda uscita JACK indipendente (`SonoBeam_VoiceBus_Mon`) che invia verso `system:playback` / `alsa_output.*` **solo il segnale musicale** (già attenuato dall'Auto-Ducking quando parli), lasciando il mix completo `Musica + Mic 1 + Mic 2` esclusivamente su `SonoBeam_VoiceBus_Out` -> `SonoBeam_Capture`.
 
 ---
 
+## Tool Consigliato per Massimizzare la Fedeltà Opus — The-Opus-Cleaner-Hi-Fi
+
+Per sfruttare al 100% la catena **bit-transparent a 32-bit float** e il misuratore **EBU R128** di SonoBeam con librerie musicali o registrazioni in formato **`.opus`**, si consiglia caldamente di affiancare **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)**:
+
+* **Azzeramento Lossless dell'Output Gain (`-bsf:a opus_metadata=gain=0`)**: rimuove l'offset di volume scritto nell'header dello stream `.opus` e i tag ReplayGain/R128 (`-map_metadata -1 -map_metadata:s:a -1`) tramite copia diretta (`-c:a copy`) senza alcuna ricodifica.
+* **Loudness EBU R128 Non Alterata**: evita attenuzioni o boost involontari applicati dai decoder dei player, garantendo che i valori `Momentary LUFS`, `Integrated LUFS` e `True Peak` letti da SonoBeam rispecchino la dinamica reale del master originale.
+
+---
+
 ## Novità e Miglioramenti (v1.1.1)
+
 
 * **Uscita Monitor Locale Dedicata senza Ritorno Voce (`SonoBeam_VoiceBus_Mon` / `No Voce Mon`)**: aggiunta nella Regia Vocale (`SonoBeam_voice.py`) una seconda uscita JACK indipendente (`SonoBeam_VoiceBus_Mon`) che invia verso `system:playback` **solo il segnale musicale** (già attenuato dall'Auto-Ducking quando parli), lasciando il mix completo `Musica + Mic 1 + Mic 2` esclusivamente su `SonoBeam_VoiceBus_Out` -> `SonoBeam_Capture`. Elimina completamente il ritorno in cuffia della propria voce e qualsiasi rischio di feedback/Larsen.
 * **Modulo Condiviso Unificato (`sonobeam_common.py`)**: centralizzate in un unico modulo le primitive di file locking inter-processo (`fcntl.flock`), le scritture atomiche su filesystem, il rilevamento con cache del binario `ffmpeg`, l'ordinamento delle porte stereo JACK (`L/R`) e il parsing unificato del grafo `jack_lsp -c -p`.
