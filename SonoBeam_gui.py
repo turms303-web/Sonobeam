@@ -1730,8 +1730,9 @@ class SonoBeamTkApp:
     def _sync_jack_monitor_to_disk(self):
         mon_on = bool(self.var_jack_local_mon.get())
         try:
+            from sonobeam_jack import ensure_persistent_jack_hub, update_hub_voice_ctrl
+            ensure_persistent_jack_hub("SonoBeam_Hub")
             if not is_voice_lock_alive():
-                from sonobeam_jack import update_hub_voice_ctrl
                 update_hub_voice_ctrl(
                     mic1_active=False,
                     mic2_active=False,
@@ -1759,6 +1760,8 @@ class SonoBeamTkApp:
             broadcast_sonobeam_event("MON_CHANGED")
         except OSError:
             pass
+        if is_jack_running():
+            sync_jack_routing(self._build_broadcast_config(), force=True)
 
     def _apply_jack_routing_now(self):
 
@@ -2086,6 +2089,8 @@ class SonoBeamTkApp:
                 )
         except Exception:
             pass
+        if is_jack_running():
+            sync_jack_routing(self._build_broadcast_config(), force=True)
 
     def _save_all_config(self):
         try:
@@ -2621,11 +2626,22 @@ class SonoBeamTkApp:
         eco_on = bool(self.var_eco_mode.get())
         is_mono = (self.var_channels.get() == "1")
         is_jack_be = (self.var_capture_backend.get().lower() == "jack")
+        if is_jack_be and not self.streaming:
+            from sonobeam_jack import get_native_jack_graph_epoch
+            cur_ep = get_native_jack_graph_epoch()
+            if cur_ep > 0 and cur_ep != getattr(self, "_last_idle_jack_epoch", -1):
+                self._last_idle_jack_epoch = cur_ep
+                if j_auto_src:
+                    bus_b = get_active_voice_bus_name()
+                    excl = (f"{self.var_jack_client.get().strip() or 'SonoBeam_Capture'}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                    attach_players_to_hub_only(j_src_pat, excl, j_mon_tgt)
+
         if eco_on and is_jack_be:
             from sonobeam_jack import get_hub_peaks_db
             hub_ml, hub_mr, _ = get_hub_peaks_db()
             self.vu_left.draw(hub_ml, hub_ml)
             self.vu_right.draw(-96.0 if is_mono else hub_mr, -96.0 if is_mono else hub_mr)
+
         elif eco_on:
             self.vu_left.draw(-96.0, -96.0)
             self.vu_right.draw(-96.0, -96.0)

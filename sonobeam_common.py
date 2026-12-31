@@ -314,7 +314,14 @@ def resolve_raw_player_ports(
 
     matched = [p for p in candidates if src_rx.search(p)]
     if not matched:
-        return [], []
+        app_candidates = [
+            p for p in candidates
+            if not HAL.is_hardware_playback_port(p)
+            and not p.lower().startswith(("midi", "dummy", "freewheel"))
+        ]
+        if not app_candidates:
+            return [], []
+        matched = app_candidates
 
     selected = sorted(
         [p for p in matched if allow_hw or not HAL.is_hardware_input_port(p)],

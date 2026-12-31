@@ -803,8 +803,8 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         b_l *= h->lim_gain;
         b_r *= h->lim_gain;
 
-        float mon_l = vc->monitor_enable ? (ducked_ml + (vc->monitor_exclude_voice ? 0.0f : v_l)) : 0.0f;
-        float mon_r = vc->monitor_enable ? (ducked_mr + (vc->monitor_exclude_voice ? 0.0f : v_r)) : 0.0f;
+        float mon_l = ducked_ml + (vc->monitor_exclude_voice ? 0.0f : v_l);
+        float mon_r = ducked_mr + (vc->monitor_exclude_voice ? 0.0f : v_r);
 
         if (out_b[0]) out_b[0][s] = (float)m_l;
         if (out_b[1]) out_b[1][s] = (float)m_r;
