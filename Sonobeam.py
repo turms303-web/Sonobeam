@@ -189,6 +189,7 @@ class BroadcastConfig:
     record_local: bool = False
     record_path: str = "broadcast_live.opus"
     song_title: str = "Artista - Titolo Brano"
+    eco_low_cpu: bool = True
 
 @dataclass
 class VuMeterState:
@@ -807,7 +808,21 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
                 aresample_opts.append(f"dither_method={cfg.dither_method}")
         out_chain.append("aresample=" + ":".join(aresample_opts))
 
-    if out_chain:
+    if cfg.eco_low_cpu:
+        if out_chain:
+            cmd += [
+                "-filter_complex",
+                f"[0:a]{','.join(out_chain)}[enc]",
+                "-map",
+                "[enc]",
+                "-ar",
+                str(out_rate),
+                "-ac",
+                str(out_ch),
+            ]
+        else:
+            cmd += ["-map", "0:a", "-ar", str(out_rate), "-ac", str(out_ch)]
+    elif out_chain:
         filter_complex = (
             f"[0:a]{','.join(out_chain)}[enc];"
             f"[0:a]ebur128=peak=true:metadata=0,anullsink"
@@ -1784,6 +1799,8 @@ def main():
     parser.add_argument("--blk-ms", type=int, default=None)
     parser.add_argument("--record", default=None)
     parser.add_argument("--title", default=None)
+    parser.add_argument("--eco", action="store_true", help="Modalità Low-CPU (disattiva EBU R128 — default)")
+    parser.add_argument("--ebur128", action="store_true", help="Attiva misuratore EBU R128 (solo fase di testing)")
 
     args = parser.parse_args()
 
@@ -1885,8 +1902,13 @@ def main():
     manual_cli_title = args.title is not None
     if manual_cli_title:
         cfg.song_title = args.title
+    if args.eco:
+        cfg.eco_low_cpu = True
+    if args.ebur128:
+        cfg.eco_low_cpu = False
 
     def _open_rec_segment(base_path: str, part_idx: int):
+
         if not cfg.record_local or not base_path:
             return None
         stem, ext = os.path.splitext(base_path)

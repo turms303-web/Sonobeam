@@ -344,6 +344,7 @@ class SonoBeamTkApp:
         self.var_auto_dbus = tk.BooleanVar(value=True)
         self.var_record = tk.BooleanVar(value=False)
         self.var_rec_path = tk.StringVar(value="broadcast_live.opus")
+        self.var_eco_mode = tk.BooleanVar(value=True)
         self.codec_leds: dict[str, tuple[tk.Canvas, int]] = {}
         self.tx_preset_leds: dict[str, tuple[tk.Canvas, int]] = {}
         self.var_active_tx_preset_id = tk.StringVar(value="")
@@ -432,14 +433,39 @@ class SonoBeamTkApp:
         self.vu_right.pack(padx=8, pady=(0, 6))
 
         f_lufs = ttk.Frame(vu_frame)
-        f_lufs.pack(fill="x", padx=8, pady=(2, 8))
+        f_lufs.pack(fill="x", padx=8, pady=(2, 4))
         self.lbl_ebur128 = tk.Label(
             f_lufs,
-            text="EBU R128 (ffmpeg): Momentary -70.0 LUFS | Integrated -70.0 LUFS | Zero-PCM Passthrough",
+            text="EBU R128 (ffmpeg): Disattivato — Modalità Eco / Low-CPU attiva",
             font=("Arial", 8, "bold"),
             fg="#0055aa",
         )
         self.lbl_ebur128.pack(side="left", anchor="w")
+
+        f_ebu_box = ttk.LabelFrame(vu_frame, text="Controllo Misuratore EBU R128 (Modalità Test)")
+        f_ebu_box.pack(fill="x", padx=8, pady=(2, 6))
+
+        self.btn_ebu_toggle = tk.Button(
+            f_ebu_box,
+            text="ATTIVA EBU R128 (Solo Test)",
+            command=self._toggle_ebur128_test,
+            bg="#d97706",
+            fg="#ffffff",
+            activebackground="#b45309",
+            activeforeground="#ffffff",
+            font=("Arial", 8, "bold"),
+            padx=10,
+            pady=3,
+        )
+        self.btn_ebu_toggle.pack(side="left", padx=(6, 8), pady=4)
+
+        tk.Label(
+            f_ebu_box,
+            text="Default disabilitato (risparmia CPU). Usare solo in fase di testing:\nper avviare o fermare la lettura EBU occorre riavviare lo stream intero.",
+            font=("Arial", 7, "italic"),
+            fg="#444444",
+            justify="left",
+        ).pack(side="left", padx=(0, 6), pady=2)
 
         meta_frame = ttk.LabelFrame(top_split, text="Metadati Live (D-Bus Strawberry & ICY) & Registrazione")
         meta_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
@@ -784,12 +810,14 @@ class SonoBeamTkApp:
 
         f_bypass = ttk.LabelFrame(tab_dsp, text="Percorso Segnale & Bit-Perfect")
         f_bypass.pack(fill="x", padx=10, pady=4)
+
         self.cv_res_bypass, self.led_res_bypass, _ = self._make_led_check(
             f_bypass,
             "Bypass Resampler (resample.disable = true — bit-perfect diretto quando il sample rate coincide)",
             self.var_res_bypass,
             "dsp-resample",
         )
+
 
         f_soxr = ttk.LabelFrame(tab_dsp, text="Parametri Filtro Polifase SoXR (Controllo Ringing & Fase)")
         f_soxr.pack(fill="x", padx=10, pady=4)
@@ -1365,7 +1393,19 @@ class SonoBeamTkApp:
             )
         self._set_tech_detail(tech_key)
 
+    def _toggle_ebur128_test(self):
+        new_eco = not bool(self.var_eco_mode.get())
+        self.var_eco_mode.set(new_eco)
+        self._refresh_leds_and_ui()
+        if self.streaming:
+            messagebox.showinfo(
+                "Riavvio Stream Richiesto",
+                "Impostazione EBU R128 aggiornata.\n\n"
+                "Per rendere effettiva la modifica sul motore audio occorre fermare e riavviare lo stream intero.",
+            )
+
     def _refresh_leds_and_ui(self):
+
         active_c = self.var_codec.get().lower()
         for k, (cv, led) in self.codec_leds.items():
             cv.itemconfig(led, fill="#00FF00" if k == active_c else "#555555")
@@ -1397,6 +1437,20 @@ class SonoBeamTkApp:
                 self.var_dither_method.set("none")
             self.cb_dith.config(state="readonly" if dith_eligible else "disabled")
 
+
+        if hasattr(self, "btn_ebu_toggle"):
+            if self.var_eco_mode.get():
+                self.btn_ebu_toggle.configure(
+                    text="ATTIVA EBU R128 (Solo Test)",
+                    bg="#d97706",
+                    activebackground="#b45309",
+                )
+            else:
+                self.btn_ebu_toggle.configure(
+                    text="DISATTIVA EBU R128 (Torna Eco)",
+                    bg="#b45309",
+                    activebackground="#92400e",
+                )
 
         if hasattr(self, "cv_dbus"):
             self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
@@ -1831,7 +1885,9 @@ class SonoBeamTkApp:
             record_local=bool(self.var_record.get()),
             record_path=self.var_rec_path.get().strip() or "broadcast_netbsd.opus",
             song_title=self.var_title.get().strip() or "Artista - Titolo Brano",
+            eco_low_cpu=bool(self.var_eco_mode.get()),
         )
+
         _, _, eff_br = effective_output_params(cfg_obj)
         cfg_obj.bitrate_kbps = eff_br
         return cfg_obj
@@ -1893,6 +1949,7 @@ class SonoBeamTkApp:
             self.var_record.set(cfg.record_local)
             self.var_rec_path.set(cfg.record_path)
             self.var_title.set(cfg.song_title)
+            self.var_eco_mode.set(getattr(cfg, "eco_low_cpu", True))
         finally:
 
             self._suppress_manual_tier_reset = False
@@ -2398,16 +2455,31 @@ class SonoBeamTkApp:
         j_mon_tgt = self.var_jack_mon_target.get().strip()
 
         ui_events = self._ui_event_bus.drain_events()
-        if ui_events:
-            reloaded = load_full_config(CONFIG_PATH)
-            if reloaded is not None:
-                disk_mon = bool(reloaded[1].jack_local_monitor)
-                if bool(self.var_jack_local_mon.get()) != disk_mon:
-                    self.var_jack_local_mon.set(disk_mon)
-                    if hasattr(self, "cv_jack_mon"):
-                        self.cv_jack_mon.itemconfig(
-                            self.led_jack_mon, fill="#00FF00" if disk_mon else "#555555"
-                        )
+        if ui_events and not getattr(self, "_ui_reload_busy", False):
+            self._ui_reload_busy = True
+
+            def _reload_mon_bg():
+                try:
+                    reloaded = load_full_config(CONFIG_PATH)
+                    if reloaded is not None:
+                        disk_mon = bool(reloaded[1].jack_local_monitor)
+
+                        def _apply_mon():
+                            if bool(self.var_jack_local_mon.get()) != disk_mon:
+                                self.var_jack_local_mon.set(disk_mon)
+                                if hasattr(self, "cv_jack_mon"):
+                                    self.cv_jack_mon.itemconfig(
+                                        self.led_jack_mon, fill="#00FF00" if disk_mon else "#555555"
+                                    )
+
+                        try:
+                            self.root.after(0, _apply_mon)
+                        except RuntimeError:
+                            pass
+                finally:
+                    self._ui_reload_busy = False
+
+            threading.Thread(target=_reload_mon_bg, daemon=True).start()
 
         j_local_mon = bool(self.var_jack_local_mon.get())
 
@@ -2426,40 +2498,51 @@ class SonoBeamTkApp:
             st_txt = self.status_text
             conn = self.connected_flag
 
+        eco_on = bool(self.var_eco_mode.get())
         is_mono = (self.var_channels.get() == "1")
-        self.vu_left.draw(rms_l, pk_l)
-        self.vu_right.draw(-96.0 if is_mono else rms_r, -96.0 if is_mono else pk_r)
+        if eco_on:
+            self.vu_left.draw(-96.0, -96.0)
+            self.vu_right.draw(-96.0, -96.0)
+        else:
+            self.vu_left.draw(rms_l, pk_l)
+            self.vu_right.draw(-96.0 if is_mono else rms_r, -96.0 if is_mono else pk_r)
 
         if hasattr(self, "lbl_ebur128"):
-            c_act = self.var_codec.get().lower()
-            is_jack_be = (self.var_capture_backend.get().lower() == "jack")
-            in_r = str(self.jack_sample_rate_cached or self.var_rate.get()) if is_jack_be else self.var_rate.get()
-            out_r = "48000" if c_act == "opus" else (self.var_flac_rate.get() if c_act == "flac" else (self.var_wav_rate.get() if c_act == "wav" else in_r))
-            rate_diff = (in_r != out_r)
-            soxr_active = rate_diff or (not self.var_res_bypass.get())
-            is_s24 = (c_act == "wav" and self.var_wav_fmt.get() == "pcm_s24le") or (c_act == "flac" and is_jack_be)
-            is_int_lossless = (c_act == "flac") or (c_act == "wav" and self.var_wav_fmt.get() != "pcm_f32le")
-            reduces_bits = is_jack_be and is_int_lossless
-            dith_active = (
-                (self.var_dither_method.get() != "none")
-                and is_int_lossless
-                and (is_jack_be or not is_s24)
-                and (rate_diff or reduces_bits)
-            )
-            if soxr_active and dith_active:
-                path_tag = "DSP SoXR + Dither Active"
-            elif soxr_active:
-                path_tag = "DSP SoXR Active" if not rate_diff else "DSP SoXR Resample"
-            elif dith_active:
-                path_tag = "Bit-Depth Dither Active"
-            elif reduces_bits:
-                path_tag = "Bit-Depth Convert (24-bit)" if is_s24 else "Bit-Depth Convert (16-bit)"
+            if eco_on:
+                self.lbl_ebur128.configure(
+                    text="EBU R128 (ffmpeg): Disattivato — Modalità Eco / Low-CPU attiva"
+                )
             else:
-                path_tag = "Bit-Transparent Bypass"
+                c_act = self.var_codec.get().lower()
+                is_jack_be = (self.var_capture_backend.get().lower() == "jack")
+                in_r = str(self.jack_sample_rate_cached or self.var_rate.get()) if is_jack_be else self.var_rate.get()
+                out_r = "48000" if c_act == "opus" else (self.var_flac_rate.get() if c_act == "flac" else (self.var_wav_rate.get() if c_act == "wav" else in_r))
+                rate_diff = (in_r != out_r)
+                soxr_active = rate_diff or (not self.var_res_bypass.get())
+                is_s24 = (c_act == "wav" and self.var_wav_fmt.get() == "pcm_s24le") or (c_act == "flac" and is_jack_be)
+                is_int_lossless = (c_act == "flac") or (c_act == "wav" and self.var_wav_fmt.get() != "pcm_f32le")
+                reduces_bits = is_jack_be and is_int_lossless
+                dith_active = (
+                    (self.var_dither_method.get() != "none")
+                    and is_int_lossless
+                    and (is_jack_be or not is_s24)
+                    and (rate_diff or reduces_bits)
+                )
+                if soxr_active and dith_active:
+                    path_tag = "DSP SoXR + Dither Active"
+                elif soxr_active:
+                    path_tag = "DSP SoXR Active" if not rate_diff else "DSP SoXR Resample"
+                elif dith_active:
+                    path_tag = "Bit-Depth Dither Active"
+                elif reduces_bits:
+                    path_tag = "Bit-Depth Convert (24-bit)" if is_s24 else "Bit-Depth Convert (16-bit)"
+                else:
+                    path_tag = "Bit-Transparent Bypass"
 
-            self.lbl_ebur128.configure(
-                text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | {path_tag}"
-            )
+                self.lbl_ebur128.configure(
+                    text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | {path_tag}"
+                )
+
 
         self.lbl_status.configure(
 
@@ -2499,7 +2582,7 @@ class SonoBeamTkApp:
                 fg="#2ea043" if self.streaming and self.listeners_text not in ("Standby", "N/D") else "#8b949e",
             )
 
-        self.root.after(40, self._poll_ui)
+        self.root.after(100, self._poll_ui)
 
     def on_close(self):
         self._ui_event_bus.close()

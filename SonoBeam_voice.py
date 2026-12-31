@@ -79,7 +79,7 @@ class VoiceMixerConfig:
     duck_reduction_db: float = -12.0
     duck_attack_ms: float = 20.0
     duck_release_ms: float = 450.0
-
+    eco_low_cpu: bool = True
 
 def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
     with config_file_lock():
@@ -478,8 +478,14 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
             fc.append(f"[{idx_in}:a]{','.join(filters)}{node}")
             mic_nodes.append(node)
 
-        if len(mic_nodes) == 1:
-
+        if cfg.eco_low_cpu:
+            if len(mic_nodes) == 1:
+                fc.append(f"{mic_nodes[0]}anull[voice_bus]")
+            else:
+                fc.append(
+                    f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0[voice_bus]"
+                )
+        elif len(mic_nodes) == 1:
             fc.append(
                 f"{mic_nodes[0]}astats=metadata=1:reset=30:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
@@ -489,7 +495,6 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
                 f"{''.join(mic_nodes)}amix=inputs={len(mic_nodes)}:duration=longest:normalize=0,"
                 f"astats=metadata=1:reset=30:measure_overall=1:measure_perchannel=0,"
                 f"ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[voice_bus]"
-
             )
 
         if cfg.duck_enable:
@@ -638,7 +643,7 @@ class SonoBeamVoiceApp:
         self.var_duck_red = tk.StringVar(value=f"{self.cfg.duck_reduction_db:.1f}")
         self.var_duck_att = tk.StringVar(value=f"{self.cfg.duck_attack_ms:.0f}")
         self.var_duck_rel = tk.StringVar(value=f"{self.cfg.duck_release_ms:.0f}")
-
+        self.var_eco_mode = tk.BooleanVar(value=getattr(self.cfg, "eco_low_cpu", True))
         self._build_ui()
         self._refresh_leds()
         self._poll_status()
@@ -821,11 +826,36 @@ class SonoBeamVoiceApp:
         f_st = ttk.LabelFrame(self.root, text="Livello Bus Voce & Stato Connessioni JACK")
         f_st.pack(fill="both", expand=True, padx=10, pady=(4, 8))
 
+        f_v_eco = ttk.Frame(f_st)
+        f_v_eco.pack(fill="x", padx=8, pady=(4, 2))
+
+        self.btn_voice_vu_toggle = tk.Button(
+            f_v_eco,
+            text="ATTIVA VU VOCE (Solo Test)",
+            command=self._toggle_voice_vu_test,
+            bg="#d97706",
+            fg="#ffffff",
+            activebackground="#b45309",
+            activeforeground="#ffffff",
+            font=("Arial", 8, "bold"),
+            padx=10,
+            pady=2,
+        )
+        self.btn_voice_vu_toggle.pack(side="left", padx=(0, 8))
+
+        tk.Label(
+            f_v_eco,
+            text="Default disabilitato (risparmia CPU). Usare solo in fase di testing: "
+            "per avviare o fermare la lettura VU occorre riavviare il bus voce.",
+            font=("Arial", 7, "italic"),
+            fg="#444444",
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
         self.cv_voice_vu = tk.Canvas(
             f_st, width=720, height=18, bg="#14171c", highlightthickness=1, highlightbackground="#2c333d"
         )
-        self.cv_voice_vu.pack(fill="x", padx=8, pady=(6, 2))
-
+        self.cv_voice_vu.pack(fill="x", padx=8, pady=(4, 2))
         self.lbl_status = tk.Label(
 
             f_st,
@@ -871,7 +901,9 @@ class SonoBeamVoiceApp:
             duck_reduction_db=_safe_float(self.var_duck_red.get(), -12.0, -30.0, -1.0),
             duck_attack_ms=_safe_float(self.var_duck_att.get(), 20.0, 2.0, 250.0),
             duck_release_ms=_safe_float(self.var_duck_rel.get(), 450.0, 50.0, 3000.0),
+            eco_low_cpu=bool(self.var_eco_mode.get()),
         )
+
         _sync_from_main_sonobeam_conf(cfg_now, preserve_runtime_monitor=True)
         if jack_sr is not None:
             cfg_now.sample_rate = jack_sr
@@ -923,7 +955,23 @@ class SonoBeamVoiceApp:
             with self.state_lock:
                 self.restart_requested = True
 
+    def _toggle_voice_vu_test(self):
+        new_eco = not bool(self.var_eco_mode.get())
+        self.var_eco_mode.set(new_eco)
+        self._refresh_leds()
+        try:
+            save_voice_config(self._collect_cfg())
+        except OSError:
+            pass
+        if self.bus_active:
+            messagebox.showinfo(
+                "Riavvio Bus Voce Richiesto",
+                "Impostazione VU Voce aggiornata.\n\n"
+                "Per rendere effettiva la modifica sul motore audio occorre disattivare e riattivare il Bus Voce.",
+            )
+
     def _refresh_leds(self):
+
         no_soundcard = (_get_active_clock_source() == "system")
         if hasattr(self, "chk_voice_mon"):
             self.chk_voice_mon.config(state="disabled" if no_soundcard else "normal")
@@ -944,6 +992,20 @@ class SonoBeamVoiceApp:
             self.btn_m2_mute.configure(text="MUTED", bg="#cc0000", fg="#ffffff")
         else:
             self.btn_m2_mute.configure(text="ON AIR", bg="#007700", fg="#ffffff")
+
+        if hasattr(self, "btn_voice_vu_toggle"):
+            if self.var_eco_mode.get():
+                self.btn_voice_vu_toggle.configure(
+                    text="ATTIVA VU VOCE (Solo Test)",
+                    bg="#d97706",
+                    activebackground="#b45309",
+                )
+            else:
+                self.btn_voice_vu_toggle.configure(
+                    text="DISATTIVA VU VOCE (Torna Eco)",
+                    bg="#b45309",
+                    activebackground="#92400e",
+                )
 
     def toggle_bus(self):
         if not self.bus_active:
@@ -1247,24 +1309,38 @@ class SonoBeamVoiceApp:
                 self.voice_peak_db = max(-60.0, self.voice_peak_db - 1.5)
 
         if hasattr(self, "cv_voice_vu"):
-            self.cv_voice_vu.delete("all")
-            w = max(200, self.cv_voice_vu.winfo_width())
-            norm = min(1.0, max(0.0, (pk + 60.0) / 60.0))
-            fx = int(round(norm * w))
-            g_end = int(w * 0.72)
-            y_end = int(w * 0.90)
-            if fx > 0:
-                self.cv_voice_vu.create_rectangle(0, 2, min(fx, g_end), 16, fill="#2ea043", outline="")
-                if fx > g_end:
-                    self.cv_voice_vu.create_rectangle(g_end, 2, min(fx, y_end), 16, fill="#d29922", outline="")
-                if fx > y_end:
-                    self.cv_voice_vu.create_rectangle(y_end, 2, fx, 16, fill="#f85149", outline="")
-            self.cv_voice_vu.create_text(
-                8, 9, text=f"VOCE PEAK: {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
-            )
+            eco_on = bool(self.var_eco_mode.get())
+            vu_state = ("eco", 0.0) if eco_on else ("live", round(pk, 1))
+            if vu_state != getattr(self, "_last_voice_vu_state", None):
+                self._last_voice_vu_state = vu_state
+                self.cv_voice_vu.delete("all")
+                if eco_on:
+                    self.cv_voice_vu.create_text(
+                        8,
+                        9,
+                        text="VOCE PEAK: Disattivato — Modalità Eco / Low-CPU attiva",
+                        anchor="w",
+                        fill="#8b949e",
+                        font=("TkFixedFont", 8, "bold"),
+                    )
+                else:
+                    w = max(200, self.cv_voice_vu.winfo_width())
+                    norm = min(1.0, max(0.0, (pk + 60.0) / 60.0))
+                    fx = int(round(norm * w))
+                    g_end = int(w * 0.72)
+                    y_end = int(w * 0.90)
+                    if fx > 0:
+                        self.cv_voice_vu.create_rectangle(0, 2, min(fx, g_end), 16, fill="#2ea043", outline="")
+                        if fx > g_end:
+                            self.cv_voice_vu.create_rectangle(g_end, 2, min(fx, y_end), 16, fill="#d29922", outline="")
+                        if fx > y_end:
+                            self.cv_voice_vu.create_rectangle(y_end, 2, fx, 16, fill="#f85149", outline="")
+                    self.cv_voice_vu.create_text(
+                        8, 9, text=f"VOCE PEAK: {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
+                    )
 
         self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
-        self.root.after(60, self._poll_status)
+        self.root.after(100, self._poll_status)
 
     def on_close(self):
         was_running = bool(self.worker_thread and self.worker_thread.is_alive())
