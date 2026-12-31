@@ -180,7 +180,8 @@ class BroadcastConfig:
     jack_nperiods: int = 2
     jack_realtime: bool = True
     jack_auto_connect_source: bool = True
-    jack_source_pattern: str = "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink"
+    selected_player: str = "Strawberry"
+    jack_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
     jack_local_monitor: bool = False
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
@@ -209,6 +210,22 @@ CONTENT_TYPES: Dict[str, str] = {
     "wav": "audio/x-wav",
 }
 
+PLAYER_PROFILES: Dict[str, Tuple[str, str]] = {
+    "Strawberry": (r"strawberry|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.strawberry"),
+    "VLC": (r"vlc", "org.mpris.MediaPlayer2.vlc"),
+    "Audacious": (r"audacious", "org.mpris.MediaPlayer2.audacious"),
+    "Rhythmbox": (r"rhythmbox|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.rhythmbox"),
+    "Clementine": (r"clementine|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.clementine"),
+    "Elisa": (r"elisa|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.elisa"),
+    "DeaDBeeF": (r"deadbeef", "org.mpris.MediaPlayer2.deadbeef"),
+    "Spotify": (r"spotify", "org.mpris.MediaPlayer2.spotify"),
+    "mpv": (r"mpv", "org.mpris.MediaPlayer2.mpv"),
+    "Browser (Firefox/Chrome)": (r"firefox|chromium|chrome|brave", ""),
+    "Auto (Tutti)": (
+        r"strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink",
+        "",
+    ),
+}
 
 def effective_output_params(cfg: BroadcastConfig) -> Tuple[int, int, int]:
     """Restituisce (out_rate, out_channels, effective_bitrate_kbps) effettivi dello stream codificato."""
@@ -1714,31 +1731,36 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
     return None
 
 
-def poll_strawberry_dbus(last_track: str) -> Optional[str]:
-    try:
-        services_out = subprocess.check_output(
-            [
-                "dbus-send",
-                "--session",
-                "--dest=org.freedesktop.DBus",
-                "--type=method_call",
-                "--print-reply",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.ListNames",
-            ],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
+def poll_strawberry_dbus(last_track: str, selected_player: str = "Strawberry") -> Optional[str]:
+    _, target_bus = PLAYER_PROFILES.get(selected_player, ("", ""))
+    if target_bus:
+        mpris_players = [target_bus]
+    else:
+        try:
+            services_out = subprocess.check_output(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--dest=org.freedesktop.DBus",
+                    "--type=method_call",
+                    "--print-reply",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.ListNames",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
 
-    mpris_players = re.findall(r'"(org\.mpris\.MediaPlayer2\.[^"]+)"', services_out)
-    if not mpris_players:
-        return None
-    mpris_players.sort(key=lambda s: 0 if "strawberry" in s else 1)
+        mpris_players = re.findall(r'"(org\.mpris\.MediaPlayer2\.[^"]+)"', services_out)
+        if not mpris_players:
+            return None
+        mpris_players.sort(key=lambda s: 0 if "strawberry" in s else 1)
 
     for dest in mpris_players:
+
         try:
             out = subprocess.check_output(
                 [
@@ -2001,9 +2023,9 @@ def main():
                         prev_track_snap = last_dbus_track
 
                 if can_start_dbus:
-                    def _cli_dbus_worker(prev_tr: str):
+                    def _cli_dbus_worker(prev_tr: str, sel_pl: str = cfg.selected_player):
                         nonlocal dbus_busy, dbus_result
-                        song_found = poll_strawberry_dbus(prev_tr)
+                        song_found = poll_strawberry_dbus(prev_tr, sel_pl)
                         with dbus_lock:
                             if song_found:
                                 dbus_result = song_found
@@ -2040,8 +2062,13 @@ def main():
                 else:
                     from sonobeam_jack import get_native_jack_graph_epoch
                     cur_ep = get_native_jack_graph_epoch()
-                    if cur_ep > 0 and cur_ep != getattr(main, "_last_cli_jack_epoch", -1):
+                    if (
+                        cur_ep > 0
+                        and cur_ep != getattr(main, "_last_cli_jack_epoch", -1)
+                        and (now - getattr(main, "_last_cli_jack_route_at", 0.0) >= 0.40)
+                    ):
                         main._last_cli_jack_epoch = cur_ep
+                        main._last_cli_jack_route_at = now
                         if cfg.jack_auto_connect_source:
                             bus_b = get_active_voice_bus_name()
                             excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
@@ -2118,9 +2145,10 @@ def main():
                         pass
 
                 if enc_proc is not None and enc_proc.stdout in rlist:
-                    while True:
+                    for _ in range(8):
                         if sender.is_encoder_restart_pending():
                             break
+
                         try:
                             encoded = os.read(enc_proc.stdout.fileno(), 16384)
                         except BlockingIOError:

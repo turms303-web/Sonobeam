@@ -30,6 +30,7 @@ from Sonobeam import (
     CONFIG_PATH,
     PAD_ACTIVE_PATH,
     PAD_DISABLED_PATH,
+    PLAYER_PROFILES,
     PRESETS_DIR,
     VOICE_LOCK_PATH,
     BroadcastConfig,
@@ -247,9 +248,11 @@ class SonoBeamTkApp:
         self.active_sender: BroadcastSender | None = None
         self.active_enc_proc: subprocess.Popen | None = None
         self.live_auto_dbus: bool = True
+        self.live_selected_player: str = "Strawberry"
         self.live_clock_source: str = "audio"
         self.var_jack_auto_src = tk.BooleanVar(value=True)
-        self.var_jack_src_pattern = tk.StringVar(value="strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink")
+        self.var_selected_player = tk.StringVar(value="Strawberry")
+        self.var_jack_src_pattern = tk.StringVar(value="strawberry|gst-launch|jackaudiosink")
         self.var_jack_local_mon = tk.BooleanVar(value=False)
         self.live_jack_mon_target: str = "system:playback"
         # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
@@ -1043,14 +1046,24 @@ class SonoBeamTkApp:
 
         self.cv_jack_src, self.led_jack_src, _ = self._make_led_check(
             f_jr,
-            "Auto-connetti Sorgente (Player Audio / Browser) -> SonoBeam_Capture (32-bit float)",
+            "Auto-connetti Sorgente (Player Selezionato) -> SonoBeam_Capture (32-bit float)",
             self.var_jack_auto_src,
             "jack-32bit",
         )
         r_jr1 = ttk.Frame(f_jr)
         r_jr1.pack(fill="x", padx=28, pady=(0, 4))
-        ttk.Label(r_jr1, text="Filtro Regex Porte Sorgente:", width=26).pack(side="left")
-        ttk.Entry(r_jr1, textvariable=self.var_jack_src_pattern, width=36).pack(side="left", padx=4)
+        ttk.Label(r_jr1, text="Player in Uso:", width=14).pack(side="left")
+        self.cb_player_sel = ttk.Combobox(
+            r_jr1,
+            textvariable=self.var_selected_player,
+            values=list(PLAYER_PROFILES.keys()),
+            state="readonly",
+            width=22,
+        )
+        self.cb_player_sel.pack(side="left", padx=(0, 12))
+        self.cb_player_sel.bind("<<ComboboxSelected>>", self._on_player_selected)
+        ttk.Label(r_jr1, text="Filtro Regex Porte:", width=18).pack(side="left")
+        ttk.Entry(r_jr1, textvariable=self.var_jack_src_pattern, width=28).pack(side="left", padx=4)
 
         self.cv_jack_mon, self.led_jack_mon, self.chk_jack_local_mon = self._make_led_check(
             f_jr,
@@ -1673,6 +1686,31 @@ class SonoBeamTkApp:
         self._refresh_leds_and_ui()
         self.lbl_jack_state.config(text=msg, fg="#444444")
 
+    def _on_player_selected(self, _event=None):
+        pl_name = self.var_selected_player.get().strip() or "Strawberry"
+        pat, _ = PLAYER_PROFILES.get(pl_name, ("strawberry|gst-launch|jackaudiosink", ""))
+        self.var_jack_src_pattern.set(pat)
+
+        with self.state_lock:
+            self.live_selected_player = pl_name
+            self.live_jack_src_pattern = pat
+            self._reset_dbus_baseline = True
+        try:
+            loaded = load_full_config(CONFIG_PATH)
+            if loaded is not None:
+                srv_disk, cfg_disk = loaded
+            else:
+                srv_disk = self._build_server_config()
+                cfg_disk = self._build_broadcast_config()
+            cfg_disk.selected_player = pl_name
+            cfg_disk.jack_source_pattern = pat
+            save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
+            broadcast_sonobeam_event("PLAYER_CHANGED")
+        except OSError:
+            pass
+        if is_jack_running():
+            sync_jack_routing(self._build_broadcast_config(), force=True)
+
     def _sync_jack_monitor_to_disk(self):
         try:
             loaded = load_full_config(CONFIG_PATH)
@@ -1877,7 +1915,8 @@ class SonoBeamTkApp:
             jack_nperiods=_safe_int(self.var_jack_nperiods.get(), 2, 2, 8),
             jack_realtime=bool(self.var_jack_realtime.get()),
             jack_auto_connect_source=bool(self.var_jack_auto_src.get()),
-            jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink",
+            selected_player=self.var_selected_player.get().strip() or "Strawberry",
+            jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|gst-launch|jackaudiosink",
             jack_local_monitor=bool(self.var_jack_local_mon.get()),
             jack_monitor_target=self.var_jack_mon_target.get().strip() or "system:playback",
             active_tx_tier=self.var_active_tier.get(),
@@ -1942,6 +1981,8 @@ class SonoBeamTkApp:
             self.var_jack_nperiods.set(str(cfg.jack_nperiods))
             self.var_jack_realtime.set(cfg.jack_realtime)
             self.var_jack_auto_src.set(cfg.jack_auto_connect_source)
+            sel_pl = getattr(cfg, "selected_player", "Strawberry")
+            self.var_selected_player.set(sel_pl if sel_pl in PLAYER_PROFILES else "Strawberry")
             self.var_jack_src_pattern.set(cfg.jack_source_pattern)
             self.var_jack_local_mon.set(cfg.jack_local_monitor)
             self.var_jack_mon_target.set(cfg.jack_monitor_target)
@@ -2228,8 +2269,13 @@ class SonoBeamTkApp:
                     else:
                         from sonobeam_jack import get_native_jack_graph_epoch
                         cur_ep = get_native_jack_graph_epoch()
-                        if cur_ep > 0 and cur_ep != getattr(self, "_last_stream_jack_epoch", -1):
+                        if (
+                            cur_ep > 0
+                            and cur_ep != getattr(self, "_last_stream_jack_epoch", -1)
+                            and (now - getattr(self, "_last_stream_jack_route_at", 0.0) >= 0.40)
+                        ):
                             self._last_stream_jack_epoch = cur_ep
+                            self._last_stream_jack_route_at = now
                             with self.state_lock:
                                 auto_src = self.live_jack_auto_src
                                 src_pat = self.live_jack_src_pattern or cfg.jack_source_pattern
@@ -2307,9 +2353,12 @@ class SonoBeamTkApp:
                         gen_snapshot = getattr(self, "_manual_title_gen", 0)
 
                 if can_poll_dbus:
-                    def _bg_dbus(prev=prev_track_snapshot, gen_at_start=gen_snapshot, session_stop=stop_ev):
+                    with self.state_lock:
+                        sel_pl_snap = self.live_selected_player
+
+                    def _bg_dbus(prev=prev_track_snapshot, gen_at_start=gen_snapshot, session_stop=stop_ev, sel_pl=sel_pl_snap):
                         try:
-                            song = poll_strawberry_dbus(prev)
+                            song = poll_strawberry_dbus(prev, sel_pl)
                             if song and not session_stop.is_set():
                                 with self.state_lock:
                                     if session_stop.is_set():
@@ -2371,11 +2420,12 @@ class SonoBeamTkApp:
                             pass
 
                     if enc_proc is not None and enc_proc.stdout in rlist:
-                        while True:
+                        for _ in range(8):
                             if sender.is_encoder_restart_pending():
                                 break
                             try:
                                 encoded = os.read(enc_proc.stdout.fileno(), 16384)
+
                             except BlockingIOError:
                                 break
                             except OSError:
@@ -2485,6 +2535,7 @@ class SonoBeamTkApp:
 
         with self.state_lock:
             self.live_auto_dbus = auto_dbus
+            self.live_selected_player = self.var_selected_player.get().strip() or "Strawberry"
             self.live_clock_source = (self.var_clock_source.get() or "audio").strip().lower()
             self.live_jack_auto_src = j_auto_src
             self.live_jack_src_pattern = j_src_pat
