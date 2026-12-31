@@ -19,10 +19,10 @@ Release multi-piattaforma (**v1.2.0**) di **SonoBeam Fortezza**, lo studio di tr
 
 ## Tool Consigliato per Massimizzare la Fedeltà Opus — The-Opus-Cleaner-Hi-Fi & Strawberry
 
-Per sfruttare al 100% la catena **bit-transparent a 32-bit float** e il misuratore **EBU R128** di SonoBeam con librerie musicali in formato **`.opus`**, si consiglia di affiancare **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)** in comunione con **Strawberry Music Player**:
+Nelle trasmissioni broadcast **EBU R128** è lo standard di riferimento per il controllo della loudness. Per sfruttare al 100% la catena a **32-bit float** e il misuratore **EBU R128** di SonoBeam con librerie musicali in formato **`.opus`**, si consiglia di preparare i brani con **[The-Opus-Cleaner-Hi-Fi](https://github.com/turms303-web/The-Opus-Cleaner-Hi-Fi)** e riprodurli con **Strawberry Music Player** mantenendo **attivo il controllo EBU R128**:
 
-* **Sinergia con Strawberry (Diagnosi Reale EBU R128)**: **Strawberry** è attualmente l'unico player con una **diagnosi reale e trasparente dello standard EBU R128**, permettendo di verificare l'effettiva loudness dei file senza attenuazioni opache applicate dal decoder.
-* **Azzeramento Lossless dell'Output Gain (`-bsf:a opus_metadata=gain=0`)**: riporta a `0 dB` l'offset scritto nell'header `.opus` ed elimina i tag ReplayGain/R128 (`-map_metadata -1 -map_metadata:s:a -1`) tramite copia diretta (`-c:a copy`) senza ricodifica.
+* **Preparazione lossless con The-Opus-Cleaner-Hi-Fi (`-bsf:a opus_metadata=gain=0`)**: riporta a `0 dB` l'offset scritto nell'header `.opus` ed elimina i tag ReplayGain/R128 preesistenti (`-map_metadata -1 -map_metadata:s:a -1`) tramite copia diretta (`-c:a copy`) senza ricodifica, mettendo **Strawberry** nelle condizioni di eseguire un'analisi **EBU R128 reale ed esatta** sul segnale effettivo.
+* **EBU R128 attivo in Strawberry (Standard Broadcast)**: **Strawberry** è attualmente l'unico player con una gestione reale e trasparente dello standard **EBU R128** a 32-bit float; attivandolo nel player e calibrando il livello in base al bitrate (secondo i valori indicati sotto), la messa in onda rispetta lo standard broadcast senza alterazioni opache.
 * **Calibrazione LUFS per Fascia di Bitrate**:
   * **`<= 96 kbps` -> `-18` / `-16 LUFS` (`-1.5 dBTP`)**: lascia ampio headroom all'encoder per evitare saturazione psicoacustica e artefatti sui transienti quando i bit disponibili sono pochi.
   * **`128 kbps` -> `-16` / `-15 LUFS` (`-1.0 dBTP`)**: compromesso ideale tra volume percepito e pulizia della scena stereo per streaming standard.
