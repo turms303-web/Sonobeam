@@ -250,9 +250,26 @@ class JinglePlayerInstance:
 
     def stop(self, fade_ms: int = 0) -> None:
         if fade_ms > 0 and self.proc is not None and self.proc.poll() is None:
-            time.sleep(min(0.4, fade_ms / 1000.0))
-        self._stop_ev.set()
-        self._cleanup_resources()
+            def _fade_and_stop() -> None:
+                hub = ensure_persistent_jack_hub("SonoBeam_Hub")
+                steps = max(5, min(30, fade_ms // 15))
+                dt = (fade_ms / 1000.0) / steps
+                for i in range(steps - 1, -1, -1):
+                    if self._stop_ev.is_set():
+                        break
+                    if hub is not None and hasattr(hub, "set_jingle_gain"):
+                        hub.set_jingle_gain(i / steps)
+                    time.sleep(dt)
+                self._stop_ev.set()
+                self._cleanup_resources()
+                if hub is not None and hasattr(hub, "set_jingle_gain"):
+                    hub.set_jingle_gain(1.0)
+
+            threading.Thread(target=_fade_and_stop, daemon=True).start()
+        else:
+            self._stop_ev.set()
+            self._cleanup_resources()
+
 class SonoBeamJingleApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -547,10 +564,11 @@ class SonoBeamJingleApp:
             messagebox.showerror("Errore Jingle Pad", msg)
 
     def stop_all_jingles(self) -> None:
+        fade = max(0, int(self.cfg.fade_out_ms))
         items = list(self.active_players.items())
         self.active_players.clear()
         for idx, pl in items:
-            pl.stop(fade_ms=0)
+            pl.stop(fade_ms=fade)
             self._set_pad_visual(idx, False)
         self.lbl_status.configure(text="Tutti i jingle fermati.", fg="#334155")
 
