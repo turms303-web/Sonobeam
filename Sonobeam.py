@@ -749,30 +749,28 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
     use_native_jack_feeder = False
     if use_jack:
         if is_jack_running():
-            client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
             from sonobeam_jack import is_native_libjack_available
-            if is_native_libjack_available():
-                cmd += [
-                    "-thread_queue_size",
-                    "1024",
-                    "-f",
-                    "f32le",
-                    "-ar",
-                    str(in_rate),
-                    "-ac",
-                    str(in_ch),
-                    "-i",
-                    "pipe:0",
-                ]
-                use_native_jack_feeder = True
-            else:
-                cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
+            if not is_native_libjack_available():
+                return None, " [MOTORE C ASSENTE — installa gcc/clang]"
+            cmd += [
+                "-thread_queue_size",
+                "1024",
+                "-f",
+                "f32le",
+                "-ar",
+                str(in_rate),
+                "-ac",
+                str(in_ch),
+                "-i",
+                "pipe:0",
+            ]
+            use_native_jack_feeder = True
             src_tag = " [JACK 32-bit]"
-
         else:
             cl_layout = "mono" if in_ch == 1 else "stereo"
             cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
             src_tag = " [TEST 440Hz f32]"
+
     else:
         HAL.prepare_capture_device(cfg.audio_dev, in_rate, in_ch, blk_ms=cfg.kernel_blk_ms)
         can_open_dev = HAL.is_device_available(cfg.audio_dev)
@@ -953,10 +951,8 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         cmd += ["-page_duration", "20000"]
     cmd += ["-flush_packets", "1", "pipe:1"]
 
-    if use_jack and not use_native_jack_feeder:
-        cmd = HAL.wrap_jack_cmd(cmd)
-
     try:
+
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE if use_native_jack_feeder else subprocess.DEVNULL,

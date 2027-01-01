@@ -125,11 +125,14 @@ class JinglePlayerInstance:
         if not self.slot.file_path or not os.path.isfile(self.slot.file_path):
             return False, f"File audio non trovato per {self.slot.label}."
 
+        if not is_native_libjack_available():
+            from sonobeam_jack import get_c_helper_error
+            c_err = get_c_helper_error() or "Compilatore C (cc/gcc/clang) o libjack non disponibile."
+            return False, f"Motore C non disponibile: {c_err}"
+
         ensure_persistent_jack_hub("SonoBeam_Hub")
         sr = int(get_jack_sample_rate() or self.sample_rate or 48000)
         total_gain_db = max(-48.0, min(18.0, float(self.slot.gain_db) + float(self.master_gain_db)))
-
-        use_native_bridge = is_native_libjack_available()
 
         cmd: List[str] = [
             ffmpeg_bin,
@@ -151,29 +154,24 @@ class JinglePlayerInstance:
             afilters.append(f"volume={total_gain_db:.2f}dB")
 
         cmd += ["-af", ",".join(afilters)]
-
-        if use_native_bridge:
-            cmd += ["-f", "f32le", "-ar", str(sr), "-ac", "2", "-flush_packets", "1", "pipe:1"]
-        else:
-            cmd += ["-f", "jack", "-ac", "2", self.client_name]
-            cmd = HAL.wrap_jack_cmd(cmd)
+        cmd += ["-f", "f32le", "-ar", str(sr), "-ac", "2", "-flush_packets", "1", "pipe:1"]
 
         try:
             self.proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE if use_native_bridge else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
-            if use_native_bridge:
-                self.bridge = JackDuplexBridge(
-                    self.client_name,
-                    [],
-                    [("out", 2)],
-                    self.proc,
-                )
+            self.bridge = JackDuplexBridge(
+                self.client_name,
+                [],
+                [("out", 2)],
+                self.proc,
+            )
         except Exception as exc:
+
             self.stop(fade_ms=0)
             return False, f"Errore avvio jingle: {exc}"
 

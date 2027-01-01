@@ -45,7 +45,6 @@ from Sonobeam import (
     build_silence_keepalive_pipeline,
     configure_netbsd_audio,
     detect_ffmpeg_encoders,
-    detect_ffmpeg_jack_input,
     effective_output_params,
     effective_quality_summary,
     extract_ffmpeg_error_line,
@@ -179,15 +178,35 @@ class VuMeterCanvas(tk.Canvas):
         self.label = label
         self.bar_w = width
         self.bar_h = height
-        self._last_drawn: tuple[float, float] | None = None
-        self.draw(-96.0, -96.0)
+        self._last_drawn: tuple[float, float, bool] | None = None
 
-    def draw(self, rms_db: float, peak_hold_db: float):
-        cur_pair = (round(rms_db, 1), round(peak_hold_db, 1))
+        self._rect_low = self.create_rectangle(0, 2, 0, self.bar_h - 2, fill="#0284c7", outline="", state="hidden")
+        self._rect_mid = self.create_rectangle(0, 2, 0, self.bar_h - 2, fill="#e2e8f0", outline="", state="hidden")
+        self._rect_high = self.create_rectangle(0, 2, 0, self.bar_h - 2, fill="#991b1b", outline="", state="hidden")
+        self._line_hold = self.create_line(0, 1, 0, self.bar_h - 1, fill="#38bdf8", width=2, state="hidden")
+        self._txt_shadow = self.create_text(
+            9,
+            (self.bar_h // 2) + 1,
+            text="",
+            anchor="w",
+            fill="#0d1117",
+            font=("TkFixedFont", 8, "bold"),
+        )
+        self._txt_main = self.create_text(
+            8,
+            self.bar_h // 2,
+            text="",
+            anchor="w",
+            fill="#f8fafc",
+            font=("TkFixedFont", 8, "bold"),
+        )
+        self.draw(-96.0, -96.0, eco_mode=True)
+
+    def draw(self, rms_db: float, peak_hold_db: float, eco_mode: bool = False):
+        cur_pair = (round(rms_db, 1), round(peak_hold_db, 1), eco_mode)
         if cur_pair == self._last_drawn:
             return
         self._last_drawn = cur_pair
-        self.delete("all")
 
         norm = min(1.0, max(0.0, (rms_db + 60.0) / 60.0))
         fill_x = int(round(norm * self.bar_w))
@@ -198,38 +217,42 @@ class VuMeterCanvas(tk.Canvas):
         if fill_x > 0:
             g_w = min(fill_x, green_end)
             if g_w > 0:
-                self.create_rectangle(0, 2, g_w, self.bar_h - 2, fill="#0284c7", outline="")
+                self.coords(self._rect_low, 0, 2, g_w, self.bar_h - 2)
+                self.itemconfig(self._rect_low, state="normal")
+            else:
+                self.itemconfig(self._rect_low, state="hidden")
 
             if fill_x > green_end:
                 y_w = min(fill_x, yellow_end)
-                self.create_rectangle(green_end, 2, y_w, self.bar_h - 2, fill="#e2e8f0", outline="")
+                self.coords(self._rect_mid, green_end, 2, y_w, self.bar_h - 2)
+                self.itemconfig(self._rect_mid, state="normal")
+            else:
+                self.itemconfig(self._rect_mid, state="hidden")
 
             if fill_x > yellow_end:
-                self.create_rectangle(yellow_end, 2, fill_x, self.bar_h - 2, fill="#991b1b", outline="")
+                self.coords(self._rect_high, yellow_end, 2, fill_x, self.bar_h - 2)
+                self.itemconfig(self._rect_high, state="normal")
+            else:
+                self.itemconfig(self._rect_high, state="hidden")
+        else:
+            self.itemconfig(self._rect_low, state="hidden")
+            self.itemconfig(self._rect_mid, state="hidden")
+            self.itemconfig(self._rect_high, state="hidden")
 
         if peak_hold_db > -59.0:
             hold_norm = min(1.0, max(0.0, (peak_hold_db + 60.0) / 60.0))
             hold_x = int(round(hold_norm * (self.bar_w - 2)))
-            self.create_line(hold_x, 1, hold_x, self.bar_h - 1, fill="#38bdf8", width=2)
+            self.coords(self._line_hold, hold_x, 1, hold_x, self.bar_h - 1)
+            self.itemconfig(self._line_hold, state="normal")
+        else:
+            self.itemconfig(self._line_hold, state="hidden")
 
-        txt = f"{self.label}: M {rms_db:5.1f} LUFS | TPK {peak_hold_db:5.1f} dBTP"
-        self.create_text(
-            9,
-            (self.bar_h // 2) + 1,
-            text=txt,
-            anchor="w",
-            fill="#0d1117",
-            font=("TkFixedFont", 8, "bold"),
-        )
-        self.create_text(
-            8,
-            self.bar_h // 2,
-            text=txt,
-            anchor="w",
-            fill="#f8fafc",
-            font=("TkFixedFont", 8, "bold"),
-        )
-
+        if eco_mode:
+            txt = f"{self.label}: PK {rms_db:5.1f} dBFS (Peak Meter C)"
+        else:
+            txt = f"{self.label}: M {rms_db:5.1f} LUFS | TPK {peak_hold_db:5.1f} dBTP"
+        self.itemconfig(self._txt_shadow, text=txt)
+        self.itemconfig(self._txt_main, text=txt)
 
 class SonoBeamTkApp:
     def __init__(self, root: tk.Tk):
@@ -328,7 +351,6 @@ class SonoBeamTkApp:
 
         # Backend Cattura & JACK Audio Server (32-bit float + Ascolto Locale)
         self.jack_server_proc: subprocess.Popen | None = None
-        self.has_ffmpeg_jack = detect_ffmpeg_jack_input()
         self.jack_running_cached: bool = False
         self.jack_sample_rate_cached: int | None = None
         self._jack_probe_busy: bool = False
@@ -462,12 +484,12 @@ class SonoBeamTkApp:
         )
         self.lbl_ebur128.pack(side="left", anchor="w")
 
-        f_ebu_box = ttk.LabelFrame(vu_frame, text="Controllo Misuratore EBU R128 (Modalità Test)")
+        f_ebu_box = ttk.LabelFrame(vu_frame, text="Modalità Misurazione (Peak Meter C vs Analizzatore EBU R128)")
         f_ebu_box.pack(fill="x", padx=8, pady=(2, 6))
 
         self.btn_ebu_toggle = tk.Button(
             f_ebu_box,
-            text="ATTIVA EBU R128 (Solo Test)",
+            text="ECO: PEAK METER C (Attiva EBU R128)",
             command=self._toggle_ebur128_test,
             bg="#0284c7",
             fg="#ffffff",
@@ -481,7 +503,7 @@ class SonoBeamTkApp:
 
         tk.Label(
             f_ebu_box,
-            text="Azzurro = Eco (Peak Meter C attivo, EBU spento). Arancione = EBU R128 attivo.\nLa grafica commuta subito; per liberare CPU/memoria da ffmpeg occorre riavviare lo stream.",
+            text="Azzurro = Eco (Peak dBFS C a 0% CPU). Arancione = Analisi EBU R128 LUFS/dBTP (ffmpeg).\nLa grafica commuta subito; per applicare al motore ffmpeg occorre riavviare lo stream.",
             font=("Arial", 7, "italic"),
             fg="#444444",
             justify="left",
@@ -1047,13 +1069,13 @@ class SonoBeamTkApp:
         from sonobeam_jack import get_c_helper_error, is_native_libjack_available
         c_nat_ok = is_native_libjack_available()
         c_err = get_c_helper_error()
-        jack_ok = self.has_ffmpeg_jack or (HAL.uses_system_jack_daemon() and c_nat_ok)
         if c_nat_ok:
             badge_txt = "[Motore C Hub & libjack 32-bit OK]"
         elif c_err:
-            badge_txt = "[ERRORE Compilazione C — Fallback ffmpeg]"
+            badge_txt = "[ERRORE Compilazione C — Richiesto cc/gcc]"
         else:
             badge_txt = "[libjack non rilevato]"
+
         lbl_c_badge = tk.Label(
             r_jb1,
             text=badge_txt,
@@ -1571,13 +1593,13 @@ class SonoBeamTkApp:
         if hasattr(self, "btn_ebu_toggle"):
             if self.var_eco_mode.get():
                 self.btn_ebu_toggle.configure(
-                    text="ATTIVA EBU R128 (Solo Test)",
+                    text="ECO: PEAK METER C (Attiva EBU R128)",
                     bg="#0284c7",
                     activebackground="#0369a1",
                 )
             else:
                 self.btn_ebu_toggle.configure(
-                    text="DISATTIVA EBU R128 (Torna Eco)",
+                    text="EBU R128 ATTIVO (Torna Peak Meter Eco)",
                     bg="#d97706",
                     activebackground="#b45309",
                 )
@@ -2972,18 +2994,16 @@ class SonoBeamTkApp:
                 threading.Thread(target=_idle_jack_worker, daemon=True).start()
 
         if eco_on and is_jack_be:
-
             from sonobeam_jack import get_hub_peaks_db
             hub_ml, hub_mr, _ = get_hub_peaks_db()
-            self.vu_left.draw(hub_ml, hub_ml)
-            self.vu_right.draw(-96.0 if is_mono else hub_mr, -96.0 if is_mono else hub_mr)
-
+            self.vu_left.draw(hub_ml, hub_ml, eco_mode=True)
+            self.vu_right.draw(-96.0 if is_mono else hub_mr, -96.0 if is_mono else hub_mr, eco_mode=True)
         elif eco_on:
-            self.vu_left.draw(-96.0, -96.0)
-            self.vu_right.draw(-96.0, -96.0)
+            self.vu_left.draw(-96.0, -96.0, eco_mode=True)
+            self.vu_right.draw(-96.0, -96.0, eco_mode=True)
         else:
-            self.vu_left.draw(rms_l, pk_l)
-            self.vu_right.draw(-96.0 if is_mono else rms_r, -96.0 if is_mono else pk_r)
+            self.vu_left.draw(rms_l, pk_l, eco_mode=False)
+            self.vu_right.draw(-96.0 if is_mono else rms_r, -96.0 if is_mono else pk_r, eco_mode=False)
 
         if hasattr(self, "lbl_ebur128"):
             if eco_on and is_jack_be:
@@ -3094,7 +3114,8 @@ class SonoBeamTkApp:
                 fg="#2ea043" if self.streaming and self.listeners_text not in ("Standby", "N/D") else "#8b949e",
             )
 
-        self.root.after(100, self._poll_ui)
+        poll_ms = 100 if self.streaming else (150 if (eco_on and is_jack_be) else 300)
+        self.root.after(poll_ms, self._poll_ui)
 
     def on_close(self):
         self._ui_event_bus.close()

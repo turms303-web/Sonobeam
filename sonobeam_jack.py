@@ -1557,6 +1557,22 @@ class JackDuplexBridge:
                     except (OSError, ValueError):
                         return
 
+    def _flush_pending_zero_copy(self, pending: bytearray, frame_bytes: int) -> None:
+        n_frames = len(pending) // frame_bytes
+        n_floats = n_frames * self._out_channels
+        if n_floats <= 0:
+            return
+        mv = memoryview(pending)
+        try:
+            arr = (ctypes.c_float * n_floats).from_buffer(mv)
+            written = int(self._helper.sb_jack_write(ctypes.c_void_p(self._ctx), arr, n_floats))
+            del arr
+        finally:
+            mv.release()
+        written_aligned = written - (written % self._out_channels)
+        if written_aligned > 0:
+            del pending[: written_aligned * 4]
+
     def _out_loop(self) -> None:
         pending = bytearray()
         frame_bytes = self._out_channels * 4
@@ -1574,15 +1590,7 @@ class JackDuplexBridge:
                 rlist, _, _ = select.select([fd], [], [], 0.02)
                 if not rlist:
                     if pending:
-                        n_frames = len(pending) // frame_bytes
-                        n_floats = n_frames * self._out_channels
-                        if n_floats > 0:
-                            raw_slice = bytes(pending[: n_floats * 4])
-                            arr = (ctypes.c_float * n_floats).from_buffer_copy(raw_slice)
-                            written = int(self._helper.sb_jack_write(ctypes.c_void_p(self._ctx), arr, n_floats))
-                            written_aligned = written - (written % self._out_channels)
-                            if written_aligned > 0:
-                                del pending[: written_aligned * 4]
+                        self._flush_pending_zero_copy(pending, frame_bytes)
                     continue
                 chunk = os.read(fd, 16384)
                 if not chunk:
@@ -1593,15 +1601,7 @@ class JackDuplexBridge:
                     trim = excess - (excess % frame_bytes)
                     if trim > 0:
                         del pending[:trim]
-                n_frames = len(pending) // frame_bytes
-                n_floats = n_frames * self._out_channels
-                if n_floats > 0:
-                    raw_slice = bytes(pending[: n_floats * 4])
-                    arr = (ctypes.c_float * n_floats).from_buffer_copy(raw_slice)
-                    written = int(self._helper.sb_jack_write(ctypes.c_void_p(self._ctx), arr, n_floats))
-                    written_aligned = written - (written % self._out_channels)
-                    if written_aligned > 0:
-                        del pending[: written_aligned * 4]
+                self._flush_pending_zero_copy(pending, frame_bytes)
             except (BlockingIOError, OSError, ValueError):
                 if self._closed:
                     break
