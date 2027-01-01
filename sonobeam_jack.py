@@ -703,13 +703,6 @@ static inline void sb_process_eq_bank(const sb_eq_bank_params_t *p,
 
     s0 *= p->out_gain_lin;
     s1 *= p->out_gain_lin;
-    if (p->limiter_enable) {
-        const double ceil_v = 0.89125;
-        if (s0 > ceil_v) s0 = ceil_v + tanh((s0 - ceil_v) * 4.0) * 0.05;
-        else if (s0 < -ceil_v) s0 = -ceil_v - tanh((-s0 - ceil_v) * 4.0) * 0.05;
-        if (s1 > ceil_v) s1 = ceil_v + tanh((s1 - ceil_v) * 4.0) * 0.05;
-        else if (s1 < -ceil_v) s1 = -ceil_v - tanh((-s1 - ceil_v) * 4.0) * 0.05;
-    }
     *l = s0;
     *r = s1;
 }
@@ -959,7 +952,22 @@ void sb_jack_hub_get_peaks(void *ptr, float *out_ml, float *out_mr, float *out_v
     if (out_v)  *out_v  = shm->peak_voice;
 }
 
+void sb_jack_hub_get_eq_states(void *ptr, int *out_active_6) {
+    (void)ptr;
+    if (!out_active_6) return;
+    sb_hub_shm_t *shm = sb_get_hub_shm();
+    if (!shm) {
+        for (int b = 0; b < SB_NUM_BANKS; b++) out_active_6[b] = 0;
+        return;
+    }
+    for (int b = 0; b < SB_NUM_BANKS; b++) {
+        int idx = shm->eq_active_idx[b] & 1;
+        out_active_6[b] = shm->eq_bufs[b][idx].bypass ? 0 : 1;
+    }
+}
+
 void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
+
     sb_hub_shm_t *shm = sb_get_hub_shm();
     if (!shm) return NULL;
     void *dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
@@ -1183,6 +1191,11 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                 ctypes.POINTER(ctypes.c_float),
             ]
             lib.sb_jack_hub_get_peaks.restype = None
+            lib.sb_jack_hub_get_eq_states.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.sb_jack_hub_get_eq_states.restype = None
             lib.sb_jack_hub_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
             lib.sb_jack_hub_create.restype = ctypes.c_void_p
             lib.sb_jack_hub_destroy.argtypes = [ctypes.c_void_p]
@@ -1487,6 +1500,16 @@ def get_hub_peaks_db() -> Tuple[float, float, float]:
     def _lin_to_db(v: float, floor: float) -> float:
         return floor if v <= 1e-5 else max(floor, min(6.0, 20.0 * _math.log10(v)))
     return _lin_to_db(ml.value, -96.0), _lin_to_db(mr.value, -96.0), _lin_to_db(mv.value, -60.0)
+
+
+def get_hub_eq_states() -> List[bool]:
+    """Restituisce lo stato reale [music, mic1, mic2, jingle, mic3, mic4] dalla SHM dell'Hub C."""
+    helper = _get_c_helper()
+    if helper is None:
+        return [False] * 6
+    arr = (ctypes.c_int * 6)()
+    helper.sb_jack_hub_get_eq_states(None, arr)
+    return [bool(arr[i]) for i in range(6)]
 
 def stop_persistent_jack_hub() -> None:
     """Chiude l'istanza locale di SonoBeam_Hub se avviata da questo processo."""

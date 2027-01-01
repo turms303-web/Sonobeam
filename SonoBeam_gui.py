@@ -1182,15 +1182,15 @@ class SonoBeamTkApp:
         f_jmods.pack(fill="x", padx=10, pady=(4, 6))
 
         r_jr_tools = ttk.Frame(f_jmods)
-        r_jr_tools.pack(fill="x", padx=10, pady=8)
+        r_jr_tools.pack(fill="x", padx=10, pady=(8, 4))
 
         mod_btn_specs = [
-            ("APRI REGIA VOCE (4 MIC / MIX-MINUS)", self._launch_voice_panel),
-            ("APRI EQUALIZZATORE / DSP (32 BANDE)", self._launch_eq_panel),
-            ("APRI JINGLE PAD (12 CARTUCCE)", self._launch_jingle_panel),
+            ("voice", "APRI REGIA VOCE (4 MIC / MIX-MINUS)", self._launch_voice_panel),
+            ("eq", "APRI EQUALIZZATORE / DSP (32 BANDE)", self._launch_eq_panel),
+            ("jingle", "APRI JINGLE PAD (12 CARTUCCE)", self._launch_jingle_panel),
         ]
-        for idx_m, (m_txt, m_cmd) in enumerate(mod_btn_specs):
-            tk.Button(
+        for idx_m, (m_key, m_txt, m_cmd) in enumerate(mod_btn_specs):
+            btn_m = tk.Button(
                 r_jr_tools,
                 text=m_txt,
                 command=m_cmd,
@@ -1206,7 +1206,49 @@ class SonoBeamTkApp:
                 padx=14,
                 pady=6,
                 cursor="hand2",
-            ).pack(side="left", fill="x", expand=True, padx=(0 if idx_m == 0 else 8, 0))
+            )
+            btn_m.pack(side="left", fill="x", expand=True, padx=(0 if idx_m == 0 else 8, 0))
+            if m_key == "voice":
+                self.btn_open_voice = btn_m
+
+        r_eq_leds = ttk.Frame(f_jmods)
+        r_eq_leds.pack(fill="x", padx=10, pady=(2, 8))
+        tk.Label(
+            r_eq_leds,
+            text="Stato EQ:",
+            font=("Arial", 8, "bold"),
+            fg="#334155",
+        ).pack(side="left", padx=(4, 10))
+
+        self.eq_status_leds: dict[int, tuple[tk.Canvas, int]] = {}
+        eq_led_specs = [
+            (0, "Musica"),
+            (3, "Jingle"),
+            (1, "Mic 1"),
+            (2, "Mic 2"),
+            (4, "Mic 3"),
+            (5, "Mic 4"),
+        ]
+        for bank_idx, bank_lbl in eq_led_specs:
+            cell = ttk.Frame(r_eq_leds)
+            cell.pack(side="left", expand=True)
+            cv_e = tk.Canvas(cell, width=18, height=16, highlightthickness=0)
+            cv_e.pack(side="top")
+            oval_e = cv_e.create_oval(3, 2, 15, 14, fill="#0284c7", outline="#1e293b")
+            tk.Label(
+                cell,
+                text=bank_lbl,
+                font=("Arial", 8, "bold"),
+                fg="#1e293b",
+            ).pack(side="top")
+            self.eq_status_leds[bank_idx] = (cv_e, oval_e)
+
+        tk.Label(
+            r_eq_leds,
+            text="Azzurro: Spento  |  Rosso: Attivo",
+            font=("Arial", 8, "italic"),
+            fg="#475569",
+        ).pack(side="right", padx=(8, 4))
 
         # --- TAB 7: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
         tab_ctrl = ttk.Frame(self.notebook)
@@ -1388,10 +1430,28 @@ class SonoBeamTkApp:
         except OSError:
             pass
 
+        if src == "system":
+            voice_proc = getattr(self, "voice_panel_proc", None)
+            if voice_proc is not None and voice_proc.poll() is None:
+                try:
+                    voice_proc.terminate()
+                    voice_proc.wait(timeout=1.5)
+                except (subprocess.TimeoutExpired, OSError):
+                    try:
+                        voice_proc.kill()
+                    except OSError:
+                        pass
+                self.voice_panel_proc = None
+            try:
+                from SonoBeam_voice import reset_voice_defaults_and_push
+                reset_voice_defaults_and_push()
+            except Exception:
+                pass
         broadcast_sonobeam_event("CLOCK_CHANGED")
         if is_jack_running():
             sync_jack_routing(self._build_broadcast_config(), force=True)
         if hasattr(self, "lbl_clock_status"):
+
             self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
         self._probe_jack_async(force=True)
         self._refresh_leds_and_ui()
@@ -1636,7 +1696,15 @@ class SonoBeamTkApp:
             self.chk_jack_local_mon.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "ent_jack_mon_target"):
             self.ent_jack_mon_target.config(state="disabled" if no_soundcard else "normal")
+        if hasattr(self, "btn_open_voice"):
+            self.btn_open_voice.config(
+                state="disabled" if no_soundcard else "normal",
+                bg="#334155" if no_soundcard else "#14171c",
+                fg="#94a3b8" if no_soundcard else "#f59e0b",
+            )
         if hasattr(self, "cv_jack_srv"):
+
+
 
             jack_up = self.jack_running_cached
             self.cv_jack_srv.itemconfig(self.led_jack_srv, fill="#00FF00" if jack_up else "#555555")
@@ -1912,8 +1980,16 @@ class SonoBeamTkApp:
         self.txt_exp.config(state="disabled")
 
     def _launch_voice_panel(self):
+        if (self.var_clock_source.get() or "audio").strip().lower() == "system":
+            messagebox.showwarning(
+                "Regia Voce Disabilitata",
+                "Con il Clock di Sistema (Software) la Regia Voce e i mixer microfonici sono disabilitati.\n\n"
+                "Seleziona 'Scheda Audio (Quarzo Hardware)' per abilitarli.",
+            )
+            return
         existing = getattr(self, "voice_panel_proc", None)
         if existing is not None and existing.poll() is None:
+
             messagebox.showinfo("Regia Voce Già Attiva", "Il pannello SonoBeam Voice è già aperto.")
             return
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -2993,11 +3069,21 @@ class SonoBeamTkApp:
 
                 threading.Thread(target=_idle_jack_worker, daemon=True).start()
 
+        if hasattr(self, "eq_status_leds"):
+            from sonobeam_jack import get_hub_eq_states
+            eq_states = get_hub_eq_states()
+            if eq_states != getattr(self, "_last_eq_led_states", None):
+                self._last_eq_led_states = list(eq_states)
+                for b_idx, (cv_e, oval_e) in self.eq_status_leds.items():
+                    is_on = (0 <= b_idx < len(eq_states)) and eq_states[b_idx]
+                    cv_e.itemconfig(oval_e, fill="#cc0000" if is_on else "#0284c7")
+
         if eco_on and is_jack_be:
             from sonobeam_jack import get_hub_peaks_db
             hub_ml, hub_mr, _ = get_hub_peaks_db()
             self.vu_left.draw(hub_ml, hub_ml, eco_mode=True)
             self.vu_right.draw(-96.0 if is_mono else hub_mr, -96.0 if is_mono else hub_mr, eco_mode=True)
+
         elif eco_on:
             self.vu_left.draw(-96.0, -96.0, eco_mode=True)
             self.vu_right.draw(-96.0, -96.0, eco_mode=True)
@@ -3187,11 +3273,18 @@ class SonoBeamTkApp:
                 pass
         self.jingle_panel_proc = None
 
+        try:
+            from SonoBeam_voice import reset_voice_defaults_and_push
+            reset_voice_defaults_and_push()
+        except Exception:
+            pass
+
         if not is_voice_lock_alive():
             stop_jack_server(self.jack_server_proc)
             self.jack_server_proc = None
 
         from sonobeam_jack import close_native_jack_probe, stop_persistent_jack_hub
+
         stop_persistent_jack_hub()
         close_native_jack_probe()
         self.root.destroy()

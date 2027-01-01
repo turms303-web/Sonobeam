@@ -90,7 +90,7 @@ class EQChannelBankConfig:
     process_mode: str = "stereo"  # "stereo" | "dual_mono" | "mid_side"
     preamp_db: float = 0.0
     output_gain_db: float = 0.0
-    limiter_enable: bool = True
+    limiter_enable: bool = False
     bands_stereo: List[EQBandConfig] = field(default_factory=_default_32_bands)
     bands_left: List[EQBandConfig] = field(default_factory=_default_32_bands)
     bands_right: List[EQBandConfig] = field(default_factory=_default_32_bands)
@@ -152,7 +152,7 @@ def push_eq_bank_to_hub(cfg: EQMixerConfig) -> bool:
         mode=mode_id,
         preamp_lin=pre_lin,
         out_gain_lin=out_lin,
-        limiter_enable=bool(bank.limiter_enable),
+        limiter_enable=False,
         en0=en0,
         coeffs0=c0,
         en1=en1,
@@ -189,7 +189,7 @@ def _parse_bank(raw_bank: object) -> EQChannelBankConfig:
         process_mode=mode,
         preamp_db=max(-18.0, min(18.0, float(raw_bank.get("preamp_db", 0.0)))),
         output_gain_db=max(-18.0, min(18.0, float(raw_bank.get("output_gain_db", 0.0)))),
-        limiter_enable=bool(raw_bank.get("limiter_enable", True)),
+        limiter_enable=False,
         bands_stereo=_parse_band_list(raw_bank.get("bands_stereo")),
         bands_left=_parse_band_list(raw_bank.get("bands_left")),
         bands_right=_parse_band_list(raw_bank.get("bands_right")),
@@ -544,8 +544,8 @@ class SonoBeamEQApp:
         self.var_ms_solo = tk.StringVar(value="both")
         self.var_preamp = tk.StringVar(value=f"{self.cfg.bank.preamp_db:.1f}")
         self.var_out_gain = tk.StringVar(value=f"{self.cfg.bank.output_gain_db:.1f}")
-        self.var_limiter = tk.BooleanVar(value=self.cfg.bank.limiter_enable)
         self.var_preset_sel = tk.StringVar(
+
             value="Voice Presence & De-Ess" if self.role in ("mic1", "mic2", "mic3", "mic4") else "Flat (0 dB)"
         )
 
@@ -702,9 +702,8 @@ class SonoBeamEQApp:
             ent_g.bind("<Return>", lambda e: self._on_gain_trim_changed())
             ent_g.bind("<FocusOut>", lambda e: self._on_gain_trim_changed())
 
-        ttk.Checkbutton(bar_mid, text="Limiter", variable=self.var_limiter, command=self._on_gain_trim_changed).pack(side="left", padx=(0, 8))
-
         cb_pre = ttk.Combobox(
+
             bar_mid,
             textvariable=self.var_preset_sel,
             values=[
@@ -852,9 +851,9 @@ class SonoBeamEQApp:
             self.var_proc_mode.set(bank.process_mode)
             self.var_preamp.set(f"{bank.preamp_db:.1f}")
             self.var_out_gain.set(f"{bank.output_gain_db:.1f}")
-            self.var_limiter.set(bank.limiter_enable)
 
             if bank.process_mode == "dual_mono":
+
                 self.cb_chan.config(values=["left", "right"], state="readonly")
                 if self.active_chan_key not in ("left", "right"):
                     self.active_chan_key = "left"
@@ -1053,7 +1052,7 @@ class SonoBeamEQApp:
             bank.output_gain_db = max(-18.0, min(18.0, float(self.var_out_gain.get().replace(",", "."))))
         except ValueError:
             pass
-        bank.limiter_enable = bool(self.var_limiter.get())
+        bank.limiter_enable = False
         self._redraw_graph()
         self._schedule_live_restart()
 
@@ -1111,11 +1110,13 @@ class SonoBeamEQApp:
         if not self.bus_active:
             return
         if push_eq_bank_to_hub(self.cfg):
+            broadcast_sonobeam_event("EQ_CHANGED")
             with self.state_lock:
                 self.status_msg = (
                     f"EQ [{self.role_label}] attivo in C 64-bit sull'Hub (0.0 ms latenza, live)"
                 )
         else:
+
             c_err = get_c_helper_error() or "Motore C Hub non disponibile."
             with self.state_lock:
                 self.status_msg = f"AVVISO MOTORE C: {c_err}"
@@ -1171,6 +1172,7 @@ class SonoBeamEQApp:
             self.cfg.global_bypass = prev_bypass
             self.bus_active = False
             broadcast_sonobeam_event(f"EQ_{self.role.upper()}_OFF")
+            broadcast_sonobeam_event("EQ_CHANGED")
 
         for p_role, p_proc in list(self.peer_procs.items()):
             if p_proc is not None and p_proc.poll() is None:

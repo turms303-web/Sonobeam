@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 from sonobeam_common import (
     BASE_CONFIG_DIR,
     atomic_write_json,
+    broadcast_sonobeam_event,
     config_file_lock,
     ensure_secure_config_dir,
     find_ffmpeg_bin,
@@ -28,6 +29,7 @@ from sonobeam_common import (
     jack_port_sort_key,
     read_jack_graph,
 )
+
 from SonoBeam_eq import load_eq_config, push_eq_bank_to_hub
 from sonobeam_hal import HAL
 from sonobeam_jack import JackDuplexBridge, ensure_persistent_jack_hub, is_native_libjack_available
@@ -306,6 +308,7 @@ class SonoBeamJingleApp:
                 ensure_persistent_jack_hub("SonoBeam_Hub")
                 eq_j = load_eq_config("jingle")
                 push_eq_bank_to_hub(eq_j)
+                broadcast_sonobeam_event("EQ_CHANGED")
             except Exception:
                 pass
 

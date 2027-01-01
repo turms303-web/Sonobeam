@@ -52,8 +52,8 @@ class VoiceMixerConfig:
     # Controllo Generale Fuori Onda (sgancia tutti i microfoni dalla diretta, restano in locale/mix-minus)
     global_off_air: bool = False
 
-    # Canale 1 (Conduttore — Mic Puro o Mix-Minus VoIP)
-    mic1_enable: bool = True
+    # Canale 1 (Conduttore — Default OFF, Mic Puro)
+    mic1_enable: bool = False
     mic1_mute: bool = False
     mic1_off_air: bool = False
     mic1_is_minus: bool = False
@@ -62,17 +62,17 @@ class VoiceMixerConfig:
     mic1_channels: int = 1
     mic1_gain_db: float = 0.0
 
-    # Canale 2 (Co-Conduttore / Ospite 1 — Mic Puro o Mix-Minus VoIP)
+    # Canale 2 (Co-Conduttore / Ospite 1 — Default OFF, Mic Puro)
     mic2_enable: bool = False
     mic2_mute: bool = False
     mic2_off_air: bool = False
     mic2_is_minus: bool = False
-    mic2_voip_app: str = "browser"
+    mic2_voip_app: str = "telegram"
     mic2_device: str = field(default_factory=lambda: HAL.default_mic2)
     mic2_channels: int = 1
     mic2_gain_db: float = 0.0
 
-    # Canale 3 (Ospite 2 — Mic Puro o Mix-Minus VoIP)
+    # Canale 3 (Ospite 2 — Default OFF, Mix-Minus Telegram)
     mic3_enable: bool = False
     mic3_mute: bool = False
     mic3_off_air: bool = False
@@ -82,7 +82,7 @@ class VoiceMixerConfig:
     mic3_channels: int = 1
     mic3_gain_db: float = 0.0
 
-    # Canale 4 (Ospite 3 — Mic Puro o Mix-Minus VoIP)
+    # Canale 4 (Ospite 3 — Default OFF, Mix-Minus WhatsApp / Browser)
     mic4_enable: bool = False
     mic4_mute: bool = False
     mic4_off_air: bool = False
@@ -196,6 +196,47 @@ def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monito
         pass
     return cfg
 
+def enforce_voice_safe_defaults(cfg: VoiceMixerConfig) -> VoiceMixerConfig:
+    """Forza tutti i 4 canali voce a OFF, 1-2 su Mic Puro, 3 su Mix-Minus Telegram, 4 su Mix-Minus WhatsApp."""
+    cfg.mic1_enable = False
+    cfg.mic1_mute = False
+    cfg.mic1_off_air = False
+    cfg.mic1_is_minus = False
+
+    cfg.mic2_enable = False
+    cfg.mic2_mute = False
+    cfg.mic2_off_air = False
+    cfg.mic2_is_minus = False
+
+    cfg.mic3_enable = False
+    cfg.mic3_mute = False
+    cfg.mic3_off_air = False
+    cfg.mic3_is_minus = True
+    cfg.mic3_voip_app = "telegram"
+
+    cfg.mic4_enable = False
+    cfg.mic4_mute = False
+    cfg.mic4_off_air = False
+    cfg.mic4_is_minus = True
+    cfg.mic4_voip_app = "browser"
+    return cfg
+
+
+def reset_voice_defaults_and_push(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
+    """Resetta i 4 canali voce all'assetto sicuro predefinito, salva su disco e aggiorna l'Hub C."""
+    cfg = load_voice_config(path)
+    enforce_voice_safe_defaults(cfg)
+    try:
+        save_voice_config(cfg, path)
+    except OSError:
+        pass
+    try:
+        push_voice_ctrl_to_hub(cfg, bus_active=False)
+    except Exception:
+        pass
+    return cfg
+
+
 def load_voice_config(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
     cfg = VoiceMixerConfig()
     if os.path.exists(path):
@@ -207,8 +248,8 @@ def load_voice_config(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
             cfg = VoiceMixerConfig(**valid)
         except (OSError, ValueError, TypeError):
             cfg = VoiceMixerConfig()
+    enforce_voice_safe_defaults(cfg)
     return _sync_from_main_sonobeam_conf(cfg)
-
 
 def detect_usb_audio_devices() -> List[Tuple[str, str]]:
     """Individua i dispositivi audio di cattura disponibili tramite HAL."""
@@ -626,11 +667,13 @@ class SonoBeamVoiceApp:
             cv_led = tk.Canvas(r_top, width=14, height=14, highlightthickness=0)
             cv_led.pack(side="left", padx=(0, 4))
             led_id = cv_led.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
-            ttk.Checkbutton(
+            chk_en = ttk.Checkbutton(
                 r_top, text=f"Ch {idx}", variable=sv["en"], command=lambda i=idx: self._on_slot_structure_change(i)
-            ).pack(side="left")
+            )
+            chk_en.pack(side="left")
 
             btn_mode = tk.Button(
+
                 r_top, text="MIC PURO", width=11, font=("Arial", 8, "bold"),
                 command=lambda i=idx: self._toggle_slot_minus(i),
             )
@@ -682,12 +725,14 @@ class SonoBeamVoiceApp:
             cb_g.pack(side="left", padx=(0, 6))
             cb_g.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
             cb_g.bind("<Return>", lambda e: self._on_live_param_change())
-            ttk.Button(r_gn, text=f"EQ Ch{idx}", width=7, command=lambda i=idx: self._open_slot_eq(i)).pack(side="right")
+            btn_eq = ttk.Button(r_gn, text=f"EQ Ch{idx}", width=7, command=lambda i=idx: self._open_slot_eq(i))
+            btn_eq.pack(side="right")
 
             self.slot_widgets[idx] = {
-                "cv": cv_led, "led": led_id, "btn_mode": btn_mode,
+                "cv": cv_led, "led": led_id, "chk_en": chk_en, "btn_mode": btn_mode,
                 "btn_off": btn_off, "btn_mute": btn_mute,
                 "lbl_src": lbl_src, "ent_dev": ent_dev, "cb_voip": cb_voip,
+                "cb_ch": cb_ch, "cb_gain": cb_g, "btn_eq": btn_eq,
             }
 
         f_dk = ttk.LabelFrame(self.root, text="Auto-Ducking Intelligente (Sidechain Compress sulla Base Musicale)")
@@ -900,6 +945,10 @@ class SonoBeamVoiceApp:
     def _refresh_leds(self):
 
         no_soundcard = (_get_active_clock_source() == "system")
+        if no_soundcard and self.bus_active:
+            self.toggle_bus()
+        if hasattr(self, "btn_master"):
+            self.btn_master.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "chk_voice_mon"):
             self.chk_voice_mon.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "chk_voice_no_voice"):
@@ -910,11 +959,15 @@ class SonoBeamVoiceApp:
                 self.btn_global_off_air.configure(text="FUORI ONDA (PARLA IN LOCALE)", bg="#d97706", fg="#ffffff")
             else:
                 self.btn_global_off_air.configure(text="DIRETTA ATTIVA (TUTTI IN ONDA)", bg="#1e293b", fg="#ffffff")
+            self.btn_global_off_air.config(state="disabled" if no_soundcard else "normal")
+
+        slot_state = "disabled" if no_soundcard else "normal"
+        combo_state = "disabled" if no_soundcard else "readonly"
 
         for idx in range(1, 5):
             sv = self.slot_vars[idx]
             sw = self.slot_widgets[idx]
-            en = bool(sv["en"].get())
+            en = bool(sv["en"].get()) and not no_soundcard
             mt = bool(sv["mute"].get())
             off_a = bool(sv["off_air"].get()) or g_off
             is_min = bool(sv["is_minus"].get())
@@ -922,28 +975,37 @@ class SonoBeamVoiceApp:
             led_col = "#555555" if not en else ("#FF8800" if mt else ("#0284c7" if off_a else "#00FF00"))
             sw["cv"].itemconfig(sw["led"], fill=led_col)
 
+            sw["chk_en"].config(state=slot_state)
             sw["btn_mode"].configure(
                 text="MIX-MINUS" if is_min else "MIC PURO",
                 bg="#0284c7" if is_min else "#334155",
                 fg="#ffffff",
+                state=slot_state,
             )
             sw["btn_off"].configure(
                 text="FUORI ONDA" if bool(sv["off_air"].get()) else "IN ONDA",
                 bg="#d97706" if bool(sv["off_air"].get()) else "#1e293b",
                 fg="#ffffff",
+                state=slot_state,
             )
             sw["btn_mute"].configure(
                 text="MUTED" if mt else "ON AIR",
                 bg="#cc0000" if mt else "#007700",
                 fg="#ffffff",
+                state=slot_state,
             )
+            sw["cb_ch"].config(state=combo_state)
+            sw["cb_gain"].config(state=slot_state)
+            sw["btn_eq"].config(state=slot_state)
             if is_min:
                 sw["lbl_src"].configure(text="App VoIP:")
                 sw["ent_dev"].pack_forget()
+                sw["cb_voip"].config(state=combo_state)
                 sw["cb_voip"].pack(side="left", padx=(0, 6))
             else:
                 sw["lbl_src"].configure(text="Device USB:")
                 sw["cb_voip"].pack_forget()
+                sw["ent_dev"].config(state=slot_state)
                 sw["ent_dev"].pack(side="left", padx=(0, 6))
 
         self.cv_dk.itemconfig(self.led_dk, fill="#00FF00" if self.var_duck_en.get() else "#555555")
@@ -964,7 +1026,15 @@ class SonoBeamVoiceApp:
 
     def toggle_bus(self):
         if not self.bus_active:
+            if _get_active_clock_source() == "system":
+                messagebox.showwarning(
+                    "Regia Voce Disabilitata",
+                    "Con il Clock di Sistema (Software) la Regia Voce e i mixer sono disabilitati.\n\n"
+                    "Seleziona 'Scheda Audio (Quarzo Hardware)' in SonoBeam per attivarli.",
+                )
+                return
             if not is_jack_running():
+
                 messagebox.showerror(
                     "Server JACK Non Attivo",
                     "Avvia prima il server JACK nella scheda 'JACK & Ascolto Locale' di SonoBeam.",
@@ -1159,6 +1229,7 @@ class SonoBeamVoiceApp:
                     pass
         if was_running and self.worker_thread is not None:
             self.worker_thread.join(timeout=3.0)
+        reset_voice_defaults_and_push()
         try:
             if os.path.lexists(VOICE_LOCK_PATH):
                 os.remove(VOICE_LOCK_PATH)
