@@ -746,19 +746,70 @@ class LinuxHAL(BaseAudioHAL):
         with config_file_lock():
             return self._apply_clock_source_locked(clock_source, sample_rate)
 
+    def _cleanup_dummy_kick_nodes(self, pactl_bin: Optional[str]) -> None:
+        pw_cli = shutil.which("pw-cli")
+        pw_dump = shutil.which("pw-dump")
+        prev_id = getattr(self, "_dummy_kick_node_id", None)
+        if prev_id and pw_cli:
+            try:
+                subprocess.run(
+                    [pw_cli, "destroy", str(prev_id)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self._dummy_kick_node_id = None
+
+        if pw_cli and pw_dump:
+            try:
+                import json as _json
+                res = subprocess.run([pw_dump, "Node"], capture_output=True, text=True, timeout=2.0, check=False)
+                if res.returncode == 0 and res.stdout:
+                    for item in _json.loads(res.stdout):
+                        props = (item.get("info") or {}).get("props") or {}
+                        if props.get("node.name") == "SonoBeam_Dummy_Kick":
+                            nid = str(item.get("id", ""))
+                            if nid.isdigit():
+                                subprocess.run(
+                                    [pw_cli, "destroy", nid],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=1.5,
+                                    check=False,
+                                )
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+
+        if pactl_bin:
+            mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
+            if mod_id:
+                try:
+                    subprocess.run(
+                        [pactl_bin, "unload-module", mod_id],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
     def _apply_clock_source_locked(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
         import time as _time
         src = (clock_source or "audio").strip().lower()
         rate = max(8000, min(192000, int(sample_rate)))
         pactl_bin = shutil.which("pactl")
+        pw_cli = shutil.which("pw-cli")
         pw_meta = shutil.which("pw-metadata")
         cache_key = (src, rate)
 
         if getattr(self, "_last_applied_clock", None) == cache_key:
             if src == "system":
-                clock_ok = (pactl_bin is None) or (self._find_sonobeam_clock_module_id(pactl_bin) is not None)
-                if clock_ok:
-                    return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+                if getattr(self, "_dummy_kick_node_id", None) is not None or pw_cli is None:
+                    return True, f"Clock di Sistema attivo (PipeWire Dummy-Driver {rate} Hz): scheda audio esclusa."
             else:
                 return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
 
@@ -774,72 +825,54 @@ class LinuxHAL(BaseAudioHAL):
                     )
                 except (OSError, subprocess.SubprocessError):
                     pass
+            self._cleanup_dummy_kick_nodes(pactl_bin)
             if pactl_bin:
                 try:
-                    mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
-                    if mod_id:
-                        subprocess.run(
-                            [pactl_bin, "unload-module", mod_id],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=1.5,
-                            check=False,
-                        )
-                        _time.sleep(0.05)
-                    subprocess.run(
-                        [
-                            pactl_bin,
-                            "load-module",
-                            "module-null-sink",
-                            "sink_name=SonoBeam_Clock",
-                            f"rate={rate}",
-                            "channels=2",
-                            "sink_properties='node.driver=true priority.driver=20000 node.always-process=true'",
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2.0,
-                        check=False,
-                    )
-                    for _ in range(10):
-                        _time.sleep(0.05)
-                        if self._find_sonobeam_clock_module_id(pactl_bin) is not None:
-                            break
                     self._set_alsa_cards_profile(pactl_bin, off=True)
-                    _time.sleep(0.05)
-                    subprocess.run(
-                        [pactl_bin, "set-default-sink", "SonoBeam_Clock"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.5,
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if pw_cli:
+                props_str = (
+                    f"factory.name=support.null-audio-sink "
+                    f"node.name=SonoBeam_Dummy_Kick "
+                    f'node.description="SonoBeam Dummy Clock" '
+                    f"media.class=Audio/Sink/Internal "
+                    f"object.linger=true "
+                    f"node.always-process=true "
+                    f"priority.session=0 "
+                    f"audio.rate={rate} "
+                    f"audio.channels=2 "
+                    f"audio.position=[FL,FR]"
+                )
+                try:
+                    res = subprocess.run(
+                        [pw_cli, "create-node", "adapter", props_str],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.5,
                         check=False,
                     )
+                    for tok in (res.stdout or "").replace(":", " ").split():
+                        if tok.isdigit():
+                            self._dummy_kick_node_id = tok
+                            break
                 except (OSError, subprocess.SubprocessError):
                     pass
 
             self._last_applied_clock = cache_key
-            return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+            return True, f"Clock di Sistema attivo (PipeWire Dummy-Driver {rate} Hz): scheda audio esclusa."
 
         self._last_applied_clock = cache_key
+        self._cleanup_dummy_kick_nodes(pactl_bin)
 
         if pactl_bin:
             try:
                 self._set_alsa_cards_profile(pactl_bin, off=False)
                 _time.sleep(0.15)
                 hw_sink = self._find_hardware_sink_name(pactl_bin)
-
                 if hw_sink:
                     subprocess.run(
                         [pactl_bin, "set-default-sink", hw_sink],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.5,
-                        check=False,
-                    )
-                mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
-                if mod_id:
-                    subprocess.run(
-                        [pactl_bin, "unload-module", mod_id],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=1.5,
