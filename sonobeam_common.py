@@ -285,13 +285,39 @@ def jack_port_sort_key(port_name: str) -> Tuple[int, str]:
     return (99, low)
 
 
+_SYSTEM_NOISE_PREFIXES: Tuple[str, ...] = (
+    "plasmashell",
+    "kwin",
+    "systemsettings",
+    "speech-dispatcher",
+    "pipewire",
+    "wireplumber",
+    "pulseaudio",
+    "xdg-desktop-portal",
+    "gnome-shell",
+    "notification",
+    "midi",
+    "dummy",
+    "freewheel",
+)
+
+
+def _is_system_noise_port(port_name: str) -> bool:
+    low = port_name.lower()
+    if low.startswith("sonobeam_"):
+        return True
+    client_part = low.split(":", 1)[0]
+    return client_part.startswith(_SYSTEM_NOISE_PREFIXES)
+
+
 def resolve_raw_player_ports(
     out_ports: List[str],
     source_pattern: str,
     excluded_prefixes: Tuple[str, ...],
 ) -> Tuple[List[str], List[str]]:
-    """Individua esclusivamente le porte del player esterno escludendo Hub, bus interni e hardware."""
-    pat_raw = (source_pattern or "strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink").strip()
+    """Individua esclusivamente le porte del player esterno escludendo Hub, bus interni, rumore desktop e hardware."""
+    default_rx = r"^(?:strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|librewolf|vivaldi|jackaudiosink)(?:[-_.\s\d].*)?:"
+    pat_raw = (source_pattern or default_rx).strip()
     allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
 
     clock_monitors = sorted(
@@ -301,10 +327,13 @@ def resolve_raw_player_ports(
     if clock_monitors:
         return clock_monitors, clock_monitors
 
+    internal_excl = excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_Jingle_")
     candidates = [
         p for p in out_ports
-        if not p.startswith(excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:"))
+        if not p.startswith(internal_excl)
+        and not _is_system_noise_port(p)
         and (allow_hw or not HAL.is_hardware_input_port(p))
+        and (allow_hw or not HAL.is_hardware_playback_port(p))
     ]
 
     try:
@@ -314,19 +343,9 @@ def resolve_raw_player_ports(
 
     matched = [p for p in candidates if src_rx.search(p)]
     if not matched:
-        app_candidates = [
-            p for p in candidates
-            if not HAL.is_hardware_playback_port(p)
-            and not p.lower().startswith(("midi", "dummy", "freewheel"))
-        ]
-        if not app_candidates:
-            return [], []
-        matched = app_candidates
+        return [], []
 
-    selected = sorted(
-        [p for p in matched if allow_hw or not HAL.is_hardware_input_port(p)],
-        key=jack_port_sort_key,
-    )
+    selected = sorted(matched, key=jack_port_sort_key)
     return selected, matched
 
 def resolve_music_source_ports(

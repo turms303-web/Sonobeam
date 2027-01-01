@@ -223,18 +223,18 @@ CONTENT_TYPES: Dict[str, str] = {
 }
 
 PLAYER_PROFILES: Dict[str, Tuple[str, str]] = {
-    "Strawberry": (r"strawberry|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.strawberry"),
-    "VLC": (r"vlc", "org.mpris.MediaPlayer2.vlc"),
-    "Audacious": (r"audacious", "org.mpris.MediaPlayer2.audacious"),
-    "Rhythmbox": (r"rhythmbox|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.rhythmbox"),
-    "Clementine": (r"clementine|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.clementine"),
-    "Elisa": (r"elisa|gst-launch|jackaudiosink", "org.mpris.MediaPlayer2.elisa"),
-    "DeaDBeeF": (r"deadbeef", "org.mpris.MediaPlayer2.deadbeef"),
-    "Spotify": (r"spotify", "org.mpris.MediaPlayer2.spotify"),
-    "mpv": (r"mpv", "org.mpris.MediaPlayer2.mpv"),
-    "Browser (Firefox/Chrome)": (r"firefox|chromium|chrome|brave", ""),
+    "Strawberry": (r"^(?:strawberry|jackaudiosink)(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.strawberry"),
+    "VLC": (r"^vlc(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.vlc"),
+    "Audacious": (r"^audacious(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.audacious"),
+    "Rhythmbox": (r"^(?:rhythmbox|jackaudiosink)(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.rhythmbox"),
+    "Clementine": (r"^(?:clementine|jackaudiosink)(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.clementine"),
+    "Elisa": (r"^(?:elisa|jackaudiosink)(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.elisa"),
+    "DeaDBeeF": (r"^deadbeef(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.deadbeef"),
+    "Spotify": (r"^spotify(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.spotify"),
+    "mpv": (r"^mpv(?:[-_.\s\d].*)?:", "org.mpris.MediaPlayer2.mpv"),
+    "Browser (Firefox/Chrome)": (r"^(?:firefox|chromium|chrome|brave|librewolf|vivaldi)(?:[-_.\s\d].*)?:", ""),
     "Auto (Tutti)": (
-        r"strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|gst-launch|jackaudiosink",
+        r"^(?:strawberry|vlc|audacious|rhythmbox|clementine|elisa|deadbeef|spotify|mpv|firefox|chromium|chrome|brave|librewolf|vivaldi|jackaudiosink)(?:[-_.\s\d].*)?:",
         "",
     ),
 }
