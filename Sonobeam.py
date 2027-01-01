@@ -974,11 +974,18 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             bufsize=0,
         )
         if use_native_jack_feeder:
-            from sonobeam_jack import JackCaptureFeeder
+            from sonobeam_jack import JackCaptureFeeder, query_native_jack_graph
             client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
             try:
                 feeder = JackCaptureFeeder(client_name, in_ch, proc.stdin)
                 setattr(proc, "_jack_feeder", feeder)
+                target_port = f"{client_name}:input_1"
+                for _ in range(25):
+                    snap = query_native_jack_graph(force=True)
+                    if snap is not None and target_port in snap[2]:
+                        break
+                    time.sleep(0.02)
+                sync_jack_routing(cfg, force=True)
             except Exception:
                 proc.terminate()
                 return None, src_tag
@@ -987,6 +994,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         if proc.stderr is not None:
             os.set_blocking(proc.stderr.fileno(), False)
         return proc, src_tag
+
     except OSError:
         return None, src_tag
 
@@ -1186,7 +1194,31 @@ class BroadcastSender:
 
     def is_connected(self) -> bool:
         with self._lock:
-            return self.sock is not None and not self._closed
+            if self.sock is None or self._closed:
+                return False
+            try:
+                rlist, _, _ = select.select([self.sock], [], [], 0.0)
+                if rlist:
+                    peek = self.sock.recv(64, socket.MSG_PEEK)
+                    if not peek:
+                        self.last_conn_error = "Connessione chiusa dal server"
+                        self._close_locked()
+                        if self._requires_stream_header():
+                            self._queue.clear()
+                            self._buffered_bytes = 0
+                            self.needs_encoder_restart = True
+                        return False
+            except (BlockingIOError, InterruptedError):
+                pass
+            except (OSError, ssl.SSLError) as exc:
+                self.last_conn_error = str(exc)[:70] or "Connessione persa"
+                self._close_locked()
+                if self._requires_stream_header():
+                    self._queue.clear()
+                    self._buffered_bytes = 0
+                    self.needs_encoder_restart = True
+                return False
+            return True
 
     def ensure_connected(self, force: bool = False) -> bool:
         """Connette o riconnette rispettando il backoff progressivo."""

@@ -1644,19 +1644,33 @@ class JackCaptureFeeder:
             self._closed = True
             ctx = self._ctx
             self._ctx = 0
-        # 1. Disattiva subito client JACK e chiude la pipe per sbloccare istantaneamente os.write()
-        if ctx:
-            self._helper.sb_jack_stop_client(ctypes.c_void_p(ctx))
+        # 1. Chiude subito il fd della pipe per sbloccare istantaneamente os.write() nel pump thread
         if self.target_stdin is not None:
+            try:
+                fd = self.target_stdin.fileno()
+                os.close(fd)
+            except (OSError, ValueError):
+                pass
             try:
                 self.target_stdin.close()
             except (OSError, ValueError):
                 pass
-        # 2. Attende uscita pulita del thread prima di liberare i ring buffer
-        if self._pump_thread.is_alive() and threading.current_thread() is not self._pump_thread:
-            self._pump_thread.join(timeout=1.0)
-        if ctx:
-            self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
+        # 2. Disattiva e distrugge il client JACK in background per non bloccare mai la GUI (BSD/Linux)
+        def _bg_destroy() -> None:
+            if ctx:
+                try:
+                    self._helper.sb_jack_stop_client(ctypes.c_void_p(ctx))
+                except Exception:
+                    pass
+            if self._pump_thread.is_alive() and threading.current_thread() is not self._pump_thread:
+                self._pump_thread.join(timeout=1.0)
+            if ctx:
+                try:
+                    self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_bg_destroy, daemon=True).start()
 
 _HUB_HANDLE: int = 0
 _HUB_LOCK = threading.Lock()
@@ -1969,19 +1983,34 @@ class JackDuplexBridge:
             self._closed = True
             ctx = self._ctx
             self._ctx = 0
-        # 1. Disattiva subito client JACK e chiude stdin/stdout per sbloccare os.write/os.read
-        if ctx:
-            self._helper.sb_jack_stop_client(ctypes.c_void_p(ctx))
+        # 1. Chiude subito i fd raw di stdin/stdout per sbloccare istantaneamente os.write/os.read
         for pipe_obj in (self.proc.stdin, self.proc.stdout):
             if pipe_obj is not None:
+                try:
+                    os.close(pipe_obj.fileno())
+                except (OSError, ValueError):
+                    pass
                 try:
                     pipe_obj.close()
                 except (OSError, ValueError):
                     pass
-        # 2. Attende uscita pulita dei thread prima di liberare memoria
-        for th in (self._in_thread, self._out_thread):
-            if th.is_alive() and threading.current_thread() is not th:
-                th.join(timeout=1.0)
-        if ctx:
-            self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
+        # 2. Disattiva e distrugge il client JACK in background per non bloccare mai la GUI (BSD/Linux)
+        def _bg_destroy() -> None:
+            if ctx:
+                try:
+                    self._helper.sb_jack_stop_client(ctypes.c_void_p(ctx))
+                except Exception:
+                    pass
+            cur_th = threading.current_thread()
+            for th in (self._in_thread, self._out_thread):
+                if th.is_alive() and cur_th is not th:
+                    th.join(timeout=1.0)
+            if ctx:
+                try:
+                    self._helper.sb_jack_destroy(ctypes.c_void_p(ctx))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_bg_destroy, daemon=True).start()
+
 

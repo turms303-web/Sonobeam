@@ -3166,7 +3166,9 @@ class SonoBeamTkApp:
                 cur_sender = self.active_sender
                 cur_enc = self.active_enc_proc
             if cur_enc is not None:
-                stop_encoder_process(cur_enc, timeout=0.5)
+                threading.Thread(
+                    target=stop_encoder_process, args=(cur_enc, 0.5), daemon=True
+                ).start()
             self.streaming = False
             self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700")
             if self.server_connected and cur_sender is not None and cur_sender.is_connected():
@@ -3177,7 +3179,7 @@ class SonoBeamTkApp:
                 self._start_keepalive_worker(cur_sender)
             else:
                 if cur_sender is not None:
-                    cur_sender.close()
+                    threading.Thread(target=cur_sender.close, daemon=True).start()
                 self.server_connected = False
                 with self.state_lock:
                     self.active_sender = None
