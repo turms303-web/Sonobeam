@@ -178,12 +178,12 @@ static void sb_cleanup_all_atexit(void) {
 
 static int rt_process_cb(jack_nframes_t nframes, void *arg) {
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)arg;
-    if (!ctx || !ctx->running || nframes == 0) return 0;
+    if (!ctx || !__atomic_load_n(&ctx->running, __ATOMIC_ACQUIRE) || nframes == 0) return 0;
 
     if (ctx->n_in > 0 && ctx->in_ring) {
         size_t cap = ctx->in_cap;
-        size_t w = ctx->in_w;
-        size_t r = ctx->in_r;
+        size_t w = __atomic_load_n(&ctx->in_w, __ATOMIC_RELAXED);
+        size_t r = __atomic_load_n(&ctx->in_r, __ATOMIC_ACQUIRE);
         size_t used = (w >= r) ? (w - r) : (cap - r + w);
         size_t free_sp = (cap > used + 1) ? (cap - used - 1) : 0;
         size_t need = (size_t)nframes * (size_t)ctx->n_in;
@@ -198,7 +198,7 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
                     w = (w + 1 == cap) ? 0 : (w + 1);
                 }
             }
-            ctx->in_w = w;
+            __atomic_store_n(&ctx->in_w, w, __ATOMIC_RELEASE);
             if (pthread_mutex_trylock(&ctx->wake_mtx) == 0) {
                 pthread_cond_signal(&ctx->wake_cond);
                 pthread_mutex_unlock(&ctx->wake_mtx);
@@ -208,8 +208,8 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
 
     if (ctx->n_out > 0 && ctx->out_ring) {
         size_t cap = ctx->out_cap;
-        size_t w = ctx->out_w;
-        size_t r = ctx->out_r;
+        size_t w = __atomic_load_n(&ctx->out_w, __ATOMIC_ACQUIRE);
+        size_t r = __atomic_load_n(&ctx->out_r, __ATOMIC_RELAXED);
         size_t avail = (w >= r) ? (w - r) : (cap - r + w);
         size_t need = (size_t)nframes * (size_t)ctx->n_out;
         float *ch_ptrs[16];
@@ -225,7 +225,7 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
                     if (ch_ptrs[c]) ch_ptrs[c][i] = v;
                 }
             }
-            ctx->out_r = r;
+            __atomic_store_n(&ctx->out_r, r, __ATOMIC_RELEASE);
         } else {
             for (int c = 0; c < ctx->n_out; c++) {
                 if (ch_ptrs[c]) memset(ch_ptrs[c], 0, (size_t)nframes * sizeof(float));
@@ -356,10 +356,10 @@ fail:
 
 size_t sb_jack_read_wait(void *ptr, float *dst, size_t max_floats, int timeout_ms) {
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)ptr;
-    if (!ctx || !ctx->running || !ctx->in_ring || max_floats == 0) return 0;
+    if (!ctx || !__atomic_load_n(&ctx->running, __ATOMIC_ACQUIRE) || !ctx->in_ring || max_floats == 0) return 0;
     size_t cap = ctx->in_cap;
-    size_t w = ctx->in_w;
-    size_t r = ctx->in_r;
+    size_t w = __atomic_load_n(&ctx->in_w, __ATOMIC_ACQUIRE);
+    size_t r = __atomic_load_n(&ctx->in_r, __ATOMIC_RELAXED);
     size_t avail = (w >= r) ? (w - r) : (cap - r + w);
     if (avail == 0 && timeout_ms > 0) {
         struct timespec ts;
@@ -370,13 +370,14 @@ size_t sb_jack_read_wait(void *ptr, float *dst, size_t max_floats, int timeout_m
             ts.tv_nsec %= 1000000000L;
         }
         pthread_mutex_lock(&ctx->wake_mtx);
-        if (ctx->running && ctx->in_w == ctx->in_r) {
+        if (__atomic_load_n(&ctx->running, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&ctx->in_w, __ATOMIC_ACQUIRE) == r) {
             pthread_cond_timedwait(&ctx->wake_cond, &ctx->wake_mtx, &ts);
         }
         pthread_mutex_unlock(&ctx->wake_mtx);
-        if (!ctx->running) return 0;
-        w = ctx->in_w;
-        r = ctx->in_r;
+        if (!__atomic_load_n(&ctx->running, __ATOMIC_ACQUIRE)) return 0;
+        w = __atomic_load_n(&ctx->in_w, __ATOMIC_ACQUIRE);
+        r = __atomic_load_n(&ctx->in_r, __ATOMIC_RELAXED);
         avail = (w >= r) ? (w - r) : (cap - r + w);
     }
     if (avail == 0) return 0;
@@ -385,16 +386,16 @@ size_t sb_jack_read_wait(void *ptr, float *dst, size_t max_floats, int timeout_m
         dst[i] = ctx->in_ring[r];
         r = (r + 1 == cap) ? 0 : (r + 1);
     }
-    ctx->in_r = r;
+    __atomic_store_n(&ctx->in_r, r, __ATOMIC_RELEASE);
     return to_read;
 }
 
 size_t sb_jack_write(void *ptr, const float *src, size_t count_floats) {
     sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)ptr;
-    if (!ctx || !ctx->running || !ctx->out_ring || count_floats == 0) return 0;
+    if (!ctx || !__atomic_load_n(&ctx->running, __ATOMIC_ACQUIRE) || !ctx->out_ring || count_floats == 0) return 0;
     size_t cap = ctx->out_cap;
-    size_t w = ctx->out_w;
-    size_t r = ctx->out_r;
+    size_t w = __atomic_load_n(&ctx->out_w, __ATOMIC_RELAXED);
+    size_t r = __atomic_load_n(&ctx->out_r, __ATOMIC_ACQUIRE);
     size_t used = (w >= r) ? (w - r) : (cap - r + w);
     size_t free_sp = (cap > used + 1) ? (cap - used - 1) : 0;
     size_t to_write = (free_sp < count_floats) ? free_sp : count_floats;
@@ -402,7 +403,7 @@ size_t sb_jack_write(void *ptr, const float *src, size_t count_floats) {
         ctx->out_ring[w] = src[i];
         w = (w + 1 == cap) ? 0 : (w + 1);
     }
-    ctx->out_w = w;
+    __atomic_store_n(&ctx->out_w, w, __ATOMIC_RELEASE);
     return to_write;
 }
 
@@ -548,21 +549,44 @@ int sb_jack_query_graph(const char *lib_path, const char *probe_name,
     if (out_sr) *out_sr = (int)g_p_sr(g_probe_cli);
     const char **ports = g_p_ports(g_probe_cli, NULL, JACK_DEFAULT_AUDIO_TYPE, 0);
     size_t pos = 0;
+    size_t needed = 1;
+    int truncated = 0;
+    char scratch[2];
     if (ports) {
-        for (size_t i = 0; ports[i] != NULL && pos + 64 < out_buf_sz; i++) {
+        for (size_t i = 0; ports[i] != NULL; i++) {
             jack_port_t *jp = g_p_by_name(g_probe_cli, ports[i]);
             if (!jp) continue;
             int fl = g_p_flags(jp);
             char dir = (fl & JACK_PORT_IS_OUTPUT) ? 'O' : ((fl & JACK_PORT_IS_INPUT) ? 'I' : '?');
             int is_phys = (fl & JACK_PORT_IS_PHYSICAL) ? 1 : 0;
-            int n = snprintf(out_buf + pos, out_buf_sz - pos, "P\t%c\t%s\t%d\n", dir, ports[i], is_phys);
-            if (n > 0) pos += (size_t)n;
+            size_t avail = (out_buf_sz > pos) ? (out_buf_sz - pos) : 0;
+            char *dst_p = (avail > 0) ? (out_buf + pos) : scratch;
+            int n = snprintf(dst_p, avail, "P\t%c\t%s\t%d\n", dir, ports[i], is_phys);
+            if (n > 0) {
+                needed += (size_t)n;
+                if ((size_t)n < avail) {
+                    pos += (size_t)n;
+                } else {
+                    pos = out_buf_sz;
+                    truncated = 1;
+                }
+            }
             if (dir == 'O') {
                 const char **cs = g_p_conns(g_probe_cli, jp);
                 if (cs) {
-                    for (size_t j = 0; cs[j] != NULL && pos + 64 < out_buf_sz; j++) {
-                        int m = snprintf(out_buf + pos, out_buf_sz - pos, "L\t%s\t%s\n", ports[i], cs[j]);
-                        if (m > 0) pos += (size_t)m;
+                    for (size_t j = 0; cs[j] != NULL; j++) {
+                        size_t avail_c = (out_buf_sz > pos) ? (out_buf_sz - pos) : 0;
+                        char *dst_c = (avail_c > 0) ? (out_buf + pos) : scratch;
+                        int m = snprintf(dst_c, avail_c, "L\t%s\t%s\n", ports[i], cs[j]);
+                        if (m > 0) {
+                            needed += (size_t)m;
+                            if ((size_t)m < avail_c) {
+                                pos += (size_t)m;
+                            } else {
+                                pos = out_buf_sz;
+                                truncated = 1;
+                            }
+                        }
                     }
                     if (g_p_free) g_p_free((void *)cs);
                 }
@@ -572,6 +596,10 @@ int sb_jack_query_graph(const char *lib_path, const char *probe_name,
     }
 
     pthread_mutex_unlock(&g_probe_mtx);
+    if (truncated) {
+        if (out_sr) *out_sr = (int)needed;
+        return -2;
+    }
     return 0;
 }
 
@@ -589,12 +617,34 @@ int sb_jack_native_link(const char *src, const char *dst, int do_connect) {
     return rc;
 }
 
+#define SB_LIM_LOOKAHEAD_MAX 512
+
+typedef struct {
+    int enable;
+    int route_music;
+    int route_jingle;
+    int route_voice;
+    float drive_lin;
+    float thresh_lin;
+    float ceiling_lin;
+    float lookahead_ms;
+    float hold_ms;
+    float release_ms;
+    int soft_clip;
+} sb_limiter_ctrl_t;
+
 typedef struct {
     uint32_t magic;
-    sb_eq_bank_params_t eq_bufs[SB_NUM_BANKS][2];
-    volatile int eq_active_idx[SB_NUM_BANKS];
-    sb_voice_ctrl_t voice_bufs[2];
-    volatile int voice_active_idx;
+    sb_eq_bank_params_t eq_bufs[SB_NUM_BANKS][3];
+    uint32_t eq_write_seq[SB_NUM_BANKS];
+    int eq_active_idx[SB_NUM_BANKS];
+    sb_voice_ctrl_t voice_bufs[3];
+    uint32_t voice_write_seq;
+    int voice_active_idx;
+    sb_limiter_ctrl_t lim_bufs[3];
+    uint32_t lim_write_seq;
+    int lim_active_idx;
+    volatile float lim_gr_min;
     volatile float peak_music_l;
     volatile float peak_music_r;
     volatile float peak_voice;
@@ -616,17 +666,17 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
     void *mem = mmap(NULL, sizeof(sb_hub_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (mem == MAP_FAILED || !mem) return NULL;
-        sb_hub_shm_t *shm = (sb_hub_shm_t *)mem;
-    if (shm->magic != 0x53424834U) {
+    sb_hub_shm_t *shm = (sb_hub_shm_t *)mem;
+    if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != 0x53424836U) {
         memset(shm, 0, sizeof(sb_hub_shm_t));
         for (int b = 0; b < SB_NUM_BANKS; b++) {
-            for (int k = 0; k < 2; k++) {
+            for (int k = 0; k < 3; k++) {
                 shm->eq_bufs[b][k].bypass = 1;
                 shm->eq_bufs[b][k].preamp_lin = 1.0;
                 shm->eq_bufs[b][k].out_gain_lin = 1.0;
             }
         }
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < 3; k++) {
             for (int m = 0; m < SB_NUM_MICS; m++) {
                 shm->voice_bufs[k].mic_gain_lin[m] = 1.0f;
             }
@@ -636,9 +686,21 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
             shm->voice_bufs[k].duck_rel_coeff = 0.00005f;
             shm->voice_bufs[k].monitor_enable = 1;
             shm->voice_bufs[k].monitor_exclude_voice = 1;
+
+            shm->lim_bufs[k].enable = 1;
+            shm->lim_bufs[k].route_music = 0;
+            shm->lim_bufs[k].route_jingle = 0;
+            shm->lim_bufs[k].route_voice = 1;
+            shm->lim_bufs[k].drive_lin = 1.0f;
+            shm->lim_bufs[k].thresh_lin = 0.84140f;  /* -1.5 dBFS */
+            shm->lim_bufs[k].ceiling_lin = 0.89125f; /* -1.0 dBFS */
+            shm->lim_bufs[k].lookahead_ms = 2.0f;
+            shm->lim_bufs[k].hold_ms = 18.0f;
+            shm->lim_bufs[k].release_ms = 65.0f;
+            shm->lim_bufs[k].soft_clip = 1;
         }
-        __sync_synchronize();
-        shm->magic = 0x53424834U;
+        shm->lim_gr_min = 1.0f;
+        __atomic_store_n(&shm->magic, 0x53424836U, __ATOMIC_RELEASE);
     }
 
     g_hub_shm = shm;
@@ -666,10 +728,17 @@ typedef struct sb_hub_ctx {
     double sc_hp_z1, sc_hp_z2;
     float duck_env;
     float duck_gain;
+
+    double sample_rate;
+    float lim_delay_l[SB_LIM_LOOKAHEAD_MAX];
+    float lim_delay_r[SB_LIM_LOOKAHEAD_MAX];
+    int lim_delay_len;
+    int lim_delay_pos;
+    int lim_hold_cnt;
     float lim_gain;
 
-    volatile int running;
-    volatile int server_gone;
+    int running;
+    int server_gone;
 } sb_hub_ctx_t;
 
 static inline double sb_process_biquad(double x, const sb_biquad_coeffs_t *c, sb_biquad_state_t *s) {
@@ -742,9 +811,13 @@ static void on_hub_shutdown(void *arg) {
     h->running = 0;
 }
 
+static inline int sb_clamp_slot3(int idx) {
+    return (idx >= 0 && idx < 3) ? idx : 0;
+}
+
 static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
     sb_hub_ctx_t *h = (sb_hub_ctx_t *)arg;
-    if (!h || !h->running || !h->shm || nframes == 0) return 0;
+    if (!h || !__atomic_load_n(&h->running, __ATOMIC_ACQUIRE) || !h->shm || nframes == 0) return 0;
 
     const float *in_b[12];
     float *out_b[14];
@@ -756,17 +829,18 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
     }
 
     sb_hub_shm_t *shm = h->shm;
-    const sb_eq_bank_params_t *p_eq_music  = &shm->eq_bufs[0][shm->eq_active_idx[0] & 1];
-    const sb_eq_bank_params_t *p_eq_jingle = &shm->eq_bufs[3][shm->eq_active_idx[3] & 1];
+    const sb_eq_bank_params_t *p_eq_music  = &shm->eq_bufs[0][sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[0], __ATOMIC_ACQUIRE))];
+    const sb_eq_bank_params_t *p_eq_jingle = &shm->eq_bufs[3][sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[3], __ATOMIC_ACQUIRE))];
     const sb_eq_bank_params_t *p_eq_mics[SB_NUM_MICS] = {
-        &shm->eq_bufs[1][shm->eq_active_idx[1] & 1],
-        &shm->eq_bufs[2][shm->eq_active_idx[2] & 1],
-        &shm->eq_bufs[4][shm->eq_active_idx[4] & 1],
-        &shm->eq_bufs[5][shm->eq_active_idx[5] & 1],
+        &shm->eq_bufs[1][sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[1], __ATOMIC_ACQUIRE))],
+        &shm->eq_bufs[2][sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[2], __ATOMIC_ACQUIRE))],
+        &shm->eq_bufs[4][sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[4], __ATOMIC_ACQUIRE))],
+        &shm->eq_bufs[5][sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[5], __ATOMIC_ACQUIRE))],
     };
     const int mic_eq_bank_idx[SB_NUM_MICS] = {1, 2, 4, 5};
     const int mic_in_port_idx[SB_NUM_MICS] = {2, 4, 8, 10};
-    const sb_voice_ctrl_t *vc = &shm->voice_bufs[shm->voice_active_idx & 1];
+    const sb_voice_ctrl_t *vc = &shm->voice_bufs[sb_clamp_slot3(__atomic_load_n(&shm->voice_active_idx, __ATOMIC_ACQUIRE))];
+    const sb_limiter_ctrl_t *lc = &shm->lim_bufs[sb_clamp_slot3(__atomic_load_n(&shm->lim_active_idx, __ATOMIC_ACQUIRE))];
 
     float pk_ml = shm->peak_music_l * 0.92f;
     float pk_mr = shm->peak_music_r * 0.92f;
@@ -776,16 +850,41 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         pk_m[m] = shm->peak_mics[m] * 0.92f;
     }
 
-    for (jack_nframes_t s = 0; s < nframes; s++) {
-        double m_l = in_b[0] ? (double)in_b[0][s] : 0.0;
-        double m_r = in_b[1] ? (double)in_b[1][s] : 0.0;
-        sb_process_eq_bank(p_eq_music, h->eq_st0[0], h->eq_st1[0], &m_l, &m_r);
+    double fs = (h->sample_rate >= 8000.0) ? h->sample_rate : 48000.0;
+    int lim_active = (lc->enable && (lc->route_music || lc->route_jingle || lc->route_voice));
+    int target_la = (int)(fs * ((double)lc->lookahead_ms / 1000.0) + 0.5);
+    if (target_la < 1) target_la = 1;
+    if (target_la > SB_LIM_LOOKAHEAD_MAX) target_la = SB_LIM_LOOKAHEAD_MAX;
+    if (target_la != h->lim_delay_len) {
+        memset(h->lim_delay_l, 0, sizeof(h->lim_delay_l));
+        memset(h->lim_delay_r, 0, sizeof(h->lim_delay_r));
+        h->lim_delay_len = target_la;
+        h->lim_delay_pos = 0;
+    }
+    int d_len = h->lim_delay_len;
+    int d_pos = h->lim_delay_pos;
+    int hold_samples = (int)(fs * ((double)lc->hold_ms / 1000.0) + 0.5);
+    if (hold_samples < 0) hold_samples = 0;
+    float att_step = 1.0f / (float)d_len;
+    double rel_sec = (lc->release_ms > 1.0f) ? ((double)lc->release_ms / 1000.0) : 0.001;
+    float rel_coeff = (float)(1.0 - exp(-1.0 / (fs * rel_sec)));
+    float lim_drive = lc->drive_lin;
+    float lim_th = lc->thresh_lin;
+    float lim_ceil = lc->ceiling_lin;
+    float lim_head = fmaxf(0.01f, 0.99f - lim_ceil);
+    float block_gr_min = 1.0f;
 
-        double j_l = in_b[6] ? (double)in_b[6][s] : 0.0;
-        double j_r = in_b[7] ? (double)in_b[7][s] : 0.0;
-        sb_process_eq_bank(p_eq_jingle, h->eq_st0[3], h->eq_st1[3], &j_l, &j_r);
-        m_l += j_l;
-        m_r += j_r;
+    for (jack_nframes_t s = 0; s < nframes; s++) {
+        double m_only_l = in_b[0] ? (double)in_b[0][s] : 0.0;
+        double m_only_r = in_b[1] ? (double)in_b[1][s] : 0.0;
+        sb_process_eq_bank(p_eq_music, h->eq_st0[0], h->eq_st1[0], &m_only_l, &m_only_r);
+
+        double j_only_l = in_b[6] ? (double)in_b[6][s] : 0.0;
+        double j_only_r = in_b[7] ? (double)in_b[7][s] : 0.0;
+        sb_process_eq_bank(p_eq_jingle, h->eq_st0[3], h->eq_st1[3], &j_only_l, &j_only_r);
+
+        double m_l = m_only_l + j_only_l;
+        double m_r = m_only_r + j_only_r;
 
         double u_l[SB_NUM_MICS] = {0.0, 0.0, 0.0, 0.0};
         double u_r[SB_NUM_MICS] = {0.0, 0.0, 0.0, 0.0};
@@ -850,27 +949,87 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
             h->duck_gain += 0.01f * (1.0f - h->duck_gain);
         }
 
-        float ducked_ml = (float)m_l * h->duck_gain;
-        float ducked_mr = (float)m_r * h->duck_gain;
+        float ducked_mus_l = (float)m_only_l * h->duck_gain;
+        float ducked_mus_r = (float)m_only_r * h->duck_gain;
+        float ducked_jng_l = (float)j_only_l * h->duck_gain;
+        float ducked_jng_r = (float)j_only_r * h->duck_gain;
+        float ducked_ml = ducked_mus_l + ducked_jng_l;
+        float ducked_mr = ducked_mus_r + ducked_jng_r;
 
         float a_ml = fabsf(ducked_ml);
         float a_mr = fabsf(ducked_mr);
         if (a_ml > pk_ml) pk_ml = a_ml;
         if (a_mr > pk_mr) pk_mr = a_mr;
 
-        float v_pk = fmaxf(fabsf(on_air_l), fabsf(on_air_r));
-        const float lim_ceil = 0.89125f;
-        float req_lim = (v_pk > lim_ceil) ? (lim_ceil / v_pk) : 1.0f;
-        if (req_lim < h->lim_gain) {
-            h->lim_gain = req_lim;
-        } else {
-            h->lim_gain += 0.002f * (1.0f - h->lim_gain);
-        }
-        float v_air_l = on_air_l * h->lim_gain;
-        float v_air_r = on_air_r * h->lim_gain;
+        float b_l = 0.0f;
+        float b_r = 0.0f;
 
-        float b_l = ducked_ml + v_air_l;
-        float b_r = ducked_mr + v_air_r;
+        if (lim_active) {
+            float lim_in_l = 0.0f, lim_in_r = 0.0f;
+            float byp_l = 0.0f, byp_r = 0.0f;
+
+            if (lc->route_music) { lim_in_l += ducked_mus_l; lim_in_r += ducked_mus_r; }
+            else                 { byp_l    += ducked_mus_l; byp_r    += ducked_mus_r; }
+
+            if (lc->route_jingle) { lim_in_l += ducked_jng_l; lim_in_r += ducked_jng_r; }
+            else                  { byp_l    += ducked_jng_l; byp_r    += ducked_jng_r; }
+
+            if (lc->route_voice) { lim_in_l += on_air_l; lim_in_r += on_air_r; }
+            else                 { byp_l    += on_air_l; byp_r    += on_air_r; }
+
+            lim_in_l *= lim_drive;
+            lim_in_r *= lim_drive;
+
+            float del_l = h->lim_delay_l[d_pos];
+            float del_r = h->lim_delay_r[d_pos];
+            h->lim_delay_l[d_pos] = lim_in_l;
+            h->lim_delay_r[d_pos] = lim_in_r;
+            d_pos = (d_pos + 1 >= d_len) ? 0 : (d_pos + 1);
+
+            float sig_pk = fmaxf(fabsf(lim_in_l), fabsf(lim_in_r));
+            float target_cap = (lim_th < lim_ceil) ? lim_th : lim_ceil;
+            float req_lim = (sig_pk > target_cap) ? (target_cap / sig_pk) : 1.0f;
+
+            if (req_lim < h->lim_gain) {
+                h->lim_gain -= att_step * (h->lim_gain - req_lim);
+                if (h->lim_gain < req_lim) h->lim_gain = req_lim;
+                h->lim_hold_cnt = hold_samples;
+            } else if (h->lim_hold_cnt > 0) {
+                h->lim_hold_cnt--;
+            } else {
+                h->lim_gain += rel_coeff * (1.0f - h->lim_gain);
+            }
+
+            if (h->lim_gain < block_gr_min) {
+                block_gr_min = h->lim_gain;
+            }
+
+            float lim_out_l = del_l * h->lim_gain;
+            float lim_out_r = del_r * h->lim_gain;
+
+            if (lc->soft_clip) {
+                float va_l = fabsf(lim_out_l);
+                if (va_l > lim_ceil) {
+                    float over = (va_l - lim_ceil) / lim_head;
+                    float shaped = lim_ceil + lim_head * (over / (1.0f + over));
+                    lim_out_l = (lim_out_l >= 0.0f) ? shaped : -shaped;
+                }
+                float va_r = fabsf(lim_out_r);
+                if (va_r > lim_ceil) {
+                    float over = (va_r - lim_ceil) / lim_head;
+                    float shaped = lim_ceil + lim_head * (over / (1.0f + over));
+                    lim_out_r = (lim_out_r >= 0.0f) ? shaped : -shaped;
+                }
+            }
+
+            b_l = byp_l + lim_out_l;
+            b_r = byp_r + lim_out_r;
+        } else {
+            h->lim_gain += 0.01f * (1.0f - h->lim_gain);
+            b_l = ducked_ml + on_air_l;
+            b_r = ducked_mr + on_air_r;
+        }
+
         float mon_l = ducked_ml + mon_v_l;
         float mon_r = ducked_mr + mon_v_r;
 
@@ -891,9 +1050,13 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         }
     }
 
+    h->lim_delay_pos = d_pos;
+    float prev_gr = shm->lim_gr_min;
+    float next_gr = (block_gr_min < prev_gr) ? block_gr_min : (prev_gr + 0.25f * (block_gr_min - prev_gr));
+    shm->lim_gr_min = next_gr;
     shm->peak_music_l = pk_ml;
     shm->peak_music_r = pk_mr;
-    shm->peak_voice   = pk_v;
+    shm->peak_voice = pk_v;
     for (int m = 0; m < SB_NUM_MICS; m++) {
         shm->peak_mics[m] = pk_m[m];
     }
@@ -901,13 +1064,15 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
 }
 
 void sb_jack_hub_set_eq_bank(void *ptr, int bank_id, int bypass, int mode,
+
                              double preamp_lin, double out_gain_lin, int limiter_enable,
                              const int *en0, const double *c0,
                              const int *en1, const double *c1) {
     (void)ptr;
     sb_hub_shm_t *shm = sb_get_hub_shm();
     if (!shm || bank_id < 0 || bank_id >= SB_NUM_BANKS) return;
-    int next_idx = (shm->eq_active_idx[bank_id] & 1) ^ 1;
+    uint32_t seq = __atomic_add_fetch(&shm->eq_write_seq[bank_id], 1U, __ATOMIC_RELAXED);
+    int next_idx = (int)(seq % 3U);
     sb_eq_bank_params_t *dst = &shm->eq_bufs[bank_id][next_idx];
     dst->bypass = bypass;
     dst->mode = mode;
@@ -932,8 +1097,7 @@ void sb_jack_hub_set_eq_bank(void *ptr, int bank_id, int bypass, int mode,
             dst->ch1[i].a2 = c1[i * 5 + 4];
         }
     }
-    __sync_synchronize();
-    shm->eq_active_idx[bank_id] = next_idx;
+    __atomic_store_n(&shm->eq_active_idx[bank_id], next_idx, __ATOMIC_RELEASE);
 }
 
 void sb_jack_hub_set_voice_ctrl(void *ptr,
@@ -946,7 +1110,8 @@ void sb_jack_hub_set_voice_ctrl(void *ptr,
     (void)ptr;
     sb_hub_shm_t *shm = sb_get_hub_shm();
     if (!shm) return;
-    int next_idx = (shm->voice_active_idx & 1) ^ 1;
+    uint32_t seq = __atomic_add_fetch(&shm->voice_write_seq, 1U, __ATOMIC_RELAXED);
+    int next_idx = (int)(seq % 3U);
     sb_voice_ctrl_t *dst = &shm->voice_bufs[next_idx];
     for (int m = 0; m < SB_NUM_MICS; m++) {
         dst->mic_active[m]   = mic_act ? mic_act[m] : 0;
@@ -962,8 +1127,7 @@ void sb_jack_hub_set_voice_ctrl(void *ptr,
     dst->duck_rel_coeff = duck_rel;
     dst->monitor_enable = mon_en;
     dst->monitor_exclude_voice = mon_excl_voice;
-    __sync_synchronize();
-    shm->voice_active_idx = next_idx;
+    __atomic_store_n(&shm->voice_active_idx, next_idx, __ATOMIC_RELEASE);
 }
 
 void sb_jack_hub_get_peaks(void *ptr, float *out_ml, float *out_mr, float *out_v) {
@@ -989,9 +1153,41 @@ void sb_jack_hub_get_eq_states(void *ptr, int *out_active_6) {
         return;
     }
     for (int b = 0; b < SB_NUM_BANKS; b++) {
-        int idx = shm->eq_active_idx[b] & 1;
+        int idx = sb_clamp_slot3(__atomic_load_n(&shm->eq_active_idx[b], __ATOMIC_ACQUIRE));
         out_active_6[b] = shm->eq_bufs[b][idx].bypass ? 0 : 1;
     }
+}
+
+void sb_jack_hub_set_limiter(void *ptr, int enable,
+                             int route_music, int route_jingle, int route_voice,
+                             float drive_lin, float thresh_lin, float ceiling_lin,
+                             float lookahead_ms, float hold_ms, float release_ms,
+                             int soft_clip) {
+    (void)ptr;
+    sb_hub_shm_t *shm = sb_get_hub_shm();
+    if (!shm) return;
+    uint32_t seq = __atomic_add_fetch(&shm->lim_write_seq, 1U, __ATOMIC_RELAXED);
+    int next_idx = (int)(seq % 3U);
+    sb_limiter_ctrl_t *dst = &shm->lim_bufs[next_idx];
+    dst->enable = enable;
+    dst->route_music = route_music;
+    dst->route_jingle = route_jingle;
+    dst->route_voice = route_voice;
+    dst->drive_lin = drive_lin;
+    dst->thresh_lin = thresh_lin;
+    dst->ceiling_lin = ceiling_lin;
+    dst->lookahead_ms = lookahead_ms;
+    dst->hold_ms = hold_ms;
+    dst->release_ms = release_ms;
+    dst->soft_clip = soft_clip;
+    __atomic_store_n(&shm->lim_active_idx, next_idx, __ATOMIC_RELEASE);
+}
+
+float sb_jack_hub_get_lim_gr(void *ptr) {
+    (void)ptr;
+    sb_hub_shm_t *shm = sb_get_hub_shm();
+    if (!shm) return 1.0f;
+    return shm->lim_gr_min;
 }
 
 void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
@@ -1021,6 +1217,7 @@ void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
 
     double fs = h->p_sr ? (double)h->p_sr(h->client) : 48000.0;
     if (fs < 8000.0) fs = 48000.0;
+    h->sample_rate = fs;
     double w0 = 2.0 * 3.14159265358979323846 * 85.0 / fs;
     double cos_w = cos(w0);
     double alpha = sin(w0) / 1.4142135623730951;
@@ -1031,6 +1228,13 @@ void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
     h->sc_hp_a1 = (-2.0 * cos_w) / a0;
     h->sc_hp_a2 = (1.0 - alpha) / a0;
     h->duck_gain = 1.0f;
+
+    int la_samples = (int)(fs * 0.002 + 0.5);
+    if (la_samples < 16) la_samples = 16;
+    if (la_samples > SB_LIM_LOOKAHEAD_MAX) la_samples = SB_LIM_LOOKAHEAD_MAX;
+    h->lim_delay_len = la_samples;
+    h->lim_delay_pos = 0;
+    h->lim_hold_cnt = 0;
     h->lim_gain  = 1.0f;
 
     const char *in_names[12]  = {
@@ -1088,6 +1292,7 @@ void sb_jack_hub_destroy(void *ptr) {
 """
 
 _HELPER_LIB: Optional[ctypes.CDLL] = None
+_HELPER_BUILD_FAILED: bool = False
 _HELPER_LOCK = threading.Lock()
 _C_BUILD_ERROR: str = ""
 
@@ -1122,14 +1327,19 @@ def _find_libjack_path() -> Optional[str]:
 
 
 def _get_c_helper() -> Optional[ctypes.CDLL]:
-    global _HELPER_LIB, _C_BUILD_ERROR
+    global _HELPER_LIB, _HELPER_BUILD_FAILED, _C_BUILD_ERROR
     if _HELPER_LIB is not None:
         return _HELPER_LIB
+    if _HELPER_BUILD_FAILED:
+        return None
     with _HELPER_LOCK:
         if _HELPER_LIB is not None:
             return _HELPER_LIB
+        if _HELPER_BUILD_FAILED:
+            return None
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
+            _HELPER_BUILD_FAILED = True
             _C_BUILD_ERROR = "Compilatore C (cc/gcc/clang) non trovato: motore DSP/Hub C disabilitato."
             return None
         cfg_dir = os.path.expanduser("~/.config/sonobeam")
@@ -1151,10 +1361,13 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                         last_cc_err = ""
                         break
                     err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
-                    if err_lines:
-                        last_cc_err = err_lines[-1][:140]
+                    real_errs = [ln for ln in err_lines if "error:" in ln.lower()]
+                    if real_errs:
+                        last_cc_err = real_errs[0][:180]
+                    elif err_lines:
+                        last_cc_err = " | ".join(err_lines[:2])[:180]
             except (OSError, subprocess.SubprocessError) as exc:
-                last_cc_err = str(exc)[:140]
+                last_cc_err = str(exc)[:180]
             finally:
                 for p_rem in (c_path, tmp_so):
                     if os.path.lexists(p_rem):
@@ -1163,6 +1376,7 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                         except OSError:
                             pass
             if not os.path.exists(so_path):
+                _HELPER_BUILD_FAILED = True
                 _C_BUILD_ERROR = f"Compilazione libreria C fallita ({os.path.basename(cc)}): {last_cc_err or 'errore sconosciuto'}"
                 return None
 
@@ -1226,6 +1440,16 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                 ctypes.POINTER(ctypes.c_int),
             ]
             lib.sb_jack_hub_get_eq_states.restype = None
+            lib.sb_jack_hub_set_limiter.argtypes = [
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                ctypes.c_int,
+            ]
+            lib.sb_jack_hub_set_limiter.restype = None
+            lib.sb_jack_hub_get_lim_gr.argtypes = [ctypes.c_void_p]
+            lib.sb_jack_hub_get_lim_gr.restype = ctypes.c_float
             lib.sb_jack_hub_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
             lib.sb_jack_hub_create.restype = ctypes.c_void_p
             lib.sb_jack_hub_destroy.argtypes = [ctypes.c_void_p]
@@ -1286,19 +1510,36 @@ def query_native_jack_graph(force: bool = False):
     if not force and _CACHED_GRAPH_DATA is not None and cur_epoch == _CACHED_GRAPH_EPOCH and cur_epoch > 1:
         return _CACHED_GRAPH_DATA
 
-    buf = ctypes.create_string_buffer(65536)
+    buf_sz = 131072
     sr_out = ctypes.c_int(0)
-    rc = int(helper.sb_jack_query_graph(
-        lib_path.encode("utf-8"),
-        f"SonoBeam_Probe_{os.getpid()}".encode("utf-8"),
-        buf,
-        len(buf),
-        ctypes.byref(sr_out),
-    ))
+    probe_name_b = f"SonoBeam_Probe_{os.getpid()}".encode("utf-8")
+    lib_path_b = lib_path.encode("utf-8")
+    rc = -1
+    buf = ctypes.create_string_buffer(buf_sz)
+
+    for _ in range(3):
+        rc = int(helper.sb_jack_query_graph(
+            lib_path_b,
+            probe_name_b,
+            buf,
+            buf_sz,
+            ctypes.byref(sr_out),
+        ))
+        if rc == -2:
+            req_sz = int(sr_out.value) + 4096
+            if req_sz <= buf_sz or req_sz > 4194304:
+                break
+            buf_sz = req_sz
+            buf = ctypes.create_string_buffer(buf_sz)
+            sr_out = ctypes.c_int(0)
+        else:
+            break
+
     if rc != 0:
         _CACHED_GRAPH_DATA = None
         _CACHED_GRAPH_EPOCH = -1
         return None
+
     raw = buf.value.decode("utf-8", errors="ignore")
     out_ports: List[str] = []
     in_ports: List[str] = []
@@ -1541,7 +1782,63 @@ def get_hub_eq_states() -> List[bool]:
     helper.sb_jack_hub_get_eq_states(None, arr)
     return [bool(arr[i]) for i in range(6)]
 
+
+def update_hub_limiter(
+    enable: bool,
+    route_music: bool,
+    route_jingle: bool,
+    route_voice: bool,
+    drive_db: float,
+    thresh_db: float,
+    ceiling_db: float,
+    lookahead_ms: float,
+    hold_ms: float,
+    release_ms: float,
+    soft_clip: bool = True,
+) -> bool:
+    """Aggiorna a latenza zero il Limiter parametrico e il routing sorgenti nell'Hub C."""
+    helper = _get_c_helper()
+    if helper is None:
+        return False
+    drv_lin = 10.0 ** (max(-12.0, min(18.0, float(drive_db))) / 20.0)
+    th_lin = 10.0 ** (max(-30.0, min(0.0, float(thresh_db))) / 20.0)
+    ceil_lin = 10.0 ** (max(-12.0, min(-0.1, float(ceiling_db))) / 20.0)
+    la_ms = max(0.1, min(10.0, float(lookahead_ms)))
+    hd_ms = max(0.0, min(100.0, float(hold_ms)))
+    rl_ms = max(5.0, min(1000.0, float(release_ms)))
+    helper.sb_jack_hub_set_limiter(
+        None,
+        1 if enable else 0,
+        1 if route_music else 0,
+        1 if route_jingle else 0,
+        1 if route_voice else 0,
+        float(drv_lin),
+        float(th_lin),
+        float(ceil_lin),
+        float(la_ms),
+        float(hd_ms),
+        float(rl_ms),
+        1 if soft_clip else 0,
+    )
+    return True
+
+
+def get_hub_limiter_gr_db() -> float:
+    """Restituisce l'attenuazione istantanea (Gain Reduction in dB, <= 0.0) applicata dal Limiter."""
+    import math as _math
+    helper = _get_c_helper()
+    if helper is None:
+        return 0.0
+    gr_lin = float(helper.sb_jack_hub_get_lim_gr(None))
+    if gr_lin >= 0.9999:
+        return 0.0
+    if gr_lin <= 1e-4:
+        return -60.0
+    return max(-60.0, min(0.0, 20.0 * _math.log10(gr_lin)))
+
+
 def stop_persistent_jack_hub() -> None:
+
     """Chiude l'istanza locale di SonoBeam_Hub se avviata da questo processo."""
     global _HUB_HANDLE
     helper = _get_c_helper()

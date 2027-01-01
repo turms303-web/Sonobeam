@@ -198,6 +198,19 @@ class BroadcastConfig:
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
 
+    # Limiter Dinamico Selettivo (Hub C 0.0 ms)
+    lim_enable: bool = True
+    lim_route_music: bool = False
+    lim_route_jingle: bool = False
+    lim_route_voice: bool = True
+    lim_drive_db: float = 0.0
+    lim_threshold_db: float = -1.5
+    lim_ceiling_db: float = -1.0
+    lim_lookahead_ms: float = 2.0
+    lim_hold_ms: float = 18.0
+    lim_release_ms: float = 65.0
+    lim_soft_clip: bool = True
+
     auto_dbus: bool = True
     record_local: bool = False
     record_path: str = "broadcast_live.opus"
@@ -1683,6 +1696,9 @@ def adapt_codec_to_tier(cfg: BroadcastConfig, tier: str) -> None:
             cfg.flac_rate = base_rate
         elif c == "wav":
             cfg.wav_rate = base_rate
+
+    if cfg.lim_enable:
+        cfg.lim_ceiling_db = -1.5 if t == "tx_96" else -1.0
 
     _, _, eff_br = effective_output_params(cfg)
     cfg.bitrate_kbps = eff_br

@@ -1,10 +1,19 @@
-# SonoBeam v1.5.0 — Audio Control Center & Broadcast Studio (NetBSD / FreeBSD / OpenBSD / Kubuntu)
+# SonoBeam v1.6.0 — Audio Control Center & Broadcast Studio (NetBSD / FreeBSD / OpenBSD / Kubuntu)
 
 ![Release](https://shields.io/github/v/release/turms303-web/Sonobeam?color=brightgreen) ![License](https://shields.io/badge/license-BSD--2--Clause-blue) ![OS](https://shields.io/badge/OS-NetBSD%2011.1-orange) ![FreeBSD](https://shields.io/badge/OS-FreeBSD-AB2B28?logo=freebsd&logoColor=white) ![OpenBSD](https://shields.io/badge/OS-OpenBSD-F2CA30?logo=openbsd&logoColor=black) ![Kubuntu](https://shields.io/badge/OS-Kubuntu-0079C1?logo=kubuntu&logoColor=white) ![Python](https://shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white) ![Audio](https://shields.io/badge/audio-JACK%2032--bit%20Float%20%7C%20audio(4)-8A2BE2) ![Loudness](https://shields.io/badge/metering-EBU%20R128-success)
 
 <img width="128" height="128" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/9a67a074-3903-4240-9f65-7391aee6cad6" />
 
-Release multi-piattaforma (**v1.5.0**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
+Release multi-piattaforma (**v1.6.0**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
+
+---
+
+## Novità e Miglioramenti (v1.6.0)
+
+* **Nuova Scheda `Limiter & Dinamica` con Routing Selettivo (`Musica` / `Jingle` / `Voce`)**: introdotta nella finestra principale una scheda dedicata al controllo completo del limiter lookahead C (`SonoBeam_Hub`, magic `0x53424836U`) a **0.0 ms di latenza aggiunta**. Consente di spuntare singolarmente quali sorgenti agganciare al limiter (`Musica`, `Jingle`, `Voce Mic 1–4`), lasciando in **bypass bit-transparent** le sorgenti escluse (ideale quando la musica è già normalizzata in EBU R128).
+* **Parametri Dinamici Regolabili Live & Preset Limiter Dedicati**: esposti in tempo reale *Input Drive (dB)*, *Threshold (dBFS)*, *Output Ceiling (dBFS)*, *Lookahead (0.5–5.0 ms)*, *Hold Time (0–50 ms)*, *Release (15–400 ms)* e *Soft-Clipper finale anti-ISP*, affiancati da una barra **Gain Reduction (GR dB)** live a 0% CPU, preset rapidi di fabbrica e salvataggio/caricamento JSON in `~/.config/sonobeam/limiter_presets.d/`.
+* **Nuova Scheda `Catena Audio (Albero)` con LED Rossi Live**: aggiunto un albero gerarchico navigabile ed espandibile (`ttk.Treeview`) organizzato su **5 stadi** (*Sorgenti Ingresso*, *EQ 32 Bande 64-bit*, *Dinamica & Router Selettivo Limiter*, *Bus Multi-Bus Broadcast/Monitor/Mix-Minus*, *Encoding & TX*) con **indicatori LED rossi (`ATTIVO`)** aggiornati in tempo reale in base allo stato effettivo dei moduli e al routing selezionato.
+* **Motore Real-Time C Hardened (Barriere Atomiche ARM64, Triple-Buffering SHM & Grafo Dinamico)**: sostituite le letture/scritture non sincronizzate sui ring buffer audio con primitive atomiche C11/GCC `ACQUIRE`/`RELEASE` (eliminando rischi di riordino memoria su architetture `aarch64`), estesa la memoria condivisa SHM a triple-buffering lock-free, resa dinamica la riallocazione del buffer di ispezione grafo JACK/PipeWire fino a 4 MB e aggiunto il blocco anti-ricompilazione su errore del compilatore C.
 
 ---
 
@@ -74,7 +83,7 @@ Nelle trasmissioni broadcast **EBU R128** è lo standard di riferimento per il c
 
 ---
 
-## Riepilogo Funzionalità Suite (v1.5.0)
+## Riepilogo Funzionalità Suite (v1.6.0)
 
 * **Catena Studio C 64-bit / 32-bit Float (`SonoBeam_Hub`) & Bit-Transparent Bypass**: cattura diretta via **JACK / PipeWire** (`f32le`), elaborazione DSP interna a **64-bit IEEE 754** nel callback C lock-free su 6 bus dedicati (`music_in`, `jingle_in`, `mic1_in`..`mic4_in`), **4 uscite Mix-Minus (N-1)** (`mixminus_1..4_out_1/2`), ascolto locale simultaneo senza eco (`SonoBeam_Hub:monitor_out_1/2`) e pulizia effimera totale allo spegnimento.
 * **Cartucciera Broadcast 12 Pad (`SonoBeam_jingle.py`)**: pannello dedicato (`F1`–`F12`, griglia `3x4`) con trim dB per singolo pad, **Loop** per sottofondi parlati, Master Volume, **Fade-Out allo stop (`ESC`)**, rinomina rapida e ingresso isolato su `SonoBeam_Hub:jingle_in_1/2` con EQ a 32 bande dedicato.

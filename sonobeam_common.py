@@ -21,11 +21,10 @@ from sonobeam_hal import HAL
 BASE_CONFIG_DIR = os.path.expanduser("~/.config/sonobeam")
 PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "presets.d")
 EQ_PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "eq_presets.d")
-
+LIMITER_PRESETS_DIR = os.path.join(BASE_CONFIG_DIR, "limiter_presets.d")
 CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf")
 BACKUP_PATH = os.path.join(BASE_CONFIG_DIR, "sonobeam.conf.bak")
 VOICE_CONFIG_PATH = os.path.join(BASE_CONFIG_DIR, "voice_mixer.conf")
-
 INIT_MARKER_PATH = os.path.join(BASE_CONFIG_DIR, ".sonobeam-initialized")
 PAD_ACTIVE_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.conf")
 PAD_DISABLED_PATH = os.path.join(BASE_CONFIG_DIR, "10-pad-loopback.disable")

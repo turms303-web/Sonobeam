@@ -20,11 +20,15 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from sonobeam_common import (
+    LIMITER_PRESETS_DIR,
     SonoBeamEventBus,
+    atomic_write_json,
     attach_players_to_hub_only,
     broadcast_sonobeam_event,
+    config_file_lock,
     is_pid_lock_alive,
 )
+
 from Sonobeam import (
     BACKUP_PATH,
     BASE_CONFIG_DIR,
@@ -135,6 +139,12 @@ DETTAGLI_TECNICI = {
         "- Privilegia Opus 256 kbps VBR (tetto trasparente Opus) con precisione DSP a 28 bit VHQ.\n"
         "- Target EBU R128 consigliato: -14 / -13 LUFS o dinamica nativa (Max -1.0 dBTP) per preservare integralmente i picchi dei master ripuliti.\n"
         "- Se selezioni MP3, commuta automaticamente su 320 kbps CBR in modalità Stereo puro (L/R indipendenti)."
+    ),
+    "limiter-dynamic": (
+        "• Limiter Dinamico Selettivo (Motore C Hub — 0.0 ms Latenza Aggiunta):\n"
+        "- Routing Selettivo: consente di agganciare al limiter solo le sorgenti desiderate (es. Voce e/o Jingle), lasciando in bypass bit-transparent la Musica già normalizzata EBU R128.\n"
+        "- Lookahead & Hold: anticipa i transienti (0.5 - 5.0 ms) e mantiene il guadagno durante i cicli gravi della voce (Hold 18 ms) per eliminare ogni distorsione armonica.\n"
+        "- Output Ceiling & Soft-Clipper: garantisce il tetto massimo in uscita (es. -1.0 dBTP AES TD1008) proteggendo l'encoder da intersample peaks."
     ),
 
 }
@@ -261,14 +271,15 @@ class SonoBeamTkApp:
 
         self.root = root
         self.root.title(f"SonoBeam Fortezza — Audio Control Center ({HAL.os_name})")
-        self.root.geometry("1180x650")
-        self.root.resizable(False, False)
+        self.root.geometry("1280x660")
+        self.root.resizable(True, False)
 
         style = ttk.Style()
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
+        style.configure("TNotebook.Tab", padding=[7, 3], font=("Arial", 9))
 
         self.streaming = False
         self.server_connected = False
@@ -380,6 +391,20 @@ class SonoBeamTkApp:
         self.var_srv_url = tk.StringVar(value="https://github.com")
         self.var_use_ssl = tk.BooleanVar(value=False)
         self.var_ssl_verify = tk.BooleanVar(value=True)
+
+                # Limiter Dinamico Selettivo (Hub C 0.0 ms)
+        self.var_lim_enable = tk.BooleanVar(value=True)
+        self.var_lim_route_music = tk.BooleanVar(value=False)
+        self.var_lim_route_jingle = tk.BooleanVar(value=False)
+        self.var_lim_route_voice = tk.BooleanVar(value=True)
+        self.var_lim_drive = tk.StringVar(value="0.0")
+        self.var_lim_thresh = tk.StringVar(value="-1.5")
+        self.var_lim_ceiling = tk.StringVar(value="-1.0")
+        self.var_lim_lookahead = tk.StringVar(value="2.0")
+        self.var_lim_hold = tk.StringVar(value="18")
+        self.var_lim_release = tk.StringVar(value="65")
+        self.var_lim_soft_clip = tk.BooleanVar(value=True)
+        self.var_lim_preset_sel = tk.StringVar(value="Solo Voce Trasparente (Default)")
 
         # Metadati e Registrazione (Zero-PCM Bit-Transparent)
         self.var_title = tk.StringVar(value="Artista - Titolo Brano")
@@ -942,7 +967,230 @@ class SonoBeamTkApp:
         self.cb_dith.pack(side="left", padx=5)
         self.cb_dith.bind("<<ComboboxSelected>>", lambda e: self._set_tech_detail("dsp-dither"))
 
+        # --- TAB 4B: LIMITER & DINAMICA SELETTIVA (HUB C 0.0 MS) ---
+        tab_lim = ttk.Frame(self.notebook)
+        self.notebook.add(tab_lim, text="Limiter & Dinamica")
+
+        hdr_lim = ttk.Frame(tab_lim)
+        hdr_lim.pack(fill="x", padx=10, pady=(6, 2))
+        tk.Label(
+            hdr_lim,
+            text="Limiter Lookahead Regolabile con Routing Selettivo (0.0 ms Latenza Aggiunta — Motore C Hub)",
+            font=("Arial", 10, "bold"),
+        ).pack(side="left")
+
+        ttk.Button(hdr_lim, text="Carica Preset...", command=self._load_limiter_preset_file).pack(side="right", padx=2)
+        ttk.Button(hdr_lim, text="Salva Preset...", command=self._save_limiter_preset_file).pack(side="right", padx=2)
+        ttk.Button(hdr_lim, text="Applica", command=self._apply_selected_limiter_preset).pack(side="right", padx=(4, 6))
+        cb_lim_pre = ttk.Combobox(
+            hdr_lim,
+            textvariable=self.var_lim_preset_sel,
+            values=[
+                "Solo Voce Trasparente (Default)",
+                "Parlato Radio & Jingle (Punch)",
+                "Master Protection Broadcast (AES -1.0 dBTP)",
+                "Bypass Totale (Bit-Transparent)",
+            ],
+            state="readonly",
+            width=36,
+        )
+        cb_lim_pre.pack(side="right", padx=2)
+
+        f_lim_route = ttk.LabelFrame(tab_lim, text="Attivazione & Matrice di Aggancio Sorgenti (Scegli cosa limitare)")
+        f_lim_route.pack(fill="x", padx=10, pady=4)
+
+        r_lr1 = ttk.Frame(f_lim_route)
+        r_lr1.pack(fill="x", padx=10, pady=5)
+
+        self.cv_lim_en = tk.Canvas(r_lr1, width=14, height=14, highlightthickness=0)
+        self.cv_lim_en.pack(side="left", padx=(0, 6))
+        self.led_lim_en = self.cv_lim_en.create_oval(2, 2, 12, 12, fill="#00FF00", outline="#333333")
+        ttk.Checkbutton(
+            r_lr1,
+            text="Abilita Limiter Dinamico",
+            variable=self.var_lim_enable,
+            command=self._on_limiter_param_changed,
+        ).pack(side="left", padx=(0, 22))
+
+        tk.Label(r_lr1, text="Sorgenti agganciate:", font=("Arial", 9, "bold"), fg="#1e293b").pack(side="left", padx=(0, 10))
+
+        self.cv_lim_mus = tk.Canvas(r_lr1, width=12, height=12, highlightthickness=0)
+        self.cv_lim_mus.pack(side="left", padx=(0, 4))
+        self.led_lim_mus = self.cv_lim_mus.create_oval(1, 1, 11, 11, fill="#555555", outline="#333333")
+        ttk.Checkbutton(
+            r_lr1,
+            text="Musica",
+            variable=self.var_lim_route_music,
+            command=self._on_limiter_param_changed,
+        ).pack(side="left", padx=(0, 14))
+
+        self.cv_lim_jng = tk.Canvas(r_lr1, width=12, height=12, highlightthickness=0)
+        self.cv_lim_jng.pack(side="left", padx=(0, 4))
+        self.led_lim_jng = self.cv_lim_jng.create_oval(1, 1, 11, 11, fill="#555555", outline="#333333")
+        ttk.Checkbutton(
+            r_lr1,
+            text="Jingle (12 Pad)",
+            variable=self.var_lim_route_jingle,
+            command=self._on_limiter_param_changed,
+        ).pack(side="left", padx=(0, 14))
+
+        self.cv_lim_voc = tk.Canvas(r_lr1, width=12, height=12, highlightthickness=0)
+        self.cv_lim_voc.pack(side="left", padx=(0, 4))
+        self.led_lim_voc = self.cv_lim_voc.create_oval(1, 1, 11, 11, fill="#00FF00", outline="#333333")
+        ttk.Checkbutton(
+            r_lr1,
+            text="Voce (Mic 1–4)",
+            variable=self.var_lim_route_voice,
+            command=self._on_limiter_param_changed,
+        ).pack(side="left", padx=(0, 10))
+
+        tk.Label(
+            f_lim_route,
+            text="Nota: Le sorgenti NON selezionate passano in bypass bit-transparent senza subire compressione né ritardo lookahead.",
+            font=("Arial", 8, "italic"),
+            fg="#475569",
+        ).pack(anchor="w", padx=12, pady=(0, 5))
+
+        f_lim_dsp = ttk.LabelFrame(tab_lim, text="Parametri Dinamici & Invilluppo Lookahead (Aggiornamento Live 0.0 ms)")
+        f_lim_dsp.pack(fill="x", padx=10, pady=4)
+
+        r_ld1 = ttk.Frame(f_lim_dsp)
+        r_ld1.pack(fill="x", padx=10, pady=5)
+
+        ttk.Label(r_ld1, text="Input Drive (dB):").pack(side="left")
+        cb_ldrv = ttk.Combobox(
+            r_ld1,
+            textvariable=self.var_lim_drive,
+            values=["-6.0", "-3.0", "-1.5", "0.0", "1.0", "2.0", "2.5", "3.0", "4.5", "6.0", "9.0", "12.0"],
+            width=6,
+        )
+        cb_ldrv.pack(side="left", padx=(4, 14))
+
+        ttk.Label(r_ld1, text="Threshold / Soglia (dBFS):").pack(side="left")
+        cb_lth = ttk.Combobox(
+            r_ld1,
+            textvariable=self.var_lim_thresh,
+            values=["-18.0", "-15.0", "-12.0", "-9.0", "-6.0", "-4.0", "-3.0", "-2.0", "-1.5", "-1.0", "-0.5", "0.0"],
+            width=6,
+        )
+        cb_lth.pack(side="left", padx=(4, 14))
+
+        ttk.Label(r_ld1, text="Output Ceiling (dBFS):").pack(side="left")
+        cb_lceil = ttk.Combobox(
+            r_ld1,
+            textvariable=self.var_lim_ceiling,
+            values=["-6.0", "-3.0", "-2.0", "-1.5", "-1.0", "-0.5", "-0.3", "-0.1"],
+            width=6,
+        )
+        cb_lceil.pack(side="left", padx=(4, 14))
+
+        ttk.Checkbutton(
+            r_ld1,
+            text="Soft-Clipper Finale Anti-ISP",
+            variable=self.var_lim_soft_clip,
+            command=self._on_limiter_param_changed,
+        ).pack(side="left", padx=4)
+
+        r_ld2 = ttk.Frame(f_lim_dsp)
+        r_ld2.pack(fill="x", padx=10, pady=(2, 6))
+
+        ttk.Label(r_ld2, text="Lookahead (ms):").pack(side="left")
+        cb_lla = ttk.Combobox(
+            r_ld2,
+            textvariable=self.var_lim_lookahead,
+            values=["0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "4.0", "5.0"],
+            width=6,
+        )
+        cb_lla.pack(side="left", padx=(4, 18))
+
+        ttk.Label(r_ld2, text="Hold Time (ms):").pack(side="left")
+        cb_lhd = ttk.Combobox(
+            r_ld2,
+            textvariable=self.var_lim_hold,
+            values=["0", "5", "10", "15", "18", "20", "25", "35", "50"],
+            width=6,
+        )
+        cb_lhd.pack(side="left", padx=(4, 18))
+
+        ttk.Label(r_ld2, text="Release (ms):").pack(side="left")
+        cb_lrel = ttk.Combobox(
+            r_ld2,
+            textvariable=self.var_lim_release,
+            values=["15", "25", "40", "55", "65", "80", "100", "150", "250", "400"],
+            width=6,
+        )
+        cb_lrel.pack(side="left", padx=(4, 18))
+
+        for cb_l in (cb_ldrv, cb_lth, cb_lceil, cb_lla, cb_lhd, cb_lrel):
+            cb_l.bind("<<ComboboxSelected>>", lambda e: self._on_limiter_param_changed())
+            cb_l.bind("<Return>", lambda e: self._on_limiter_param_changed())
+            cb_l.bind("<FocusOut>", lambda e: self._on_limiter_param_changed())
+
+        f_lim_gr = ttk.LabelFrame(tab_lim, text="Telemetria Gain Reduction (GR) in Tempo Reale — Motore C Hub")
+        f_lim_gr.pack(fill="x", padx=10, pady=4)
+
+        self.cv_lim_gr = tk.Canvas(
+            f_lim_gr, width=900, height=22, bg="#14171c", highlightthickness=1, highlightbackground="#2c333d"
+        )
+        self.cv_lim_gr.pack(fill="x", padx=10, pady=(6, 4))
+        self.lbl_lim_gr_info = tk.Label(
+            f_lim_gr,
+            text="Gain Reduction: 0.0 dB (Nessuna riduzione attiva — segnale entro la soglia)",
+            font=("Arial", 8, "bold"),
+            fg="#0284c7",
+            anchor="w",
+        )
+        self.lbl_lim_gr_info.pack(fill="x", padx=10, pady=(0, 6))
+
+        # --- TAB 4C: ALBERO GERARCHICO CATENA AUDIO & DIPENDENZE ---
+        tab_tree = ttk.Frame(self.notebook)
+        self.notebook.add(tab_tree, text="Catena Audio (Albero)")
+
+        hdr_tr = ttk.Frame(tab_tree)
+        hdr_tr.pack(fill="x", padx=10, pady=(6, 4))
+        tk.Label(
+            hdr_tr,
+            text="Albero Espandibile della Catena Audio (Clicca su ▸ per aprire i rami | LED Rosso = Attivo)",
+            font=("Arial", 10, "bold"),
+        ).pack(side="left")
+
+        ttk.Button(hdr_tr, text="Comprimi Tutto", command=lambda: self._set_tree_expand_all(False)).pack(side="right", padx=2)
+        ttk.Button(hdr_tr, text="Espandi Tutto", command=lambda: self._set_tree_expand_all(True)).pack(side="right", padx=2)
+        ttk.Button(hdr_tr, text="Aggiorna Ora", command=self._refresh_audio_chain_tree).pack(side="right", padx=(2, 8))
+
+        self._img_led_red = self._make_tree_led_icon("#dc2626", "#7f1d1d")
+        self._img_led_off = self._make_tree_led_icon("#64748b", "#334155")
+
+        tree_box = ttk.Frame(tab_tree)
+        tree_box.pack(fill="both", expand=True, padx=10, pady=(2, 6))
+
+        self.chain_tree = ttk.Treeview(
+            tree_box,
+            columns=("state", "flow"),
+            show="tree headings",
+            selectmode="browse",
+            height=14,
+        )
+        self.chain_tree.heading("#0", text="Stadio / Funzione (Albero Dipendenze)", anchor="w")
+        self.chain_tree.heading("state", text="Stato Live", anchor="center")
+        self.chain_tree.heading("flow", text="Sorgenti, Elaborazione & Destinazione", anchor="w")
+
+        self.chain_tree.column("#0", width=360, minwidth=260, stretch=False)
+        self.chain_tree.column("state", width=130, minwidth=100, anchor="center", stretch=False)
+        self.chain_tree.column("flow", width=630, minwidth=320, stretch=True)
+
+        self.chain_tree.tag_configure("active", foreground="#b91c1c", font=("Arial", 9, "bold"))
+        self.chain_tree.tag_configure("inactive", foreground="#334155", font=("Arial", 9))
+
+        vsb_tr = ttk.Scrollbar(tree_box, orient="vertical", command=self.chain_tree.yview)
+        self.chain_tree.configure(yscrollcommand=vsb_tr.set)
+        self.chain_tree.pack(side="left", fill="both", expand=True)
+        vsb_tr.pack(side="right", fill="y")
+
+        self.chain_tree.bind("<<TreeviewSelect>>", self._on_chain_tree_select)
+
         # --- TAB 5: CLOCK & DISPOSITIVO AUDIO / LOOPBACK ---
+
         tab_kern = ttk.Frame(self.notebook)
         tab5_title = (
             "Kernel Clock & Loopback (pad)" if HAL.supports_pad_loopback else "Clock & Dispositivo Audio"
@@ -1616,6 +1864,279 @@ class SonoBeamTkApp:
                 "Per rendere effettiva la modifica sul motore audio occorre fermare e riavviare lo stream intero.",
             )
 
+    def _push_limiter_to_hub(self) -> bool:
+        from sonobeam_jack import ensure_persistent_jack_hub, update_hub_limiter
+        try:
+            ensure_persistent_jack_hub("SonoBeam_Hub")
+            return update_hub_limiter(
+                enable=bool(self.var_lim_enable.get()),
+                route_music=bool(self.var_lim_route_music.get()),
+                route_jingle=bool(self.var_lim_route_jingle.get()),
+                route_voice=bool(self.var_lim_route_voice.get()),
+                drive_db=_safe_float(self.var_lim_drive.get(), 0.0, -12.0, 18.0),
+                thresh_db=_safe_float(self.var_lim_thresh.get(), -1.5, -30.0, 0.0),
+                ceiling_db=_safe_float(self.var_lim_ceiling.get(), -1.0, -12.0, -0.1),
+                lookahead_ms=_safe_float(self.var_lim_lookahead.get(), 2.0, 0.1, 10.0),
+                hold_ms=_safe_float(self.var_lim_hold.get(), 18.0, 0.0, 100.0),
+                release_ms=_safe_float(self.var_lim_release.get(), 65.0, 5.0, 1000.0),
+                soft_clip=bool(self.var_lim_soft_clip.get()),
+            )
+        except Exception:
+            return False
+
+    def _on_limiter_param_changed(self):
+        self._refresh_leds_and_ui()
+        self._set_tech_detail("limiter-dynamic")
+        self._push_limiter_to_hub()
+        try:
+            loaded = load_full_config(CONFIG_PATH)
+            srv_disk = loaded[0] if loaded is not None else self._build_server_config()
+            cfg_disk = self._build_broadcast_config()
+            save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
+        except OSError:
+            pass
+
+    def _apply_selected_limiter_preset(self):
+        name = (self.var_lim_preset_sel.get() or "").strip()
+        if "Parlato Radio" in name:
+            self.var_lim_enable.set(True)
+            self.var_lim_route_music.set(False)
+            self.var_lim_route_jingle.set(True)
+            self.var_lim_route_voice.set(True)
+            self.var_lim_drive.set("2.5")
+            self.var_lim_thresh.set("-4.0")
+            self.var_lim_ceiling.set("-1.0")
+            self.var_lim_lookahead.set("2.0")
+            self.var_lim_hold.set("20")
+            self.var_lim_release.set("55")
+            self.var_lim_soft_clip.set(True)
+        elif "Master Protection" in name:
+            self.var_lim_enable.set(True)
+            self.var_lim_route_music.set(True)
+            self.var_lim_route_jingle.set(True)
+            self.var_lim_route_voice.set(True)
+            self.var_lim_drive.set("0.0")
+            self.var_lim_thresh.set("-2.0")
+            self.var_lim_ceiling.set("-1.0")
+            self.var_lim_lookahead.set("2.5")
+            self.var_lim_hold.set("15")
+            self.var_lim_release.set("80")
+            self.var_lim_soft_clip.set(True)
+        elif "Bypass Totale" in name:
+            self.var_lim_enable.set(False)
+        else:
+            # Solo Voce Trasparente (Default)
+            self.var_lim_enable.set(True)
+            self.var_lim_route_music.set(False)
+            self.var_lim_route_jingle.set(False)
+            self.var_lim_route_voice.set(True)
+            self.var_lim_drive.set("0.0")
+            self.var_lim_thresh.set("-1.5")
+            self.var_lim_ceiling.set("-1.0")
+            self.var_lim_lookahead.set("2.0")
+            self.var_lim_hold.set("18")
+            self.var_lim_release.set("65")
+            self.var_lim_soft_clip.set(True)
+        self._on_limiter_param_changed()
+
+    def _save_limiter_preset_file(self):
+        os.makedirs(LIMITER_PRESETS_DIR, mode=0o700, exist_ok=True)
+        path = filedialog.asksaveasfilename(
+            title="Salva Preset Limiter",
+            initialdir=LIMITER_PRESETS_DIR,
+            defaultextension=".json",
+            initialfile="limiter_preset.json",
+            filetypes=[("JSON", "*.json"), ("Tutti i file", "*.*")],
+        )
+        if not path:
+            return
+        payload = {
+            "lim_enable": bool(self.var_lim_enable.get()),
+            "lim_route_music": bool(self.var_lim_route_music.get()),
+            "lim_route_jingle": bool(self.var_lim_route_jingle.get()),
+            "lim_route_voice": bool(self.var_lim_route_voice.get()),
+            "lim_drive_db": _safe_float(self.var_lim_drive.get(), 0.0, -12.0, 18.0),
+            "lim_threshold_db": _safe_float(self.var_lim_thresh.get(), -1.5, -30.0, 0.0),
+            "lim_ceiling_db": _safe_float(self.var_lim_ceiling.get(), -1.0, -12.0, -0.1),
+            "lim_lookahead_ms": _safe_float(self.var_lim_lookahead.get(), 2.0, 0.1, 10.0),
+            "lim_hold_ms": _safe_float(self.var_lim_hold.get(), 18.0, 0.0, 100.0),
+            "lim_release_ms": _safe_float(self.var_lim_release.get(), 65.0, 5.0, 1000.0),
+            "lim_soft_clip": bool(self.var_lim_soft_clip.get()),
+        }
+        try:
+            with config_file_lock():
+                atomic_write_json(path, payload, mode=0o600)
+            messagebox.showinfo("Preset Limiter Salvato", f"Preset salvato in:\n{path}")
+        except OSError as exc:
+            messagebox.showerror("Errore Salvataggio", f"Impossibile salvare il preset limiter:\n{exc}")
+
+    def _load_limiter_preset_file(self):
+        import json as _json
+        os.makedirs(LIMITER_PRESETS_DIR, mode=0o700, exist_ok=True)
+        path = filedialog.askopenfilename(
+            title="Carica Preset Limiter",
+            initialdir=LIMITER_PRESETS_DIR,
+            filetypes=[("JSON", "*.json"), ("Tutti i file", "*.*")],
+        )
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with config_file_lock():
+                with open(path, "r", encoding="utf-8") as fp:
+                    raw = _json.load(fp)
+            if not isinstance(raw, dict):
+                raise ValueError("Formato non valido")
+            self.var_lim_enable.set(bool(raw.get("lim_enable", True)))
+            self.var_lim_route_music.set(bool(raw.get("lim_route_music", False)))
+            self.var_lim_route_jingle.set(bool(raw.get("lim_route_jingle", False)))
+            self.var_lim_route_voice.set(bool(raw.get("lim_route_voice", True)))
+            self.var_lim_drive.set(f"{_safe_float(raw.get('lim_drive_db', 0.0), 0.0, -12.0, 18.0):.1f}")
+            self.var_lim_thresh.set(f"{_safe_float(raw.get('lim_threshold_db', -1.5), -1.5, -30.0, 0.0):.1f}")
+            self.var_lim_ceiling.set(f"{_safe_float(raw.get('lim_ceiling_db', -1.0), -1.0, -12.0, -0.1):.1f}")
+            self.var_lim_lookahead.set(f"{_safe_float(raw.get('lim_lookahead_ms', 2.0), 2.0, 0.1, 10.0):.1f}")
+            self.var_lim_hold.set(f"{_safe_float(raw.get('lim_hold_ms', 18.0), 18.0, 0.0, 100.0):.0f}")
+            self.var_lim_release.set(f"{_safe_float(raw.get('lim_release_ms', 65.0), 65.0, 5.0, 1000.0):.0f}")
+            self.var_lim_soft_clip.set(bool(raw.get("lim_soft_clip", True)))
+            self._on_limiter_param_changed()
+        except Exception as exc:
+            messagebox.showerror("Errore Caricamento", f"Impossibile caricare il preset limiter:\n{exc}")
+
+    def _make_tree_led_icon(self, fill_hex: str, border_hex: str) -> tk.PhotoImage:
+        img = tk.PhotoImage(width=12, height=12)
+        cx, cy = 5.5, 5.5
+        for y in range(12):
+            for x in range(12):
+                d2 = (x - cx) ** 2 + (y - cy) ** 2
+                if d2 <= 14.0:
+                    img.put(fill_hex, (x, y))
+                elif d2 <= 21.0:
+                    img.put(border_hex, (x, y))
+        return img
+
+    def _set_tree_expand_all(self, expand: bool):
+        if not hasattr(self, "chain_tree"):
+            return
+        def _walk(item_id: str):
+            self.chain_tree.item(item_id, open=expand)
+            for child in self.chain_tree.get_children(item_id):
+                _walk(child)
+        for root_id in self.chain_tree.get_children(""):
+            _walk(root_id)
+
+    def _on_chain_tree_select(self, _event=None):
+        if not hasattr(self, "chain_tree") or not hasattr(self, "txt_exp"):
+            return
+        sel = self.chain_tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        label = self.chain_tree.item(iid, "text")
+        vals = self.chain_tree.item(iid, "values") or ("", "")
+        self.txt_exp.config(state="normal")
+        self.txt_exp.delete("1.0", tk.END)
+        self.txt_exp.insert(
+            "1.0",
+            f"• Nodo Catena Audio: {label}\n"
+            f"- Stato attuale: {vals[0]}\n"
+            f"- Flusso & Dipendenze: {vals[1]}",
+        )
+        self.txt_exp.config(state="disabled")
+
+    def _refresh_audio_chain_tree(self):
+        if not hasattr(self, "chain_tree"):
+            return
+        try:
+            open_states = {}
+            def _save_open(item_id: str):
+                open_states[item_id] = bool(self.chain_tree.item(item_id, "open"))
+                for c in self.chain_tree.get_children(item_id):
+                    _save_open(c)
+            for r_id in self.chain_tree.get_children(""):
+                _save_open(r_id)
+
+            from sonobeam_jack import get_hub_eq_states
+            is_jack_be = (self.var_capture_backend.get().strip().lower() == "jack")
+            eq_st = get_hub_eq_states() if is_jack_be else [False] * 6
+            voice_up = is_voice_lock_alive() and is_jack_be
+            jingle_up = bool(is_jack_be and getattr(self, "jingle_panel_proc", None) is not None and self.jingle_panel_proc.poll() is None)
+            hub_up = is_jack_running() and is_jack_be
+
+            lim_on = bool(self.var_lim_enable.get()) and is_jack_be
+            r_mus = bool(self.var_lim_route_music.get())
+            r_jng = bool(self.var_lim_route_jingle.get())
+            r_voc = bool(self.var_lim_route_voice.get())
+            mon_on = bool(self.var_jack_local_mon.get()) and is_jack_be and ((self.var_clock_source.get() or "audio") != "system")
+            pl_name = self.var_selected_player.get().strip() or "Strawberry"
+            codec_u = (self.var_codec.get() or "opus").upper()
+            dev_bsd = self.var_dev.get().strip() or HAL.default_device
+            v_slots = []
+            try:
+                from SonoBeam_voice import load_voice_config, _get_mic_slot_attrs
+                v_cfg = load_voice_config()
+                for idx_m in range(1, 5):
+                    v_slots.append(_get_mic_slot_attrs(v_cfg, idx_m))
+            except Exception:
+                v_slots = [(False, False, False, False, "telegram", "", 1, 0.0)] * 4
+
+            for item in self.chain_tree.get_children(""):
+                self.chain_tree.delete(item)
+
+            def _add(parent: str, iid: str, title: str, active: bool, state_txt: str, flow_txt: str, default_open: bool = True):
+                is_open = open_states.get(iid, default_open)
+                img = self._img_led_red if active else self._img_led_off
+                tag = "active" if active else "inactive"
+                self.chain_tree.insert(
+                    parent, "end", iid=iid, text=f" {title}", image=img,
+                    values=(state_txt, flow_txt), open=is_open, tags=(tag,),
+                )
+
+            if not is_jack_be:
+                _add("", "s1", f"1. Sorgente Diretta Kernel ({dev_bsd})", True, "ATTIVO (16-BIT)", f"Cattura diretta {HAL.os_name} da {dev_bsd} (s16le) -> Bypass SonoBeam_Hub (EQ, Limiter e Voce richiedono backend JACK)")
+            else:
+                _add("", "s1", "1. Sorgenti Ingresso Audio", hub_up, "ATTIVO" if hub_up else "STANDBY", "Ingresso patchbay centralizzato SonoBeam_Hub (32-bit float)")
+            _add("s1", "s1_mus", f"Player Musica ({pl_name})", bool(self.var_jack_auto_src.get()) if is_jack_be else True, ("ATTIVO" if self.var_jack_auto_src.get() else "MANUALE") if is_jack_be else "DIRETTO DEV", f"Sorgente '{pl_name}' -> SonoBeam_Hub:music_in_1/2" if is_jack_be else f"Riproduzione indirizzata verso {dev_bsd}")
+            _add("s1", "s1_jng", "Cartucciera Jingle Pad (F1–F12)", jingle_up, "ATTIVO" if jingle_up else ("STANDBY" if is_jack_be else "SOLO JACK"), "SonoBeam_Jingle -> SonoBeam_Hub:jingle_in_1/2")
+            _add("s1", "s1_voc", "Regia Voce 4 Canali", voice_up, "ATTIVO" if voice_up else ("STANDBY" if is_jack_be else "SOLO JACK"), "SonoBeam_voice -> SonoBeam_Hub:mic1..4_in", default_open=False)
+
+            for m_i in range(1, 5):
+                en, mt, off_a, is_min, v_app, dev, ch, g_db = v_slots[m_i - 1]
+                ch_on = bool(voice_up and en and not mt)
+                mode_s = f"Mix-Minus ({v_app})" if is_min else f"Mic Puro ({dev or 'JACK'}, {ch}ch)"
+                air_s = "FUORI ONDA" if off_a else ("MUTED" if mt else ("ATTIVO" if ch_on else "SPENTO"))
+                _add("s1_voc", f"s1_mic{m_i}", f"Canale Microfono {m_i}", ch_on, air_s, f"Dipende da: {mode_s} | Gain {g_db:+.1f} dB -> mic{m_i}_in_1/2", default_open=False)
+
+            any_eq = any(eq_st)
+            _add("", "s2", "2. Elaborazione EQ 32 Bande (64-bit Float)", any_eq, "ATTIVO" if any_eq else "BYPASS", "Filtri biquad RBJ a 0.0 ms latenza aggiunta dentro SonoBeam_Hub")
+            _add("s2", "s2_eq_mus", "EQ 32 Bande — Musica", bool(eq_st[0]), "ATTIVO" if eq_st[0] else "BYPASS", "Dipende da: music_in_1/2 -> Bus Musica post-EQ")
+            _add("s2", "s2_eq_jng", "EQ 32 Bande — Jingle", bool(eq_st[3]), "ATTIVO" if eq_st[3] else "BYPASS", "Dipende da: jingle_in_1/2 -> Bus Jingle post-EQ")
+            for m_i, b_idx in ((1, 1), (2, 2), (3, 4), (4, 5)):
+                eq_m_on = bool(eq_st[b_idx])
+                _add("s2", f"s2_eq_m{m_i}", f"EQ 32 Bande — Mic {m_i}", eq_m_on, "ATTIVO" if eq_m_on else "BYPASS", f"Dipende da: mic{m_i}_in_1/2 -> Canale Voce {m_i}", default_open=False)
+
+            _add("", "s3", "3. Dinamica: Auto-Ducking & Limiter Selettivo", lim_on or voice_up, "ATTIVO" if (lim_on or voice_up) else "BYPASS", "Sidechain compressore sulla musica + Limiter Lookahead selettivo")
+            _add("s3", "s3_duck", "Auto-Ducking Sidechain (HPF 85 Hz)", voice_up, "ATTIVO" if voice_up else "STANDBY", "Pilotato da: Voce In Onda -> Attenua automaticamente Musica + Jingle")
+            _add("s3", "s3_lim", "Router Selettivo Limiter Lookahead", lim_on, "ATTIVO" if lim_on else "BYPASS", f"Drive {self.var_lim_drive.get()} dB | Thresh {self.var_lim_thresh.get()} dBFS | Ceiling {self.var_lim_ceiling.get()} dBFS | LA {self.var_lim_lookahead.get()} ms")
+
+            lim_in_list = []
+            byp_list = []
+            (lim_in_list if (lim_on and r_mus) else byp_list).append("Musica")
+            (lim_in_list if (lim_on and r_jng) else byp_list).append("Jingle")
+            (lim_in_list if (lim_on and r_voc) else byp_list).append("Voce (Mic 1–4)")
+
+            _add("s3_lim", "s3_lim_in", "Ramo Agganciato al Limiter (Limitato)", bool(lim_on and lim_in_list), "ATTIVO" if (lim_on and lim_in_list) else "VUOTO", f"Sorgenti processate dal Limiter: {', '.join(lim_in_list) if lim_in_list else 'Nessuna'}")
+            _add("s3_lim", "s3_lim_byp", "Ramo Bypass Bit-Transparent (Intatto)", bool(byp_list), "DIRETTO" if byp_list else "NESSUNO", f"Sorgenti che saltano il Limiter senza compressione: {', '.join(byp_list) if byp_list else 'Nessuna'}")
+
+            _add("", "s4", "4. Bus di Uscita Multi-Bus (SonoBeam_Hub)", hub_up, "ATTIVO" if hub_up else "STANDBY", "Sommatore finale in memoria condivisa C a 64-bit")
+            _add("s4", "s4_brd", "Bus Broadcast Master (broadcast_out_1/2)", hub_up, "ATTIVO" if hub_up else "STANDBY", "Somma: Ramo Limiter + Ramo Bypass -> Invio all'Encoder")
+            _add("s4", "s4_mon", "Bus Monitor Cuffie (monitor_out_1/2)", mon_on, "ATTIVO" if mon_on else "SPENTO", f"Destinazione: {self.var_jack_mon_target.get()} (Musica + Voce Fuori Onda / Ospiti)")
+            _add("s4", "s4_mm", "Matrice Mix-Minus VoIP (mixminus_1..4_out)", voice_up, "ATTIVO" if voice_up else "STANDBY", "Ogni ospite VoIP riceve Musica + Altri Microfoni escludendo sé stesso", default_open=False)
+
+            _add("", "s5", "5. Encoding & Trasmissione Finale", self.streaming, "ON AIR" if self.streaming else "STANDBY", f"Cattura 32-bit -> Codec {codec_u} -> Server {self.var_proto.get().upper()}")
+            _add("s5", "s5_soxr", "Resampler SoXR & Dithering", not bool(self.var_res_bypass.get()), "ATTIVO" if not self.var_res_bypass.get() else "BYPASS", f"Precisione {self.var_res_precision.get()} bit | Fase {self.var_res_phase.get()} | Dither {self.var_dither_method.get()}")
+            _add("s5", "s5_tx", f"Encoder {codec_u} & Server TX", self.streaming, "ON AIR" if self.streaming else "ATTESA", f"{self.var_host.get()}:{self.var_port.get()}{self.var_mount.get()} | REC Locale: {'ATTIVO' if self.var_record.get() else 'OFF'}")
+        except tk.TclError:
+            pass
+
     def _refresh_leds_and_ui(self):
 
         active_c = self.var_codec.get().lower()
@@ -1664,7 +2185,18 @@ class SonoBeamTkApp:
                     activebackground="#b45309",
                 )
 
+        if hasattr(self, "cv_lim_en"):
+            lim_on = bool(self.var_lim_enable.get())
+            self.cv_lim_en.itemconfig(self.led_lim_en, fill="#00FF00" if lim_on else "#555555")
+            self.cv_lim_mus.itemconfig(self.led_lim_mus, fill="#0284c7" if (lim_on and self.var_lim_route_music.get()) else "#555555")
+            self.cv_lim_jng.itemconfig(self.led_lim_jng, fill="#0284c7" if (lim_on and self.var_lim_route_jingle.get()) else "#555555")
+            self.cv_lim_voc.itemconfig(self.led_lim_voc, fill="#0284c7" if (lim_on and self.var_lim_route_voice.get()) else "#555555")
+
+        if hasattr(self, "chain_tree"):
+            self._refresh_audio_chain_tree()
+
         if hasattr(self, "chk_ssl_verify"):
+
             self.chk_ssl_verify.config(state="normal" if self.var_use_ssl.get() else "disabled")
         if hasattr(self, "cv_dbus"):
             self.cv_dbus.itemconfig(self.led_dbus, fill="#00FF00" if self.var_auto_dbus.get() else "#555555")
@@ -2181,6 +2713,17 @@ class SonoBeamTkApp:
             jack_local_monitor=bool(self.var_jack_local_mon.get()),
             jack_monitor_target=self.var_jack_mon_target.get().strip() or "system:playback",
             active_tx_tier=self.var_active_tier.get(),
+            lim_enable=bool(self.var_lim_enable.get()),
+            lim_route_music=bool(self.var_lim_route_music.get()),
+            lim_route_jingle=bool(self.var_lim_route_jingle.get()),
+            lim_route_voice=bool(self.var_lim_route_voice.get()),
+            lim_drive_db=_safe_float(self.var_lim_drive.get(), 0.0, -12.0, 18.0),
+            lim_threshold_db=_safe_float(self.var_lim_thresh.get(), -1.5, -30.0, 0.0),
+            lim_ceiling_db=_safe_float(self.var_lim_ceiling.get(), -1.0, -12.0, -0.1),
+            lim_lookahead_ms=_safe_float(self.var_lim_lookahead.get(), 2.0, 0.1, 10.0),
+            lim_hold_ms=_safe_float(self.var_lim_hold.get(), 18.0, 0.0, 100.0),
+            lim_release_ms=_safe_float(self.var_lim_release.get(), 65.0, 5.0, 1000.0),
+            lim_soft_clip=bool(self.var_lim_soft_clip.get()),
             auto_dbus=auto_dbus,
             record_local=bool(self.var_record.get()),
             record_path=self.var_rec_path.get().strip() or "broadcast_netbsd.opus",
@@ -2247,6 +2790,17 @@ class SonoBeamTkApp:
             self.var_jack_src_pattern.set(cfg.jack_source_pattern)
             self.var_jack_local_mon.set(cfg.jack_local_monitor)
             self.var_jack_mon_target.set(cfg.jack_monitor_target)
+            self.var_lim_enable.set(bool(getattr(cfg, "lim_enable", True)))
+            self.var_lim_route_music.set(bool(getattr(cfg, "lim_route_music", False)))
+            self.var_lim_route_jingle.set(bool(getattr(cfg, "lim_route_jingle", False)))
+            self.var_lim_route_voice.set(bool(getattr(cfg, "lim_route_voice", True)))
+            self.var_lim_drive.set(f"{float(getattr(cfg, 'lim_drive_db', 0.0)):.1f}")
+            self.var_lim_thresh.set(f"{float(getattr(cfg, 'lim_threshold_db', -1.5)):.1f}")
+            self.var_lim_ceiling.set(f"{float(getattr(cfg, 'lim_ceiling_db', -1.0)):.1f}")
+            self.var_lim_lookahead.set(f"{float(getattr(cfg, 'lim_lookahead_ms', 2.0)):.1f}")
+            self.var_lim_hold.set(f"{float(getattr(cfg, 'lim_hold_ms', 18.0)):.0f}")
+            self.var_lim_release.set(f"{float(getattr(cfg, 'lim_release_ms', 65.0)):.0f}")
+            self.var_lim_soft_clip.set(bool(getattr(cfg, "lim_soft_clip", True)))
             self.var_auto_dbus.set(cfg.auto_dbus)
             self.var_record.set(cfg.record_local)
             self.var_rec_path.set(cfg.record_path)
@@ -2326,6 +2880,7 @@ class SonoBeamTkApp:
         except Exception:
             pass
 
+        self._push_limiter_to_hub()
         if is_jack_running():
             sync_jack_routing(self._build_broadcast_config(), force=True)
 
@@ -3078,7 +3633,43 @@ class SonoBeamTkApp:
                     is_on = (0 <= b_idx < len(eq_states)) and eq_states[b_idx]
                     cv_e.itemconfig(oval_e, fill="#cc0000" if is_on else "#0284c7")
 
+        if hasattr(self, "cv_lim_gr") and self.cv_lim_gr.winfo_exists():
+            try:
+                from sonobeam_jack import get_hub_limiter_gr_db
+                gr_db = get_hub_limiter_gr_db() if self.var_lim_enable.get() else 0.0
+                w_gr = max(120, self.cv_lim_gr.winfo_width())
+                h_gr = max(16, self.cv_lim_gr.winfo_height())
+                self.cv_lim_gr.delete("all")
+                max_gr = 24.0
+                clamped = max(-max_gr, min(0.0, gr_db))
+                bar_w = int((abs(clamped) / max_gr) * w_gr)
+                if bar_w > 0:
+                    fill_col = "#ef4444" if clamped <= -6.0 else ("#f59e0b" if clamped <= -2.0 else "#0284c7")
+                    self.cv_lim_gr.create_rectangle(w_gr - bar_w, 1, w_gr, h_gr - 1, fill=fill_col, outline="")
+                for step_db in (3, 6, 12, 18):
+                    tx = w_gr - int((step_db / max_gr) * w_gr)
+                    self.cv_lim_gr.create_line(tx, 0, tx, h_gr, fill="#334155")
+                    self.cv_lim_gr.create_text(tx - 4, h_gr // 2, text=f"-{step_db}", fill="#94a3b8", font=("Arial", 7), anchor="e")
+                if not self.var_lim_enable.get():
+                    self.lbl_lim_gr_info.config(
+                        text="Gain Reduction: 0.0 dB (Limiter disattivato — Bypass bit-transparent)",
+                        fg="#64748b",
+                    )
+                elif gr_db < -0.05:
+                    self.lbl_lim_gr_info.config(
+                        text=f"Gain Reduction: {gr_db:.1f} dB (Attenuazione attiva sulle sorgenti agganciate)",
+                        fg="#d97706" if gr_db > -6.0 else "#dc2626",
+                    )
+                else:
+                    self.lbl_lim_gr_info.config(
+                        text="Gain Reduction: 0.0 dB (Nessuna riduzione attiva — segnale entro la soglia)",
+                        fg="#0284c7",
+                    )
+            except (tk.TclError, Exception):
+                pass
+
         if eco_on and is_jack_be:
+
             from sonobeam_jack import get_hub_peaks_db
             hub_ml, hub_mr, _ = get_hub_peaks_db()
             self.vu_left.draw(hub_ml, hub_ml, eco_mode=True)
