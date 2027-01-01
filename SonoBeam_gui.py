@@ -2660,13 +2660,12 @@ class SonoBeamTkApp:
                             self._last_stream_jack_epoch = cur_ep
                             self._last_stream_jack_route_at = now
                             with self.state_lock:
-                                auto_src = self.live_jack_auto_src
-                                src_pat = self.live_jack_src_pattern or cfg.jack_source_pattern
-                                mon_tgt = self.live_jack_mon_target or cfg.jack_monitor_target
-                            if auto_src:
-                                bus_b = get_active_voice_bus_name()
-                                excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
-                                attach_players_to_hub_only(src_pat, excl, mon_tgt)
+                                cfg.clock_source = self.live_clock_source
+                                cfg.jack_auto_connect_source = self.live_jack_auto_src
+                                cfg.jack_source_pattern = self.live_jack_src_pattern or cfg.jack_source_pattern
+                                cfg.jack_local_monitor = self.live_jack_local_mon
+                                cfg.jack_monitor_target = self.live_jack_mon_target or cfg.jack_monitor_target
+                            sync_jack_routing(cfg, force=True)
 
                 if sender.consume_encoder_restart():
                     if enc_proc is not None:

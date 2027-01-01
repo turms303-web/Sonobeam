@@ -1324,6 +1324,7 @@ class BroadcastSender:
 
     def prepare_for_stream_start(self) -> bool:
         """Prepara la connessione già aperta per l'invio dell'encoder."""
+        need_settle_delay = False
         with self._lock:
             if self._closed:
                 return False
@@ -1333,6 +1334,14 @@ class BroadcastSender:
                 self._ever_connected = False
                 self._queue.clear()
                 self._buffered_bytes = 0
+                need_settle_delay = True
+            if self.sock is not None:
+                return True
+        if need_settle_delay:
+            time.sleep(0.20)
+        with self._lock:
+            if self._closed:
+                return False
             if self.sock is not None:
                 return True
             return self._connect_locked()
@@ -2223,10 +2232,7 @@ def main():
                     ):
                         main._last_cli_jack_epoch = cur_ep
                         main._last_cli_jack_route_at = now
-                        if cfg.jack_auto_connect_source:
-                            bus_b = get_active_voice_bus_name()
-                            excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
-                            attach_players_to_hub_only(cfg.jack_source_pattern, excl, cfg.jack_monitor_target)
+                        sync_jack_routing(cfg, force=True)
 
             if sender.consume_encoder_restart():
                 if enc_proc is not None:

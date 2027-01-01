@@ -837,19 +837,19 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         if (a_ml > pk_ml) pk_ml = a_ml;
         if (a_mr > pk_mr) pk_mr = a_mr;
 
-        float b_l = ducked_ml + on_air_l;
-        float b_r = ducked_mr + on_air_r;
-        float b_pk = fmaxf(fabsf(b_l), fabsf(b_r));
+        float v_pk = fmaxf(fabsf(on_air_l), fabsf(on_air_r));
         const float lim_ceil = 0.89125f;
-        float req_lim = (b_pk > lim_ceil) ? (lim_ceil / b_pk) : 1.0f;
+        float req_lim = (v_pk > lim_ceil) ? (lim_ceil / v_pk) : 1.0f;
         if (req_lim < h->lim_gain) {
             h->lim_gain = req_lim;
         } else {
             h->lim_gain += 0.002f * (1.0f - h->lim_gain);
         }
-        b_l *= h->lim_gain;
-        b_r *= h->lim_gain;
+        float v_air_l = on_air_l * h->lim_gain;
+        float v_air_r = on_air_r * h->lim_gain;
 
+        float b_l = ducked_ml + v_air_l;
+        float b_r = ducked_mr + v_air_r;
         float mon_l = ducked_ml + mon_v_l;
         float mon_r = ducked_mr + mon_v_r;
 
