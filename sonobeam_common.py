@@ -413,7 +413,8 @@ def attach_players_to_hub_only(
     if not raw_players and not all_matched:
         return
     mon_inputs = resolve_hardware_playback_ports(in_ports, monitor_target)
-    disconnect_players_from_hardware(all_matched, mon_inputs, links)
+    real_players = [p for p in all_matched if not p.startswith("SonoBeam_Clock:")]
+    disconnect_players_from_hardware(real_players, mon_inputs, links)
     by_client: Dict[str, List[str]] = {}
     for p in raw_players:
         by_client.setdefault(p.split(":", 1)[0], []).append(p)

@@ -740,13 +740,9 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         "-loglevel",
         "info",
         "-fflags",
-        "nobuffer",
+        "+nobuffer+flush_packets",
         "-flags",
         "low_delay",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
     ]
 
     src_tag = ""
@@ -756,12 +752,23 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
             client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
             from sonobeam_jack import is_native_libjack_available
             if HAL.uses_system_jack_daemon() and is_native_libjack_available():
-                cmd += ["-f", "f32le", "-ar", str(in_rate), "-ac", str(in_ch), "-i", "pipe:0"]
+                cmd += [
+                    "-thread_queue_size",
+                    "1024",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    str(in_rate),
+                    "-ac",
+                    str(in_ch),
+                    "-i",
+                    "pipe:0",
+                ]
                 use_native_jack_feeder = True
-
             else:
                 cmd += ["-f", "jack", "-ac", str(in_ch), "-i", client_name]
             src_tag = " [JACK 32-bit]"
+
         else:
             cl_layout = "mono" if in_ch == 1 else "stereo"
             cmd += ["-f", "lavfi", "-re", "-i", f"sine=frequency=440:sample_rate={in_rate}:channel_layout={cl_layout}"]
@@ -975,7 +982,77 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         return None, src_tag
 
 
+def build_silence_keepalive_pipeline(cfg: BroadcastConfig) -> Optional[subprocess.Popen]:
+    """Avvia un encoder leggero di silenzio digitale puro per mantenere vivo il LED giallo."""
+    ffmpeg_bin = find_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return None
+
+    codec = cfg.codec.lower()
+    out_rate, out_ch, _ = effective_output_params(cfg)
+    cl_layout = "mono" if out_ch == 1 else "stereo"
+
+    cmd: List[str] = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-re",
+        "-f",
+        "lavfi",
+        "-i",
+        f"anullsrc=r={out_rate}:cl={cl_layout}",
+        "-ar",
+        str(out_rate),
+        "-ac",
+        str(out_ch),
+    ]
+
+    if codec == "aac":
+        has_fdk = detect_ffmpeg_encoders().get("fdk_aac", False)
+        if has_fdk:
+            cmd += ["-c:a", "libfdk_aac", "-profile:a", "aac_low", "-b:a", f"{cfg.aac_bitrate_kbps}k"]
+        else:
+            cmd += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", f"{cfg.aac_bitrate_kbps}k"]
+        cmd += ["-f", "adts"]
+    elif codec == "mp3":
+        cmd += ["-c:a", "libmp3lame", "-b:a", f"{cfg.mp3_bitrate_kbps}k", "-f", "mp3"]
+    elif codec == "vorbis":
+        cmd += ["-c:a", "libvorbis"]
+        if cfg.vorbis_mode == "vbr":
+            cmd += ["-q:a", str(cfg.vorbis_q)]
+        else:
+            cmd += ["-b:a", f"{cfg.vorbis_bitrate_kbps}k"]
+        cmd += ["-f", "ogg", "-page_duration", "200000"]
+    elif codec == "opus":
+        cmd += ["-c:a", "libopus", "-b:a", f"{cfg.opus_bitrate_kbps}k", "-f", "ogg", "-page_duration", "200000"]
+    elif codec == "flac":
+        cmd += ["-c:a", "flac", "-compression_level", "0", "-f", "flac"]
+    elif codec == "wav":
+        cmd += ["-c:a", cfg.wav_sample_fmt, "-f", "wav"]
+    else:
+        cmd += ["-c:a", "libmp3lame", "-b:a", "96k", "-f", "mp3"]
+
+    cmd += ["-flush_packets", "1", "pipe:1"]
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+        return proc
+    except OSError:
+        return None
+
+
 def stop_encoder_process(proc: Optional[subprocess.Popen], timeout: float = 1.5) -> None:
+
     """Chiude prima l'eventuale JackCaptureFeeder nativo e poi arresta il processo ffmpeg."""
     if proc is None:
         return
@@ -1181,12 +1258,15 @@ class BroadcastSender:
 
             s.sendall(req.encode("latin-1", errors="replace"))
             resp = s.recv(1024).decode("latin-1", errors="ignore")
+            first_line = resp.splitlines()[0].strip() if resp.strip() else "Nessuna risposta"
             if self.srv.proto.lower() == "icecast":
                 if "200 OK" not in resp:
+                    self.last_conn_error = f"Server ha rifiutato: {first_line[:60]}"
                     s.close()
                     return False
             else:
                 if "OK" not in resp and "200" not in resp:
+                    self.last_conn_error = f"Shoutcast ha rifiutato: {first_line[:60]}"
                     s.close()
                     return False
 
@@ -1201,9 +1281,61 @@ class BroadcastSender:
             if self.cfg.song_title:
                 self._update_title_locked(self.cfg.song_title, force=True)
             return True
-        except OSError:
+        except (OSError, ssl.SSLError) as exc:
+            if not self.last_conn_error:
+                self.last_conn_error = str(exc)[:70] or "Connessione fallita"
             self._close_locked()
             return False
+
+    def _keepalive_payload(self) -> bytes:
+        c = self.cfg.codec.lower()
+        if c == "mp3":
+            # Frame MPEG1 Layer3 128kbps 44.1kHz silenzioso valido (417 byte)
+            return b"\xff\xfb\x90\x00" + (b"\x00" * 413)
+        if c == "aac":
+            # Header ADTS AAC-LC 48kHz stereo minimo
+            return b"\xff\xf1\x4c\x80\x00\xff\xfc"
+        return b""
+
+    def send_keepalive(self) -> bool:
+        """Verifica che il socket sia vivo e invia frame silenziosi di mantenimento in standby."""
+        with self._lock:
+            if self.sock is None or self._closed:
+                return False
+            try:
+                rlist, _, _ = select.select([self.sock], [], [], 0.0)
+                if rlist:
+                    peek = self.sock.recv(64)
+                    if not peek:
+                        self.last_conn_error = "Connessione chiusa dal server"
+                        self._close_locked()
+                        return False
+                ka = self._keepalive_payload()
+                if ka:
+                    self.sock.sendall(ka)
+                elif self._requires_stream_header():
+                    # Per Ogg/FLAC/WAV manteniamo il controllo socket e riapriamo pulito all'avvio stream
+                    pass
+                return True
+            except (OSError, ssl.SSLError) as exc:
+                self.last_conn_error = str(exc)[:70] or "Timeout/caduta connessione"
+                self._close_locked()
+                return False
+
+    def prepare_for_stream_start(self) -> bool:
+        """Prepara la connessione già aperta per l'invio dell'encoder."""
+        with self._lock:
+            if self._closed:
+                return False
+            if self.sock is not None and self._requires_stream_header():
+                # Chiude il socket di attesa così il nuovo encoder invia l'header Ogg/FLAC/WAV dal byte 0
+                self._close_locked()
+                self._ever_connected = False
+                self._queue.clear()
+                self._buffered_bytes = 0
+            if self.sock is not None:
+                return True
+            return self._connect_locked()
 
     def _enqueue_locked(self, data: bytes) -> bool:
         if not data:
@@ -2248,6 +2380,10 @@ def main():
                 sys.stdout.flush()
     finally:
         event_bus.close()
+        try:
+            HAL.apply_clock_source("audio", int(cfg.sample_rate))
+        except Exception:
+            pass
         if enc_proc:
             stop_encoder_process(enc_proc)
             enc_proc = None
@@ -2258,6 +2394,9 @@ def main():
             except OSError:
                 pass
         sender.close()
+        from sonobeam_jack import close_native_jack_probe
+        stop_persistent_jack_hub()
+        close_native_jack_probe()
 
 if __name__ == "__main__":
     main()

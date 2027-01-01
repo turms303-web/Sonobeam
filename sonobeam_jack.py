@@ -1227,7 +1227,6 @@ class JackCaptureFeeder:
             return
         try:
             fd = self.target_stdin.fileno()
-            os.set_blocking(fd, False)
         except (OSError, ValueError):
             return
         while not self._closed and self._ctx:
@@ -1241,16 +1240,11 @@ class JackCaptureFeeder:
                 total = len(raw)
                 while offset < total and not self._closed:
                     try:
-                        _, wlist, _ = select.select([], [fd], [], 0.02)
-                        if not wlist:
-                            continue
                         written = os.write(fd, view[offset:])
                         if written <= 0:
                             self._closed = True
                             break
                         offset += written
-                    except BlockingIOError:
-                        continue
                     except (OSError, ValueError):
                         self._closed = True
                         break
@@ -1434,7 +1428,6 @@ class JackDuplexBridge:
             return
         try:
             fd = self.proc.stdin.fileno()
-            os.set_blocking(fd, False)
         except (OSError, ValueError):
             return
         while not self._closed and self._ctx:
@@ -1448,15 +1441,10 @@ class JackDuplexBridge:
                 total = len(raw)
                 while offset < total and not self._closed:
                     try:
-                        _, wlist, _ = select.select([], [fd], [], 0.02)
-                        if not wlist:
-                            continue
                         written = os.write(fd, view[offset:])
                         if written <= 0:
                             return
                         offset += written
-                    except BlockingIOError:
-                        continue
                     except (OSError, ValueError):
                         return
 

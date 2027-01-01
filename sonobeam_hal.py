@@ -555,20 +555,98 @@ class LinuxHAL(BaseAudioHAL):
             pass
         return None
 
+    def _set_alsa_cards_profile(self, pactl_bin: str, off: bool) -> None:
+        import json as _json
+        saved = getattr(self, "_saved_card_profiles", None)
+        if saved is None:
+            saved = {}
+            self._saved_card_profiles = saved
+        env_c = dict(os.environ, LC_ALL="C")
+
+        cards_data = []
+        res_j = subprocess.run(
+            [pactl_bin, "-f", "json", "list", "cards"],
+            capture_output=True, text=True, env=env_c, timeout=2.0, check=False
+        )
+        if res_j.returncode == 0 and res_j.stdout.strip().startswith("["):
+            try:
+                for c in _json.loads(res_j.stdout):
+                    if isinstance(c, dict):
+                        profs = list(c.get("profiles", {}).keys()) if isinstance(c.get("profiles"), dict) else []
+                        cards_data.append((str(c.get("name", "")), str(c.get("active_profile", "")), profs))
+            except ValueError:
+                cards_data = []
+
+        if not cards_data:
+            res_t = subprocess.run(
+                [pactl_bin, "list", "cards"],
+                capture_output=True, text=True, env=env_c, timeout=2.0, check=False
+            )
+            if res_t.returncode == 0:
+                c_name, c_act, c_profs, in_profs = "", "", [], False
+                for raw in res_t.stdout.splitlines():
+                    st = raw.strip()
+                    if st.startswith("Name:"):
+                        if c_name:
+                            cards_data.append((c_name, c_act, c_profs))
+                        c_name, c_act, c_profs, in_profs = st.split(":", 1)[1].strip(), "", [], False
+                    elif st.startswith("Profiles:"):
+                        in_profs = True
+                    elif st.startswith("Active Profile:"):
+                        in_profs = False
+                        c_act = st.split(":", 1)[1].strip()
+                    elif in_profs and ":" in st and not st.startswith("Part of"):
+                        p_key = st.split(":", 1)[0].strip()
+                        if p_key:
+                            c_profs.append(p_key)
+                if c_name:
+                    cards_data.append((c_name, c_act, c_profs))
+
+        for name, act, profs in cards_data:
+            if not name.startswith("alsa_card."):
+                continue
+            if off:
+                if act and act != "off":
+                    saved[name] = act
+                subprocess.run(
+                    [pactl_bin, "set-card-profile", name, "off"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env_c, timeout=1.5, check=False
+                )
+            else:
+                non_off = [p for p in profs if p != "off"]
+                preferred = next(
+                    (p for p in non_off if p == "HiFi" or "analog-stereo" in p),
+                    non_off[0] if non_off else "",
+                )
+                target = saved.get(name) or preferred
+                if target:
+                    subprocess.run(
+                        [pactl_bin, "set-card-profile", name, target],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env_c, timeout=1.5, check=False
+                    )
+
     def apply_clock_source(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
+        from sonobeam_common import config_file_lock
+        with config_file_lock():
+            return self._apply_clock_source_locked(clock_source, sample_rate)
+
+    def _apply_clock_source_locked(self, clock_source: str, sample_rate: int = 48000) -> Tuple[bool, str]:
+        import time as _time
         src = (clock_source or "audio").strip().lower()
         rate = max(8000, min(192000, int(sample_rate)))
-        cache_key = (src, rate)
-        if getattr(self, "_last_applied_clock", None) == cache_key:
-            if src == "system":
-                return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
-            return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
-        self._last_applied_clock = cache_key
         pactl_bin = shutil.which("pactl")
         pw_meta = shutil.which("pw-metadata")
+        cache_key = (src, rate)
+
+        if getattr(self, "_last_applied_clock", None) == cache_key:
+            if src == "system":
+                clock_ok = (pactl_bin is None) or (self._find_sonobeam_clock_module_id(pactl_bin) is not None)
+                if clock_ok:
+                    return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+            else:
+                return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
 
         if src == "system":
-
             if pw_meta:
                 try:
                     subprocess.run(
@@ -583,21 +661,36 @@ class LinuxHAL(BaseAudioHAL):
             if pactl_bin:
                 try:
                     mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
-                    if not mod_id:
+                    if mod_id:
                         subprocess.run(
-                            [
-                                pactl_bin,
-                                "load-module",
-                                "module-null-sink",
-                                "sink_name=SonoBeam_Clock",
-                                f"rate={rate}",
-                                "sink_properties=node.driver=true,priority.driver=30000",
-                            ],
+                            [pactl_bin, "unload-module", mod_id],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
-                            timeout=2.0,
+                            timeout=1.5,
                             check=False,
                         )
+                        _time.sleep(0.05)
+                    subprocess.run(
+                        [
+                            pactl_bin,
+                            "load-module",
+                            "module-null-sink",
+                            "sink_name=SonoBeam_Clock",
+                            f"rate={rate}",
+                            "channels=2",
+                            "sink_properties='node.driver=true priority.driver=20000 node.always-process=true'",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    for _ in range(10):
+                        _time.sleep(0.05)
+                        if self._find_sonobeam_clock_module_id(pactl_bin) is not None:
+                            break
+                    self._set_alsa_cards_profile(pactl_bin, off=True)
+                    _time.sleep(0.05)
                     subprocess.run(
                         [pactl_bin, "set-default-sink", "SonoBeam_Clock"],
                         stdout=subprocess.DEVNULL,
@@ -608,11 +701,17 @@ class LinuxHAL(BaseAudioHAL):
                 except (OSError, subprocess.SubprocessError):
                     pass
 
+            self._last_applied_clock = cache_key
             return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+
+        self._last_applied_clock = cache_key
 
         if pactl_bin:
             try:
+                self._set_alsa_cards_profile(pactl_bin, off=False)
+                _time.sleep(0.15)
                 hw_sink = self._find_hardware_sink_name(pactl_bin)
+
                 if hw_sink:
                     subprocess.run(
                         [pactl_bin, "set-default-sink", hw_sink],

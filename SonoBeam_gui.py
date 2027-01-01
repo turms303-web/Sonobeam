@@ -23,11 +23,13 @@ from sonobeam_common import (
     SonoBeamEventBus,
     attach_players_to_hub_only,
     broadcast_sonobeam_event,
+    is_pid_lock_alive,
 )
 from Sonobeam import (
     BACKUP_PATH,
     BASE_CONFIG_DIR,
     CONFIG_PATH,
+    JACK_PID_PATH,
     PAD_ACTIVE_PATH,
     PAD_DISABLED_PATH,
     PLAYER_PROFILES,
@@ -40,6 +42,7 @@ from Sonobeam import (
     VuMeterState,
     adapt_codec_to_tier,
     build_ffmpeg_pipeline,
+    build_silence_keepalive_pipeline,
     configure_netbsd_audio,
     detect_ffmpeg_encoders,
     detect_ffmpeg_jack_input,
@@ -195,27 +198,35 @@ class VuMeterCanvas(tk.Canvas):
         if fill_x > 0:
             g_w = min(fill_x, green_end)
             if g_w > 0:
-                self.create_rectangle(0, 2, g_w, self.bar_h - 2, fill="#2ea043", outline="")
+                self.create_rectangle(0, 2, g_w, self.bar_h - 2, fill="#0284c7", outline="")
 
             if fill_x > green_end:
                 y_w = min(fill_x, yellow_end)
-                self.create_rectangle(green_end, 2, y_w, self.bar_h - 2, fill="#d29922", outline="")
+                self.create_rectangle(green_end, 2, y_w, self.bar_h - 2, fill="#e2e8f0", outline="")
 
             if fill_x > yellow_end:
-                self.create_rectangle(yellow_end, 2, fill_x, self.bar_h - 2, fill="#f85149", outline="")
+                self.create_rectangle(yellow_end, 2, fill_x, self.bar_h - 2, fill="#991b1b", outline="")
 
         if peak_hold_db > -59.0:
             hold_norm = min(1.0, max(0.0, (peak_hold_db + 60.0) / 60.0))
             hold_x = int(round(hold_norm * (self.bar_w - 2)))
-            self.create_line(hold_x, 1, hold_x, self.bar_h - 1, fill="#ffffff", width=2)
+            self.create_line(hold_x, 1, hold_x, self.bar_h - 1, fill="#38bdf8", width=2)
 
         txt = f"{self.label}: M {rms_db:5.1f} LUFS | TPK {peak_hold_db:5.1f} dBTP"
+        self.create_text(
+            9,
+            (self.bar_h // 2) + 1,
+            text=txt,
+            anchor="w",
+            fill="#0d1117",
+            font=("TkFixedFont", 8, "bold"),
+        )
         self.create_text(
             8,
             self.bar_h // 2,
             text=txt,
             anchor="w",
-            fill="#f0f6fc",
+            fill="#f8fafc",
             font=("TkFixedFont", 8, "bold"),
         )
 
@@ -237,6 +248,9 @@ class SonoBeamTkApp:
             pass
 
         self.streaming = False
+        self.server_connected = False
+        self.conn_stop_event = threading.Event()
+        self.conn_worker_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.worker_thread = None
 
@@ -244,6 +258,7 @@ class SonoBeamTkApp:
         self.vu = VuMeterState()
         self.status_text = "Pronto (Standby)"
         self.connected_flag = False
+        self.conn_detail_text = "Disconnesso"
         self.pending_title: str | None = None
         self.active_sender: BroadcastSender | None = None
         self.active_enc_proc: subprocess.Popen | None = None
@@ -454,9 +469,9 @@ class SonoBeamTkApp:
             f_ebu_box,
             text="ATTIVA EBU R128 (Solo Test)",
             command=self._toggle_ebur128_test,
-            bg="#d97706",
+            bg="#0284c7",
             fg="#ffffff",
-            activebackground="#b45309",
+            activebackground="#0369a1",
             activeforeground="#ffffff",
             font=("Arial", 8, "bold"),
             padx=10,
@@ -466,7 +481,7 @@ class SonoBeamTkApp:
 
         tk.Label(
             f_ebu_box,
-            text="Default disabilitato (risparmia CPU). Usare solo in fase di testing:\nper avviare o fermare la lettura EBU occorre riavviare lo stream intero.",
+            text="Azzurro = Eco (Peak Meter C attivo, EBU spento). Arancione = EBU R128 attivo.\nLa grafica commuta subito; per liberare CPU/memoria da ffmpeg occorre riavviare lo stream.",
             font=("Arial", 7, "italic"),
             fg="#444444",
             justify="left",
@@ -529,7 +544,7 @@ class SonoBeamTkApp:
         ttk.Entry(r1, textvariable=self.var_srv_url, width=18).pack(side="left")
 
         r2 = ttk.Frame(srv_frame)
-        r2.pack(fill="x", padx=8, pady=(2, 6))
+        r2.pack(fill="x", padx=8, pady=(2, 4))
         ttk.Label(r2, text="Descrizione:", width=11).pack(side="left")
         ttk.Entry(r2, textvariable=self.var_srv_desc, width=64).pack(side="left", fill="x", expand=True, padx=(0, 10))
         ttk.Checkbutton(
@@ -544,6 +559,42 @@ class SonoBeamTkApp:
             variable=self.var_ssl_verify,
         )
         self.chk_ssl_verify.pack(side="left")
+
+        r3_conn = ttk.Frame(srv_frame)
+        r3_conn.pack(fill="x", padx=8, pady=(2, 6))
+
+        self.btn_connect_srv = tk.Button(
+            r3_conn,
+            text="CONNETTI",
+            command=self.toggle_server_connection,
+            bg="#0055aa",
+            fg="#ffffff",
+            font=("Arial", 8, "bold"),
+            padx=12,
+            pady=2,
+        )
+        self.btn_connect_srv.pack(side="left", padx=(0, 10))
+
+        self.cv_conn_leds = tk.Canvas(r3_conn, width=68, height=18, highlightthickness=0)
+        self.cv_conn_leds.pack(side="left", padx=(0, 6))
+        self.led_conn_red = self.cv_conn_leds.create_oval(4, 3, 16, 15, fill="#ff3333", outline="#333333")
+        self.led_conn_yellow = self.cv_conn_leds.create_oval(26, 3, 38, 15, fill="#444444", outline="#333333")
+        self.led_conn_green = self.cv_conn_leds.create_oval(48, 3, 60, 15, fill="#444444", outline="#333333")
+
+        tk.Label(
+            r3_conn,
+            text="Rosso: Disconnesso   |   Giallo: Connesso in attesa (Keep-Alive)   |   Verde: Connesso e ON AIR",
+            font=("Arial", 8, "italic"),
+            fg="#333333",
+        ).pack(side="left", padx=(4, 10))
+
+        self.lbl_conn_detail = tk.Label(
+            r3_conn,
+            text="[Disconnesso]",
+            font=("Arial", 8, "bold"),
+            fg="#cc0000",
+        )
+        self.lbl_conn_detail.pack(side="right")
 
         mon_tx_frame = ttk.LabelFrame(tab_main, text="Monitoraggio Server & Settaggio Trasmissione Attivo")
         mon_tx_frame.pack(fill="x", padx=10, pady=(4, 6))
@@ -1231,7 +1282,12 @@ class SonoBeamTkApp:
         if not HAL.uses_system_jack_daemon():
             target_drv = "dummy" if src == "system" else HAL.jack_drivers[0]
             self.var_jack_driver.set(target_drv)
-            if self.jack_server_proc is not None and self.jack_server_proc.poll() is None:
+
+            jack_was_active = (self.jack_server_proc is not None and self.jack_server_proc.poll() is None) or is_pid_lock_alive(
+                JACK_PID_PATH
+            )
+
+            if jack_was_active:
                 stop_jack_server(self.jack_server_proc)
                 self.jack_server_proc = None
                 dev = self.var_jack_device.get().strip() or HAL.default_device
@@ -1248,6 +1304,9 @@ class SonoBeamTkApp:
                 )
                 if proc is not None:
                     self.jack_server_proc = proc
+                from sonobeam_jack import ensure_persistent_jack_hub, stop_persistent_jack_hub
+                stop_persistent_jack_hub()
+                ensure_persistent_jack_hub("SonoBeam_Hub")
 
         ok, msg = HAL.apply_clock_source(src, rate)
         try:
@@ -1469,14 +1528,14 @@ class SonoBeamTkApp:
             if self.var_eco_mode.get():
                 self.btn_ebu_toggle.configure(
                     text="ATTIVA EBU R128 (Solo Test)",
-                    bg="#d97706",
-                    activebackground="#b45309",
+                    bg="#0284c7",
+                    activebackground="#0369a1",
                 )
             else:
                 self.btn_ebu_toggle.configure(
                     text="DISATTIVA EBU R128 (Torna Eco)",
-                    bg="#b45309",
-                    activebackground="#92400e",
+                    bg="#d97706",
+                    activebackground="#b45309",
                 )
 
         if hasattr(self, "chk_ssl_verify"):
@@ -2071,6 +2130,20 @@ class SonoBeamTkApp:
             ok, msg = HAL.apply_clock_source(clk_src, int(cfg.sample_rate))
             if hasattr(self, "lbl_clock_status"):
                 self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
+            if clk_src == "system" and HAL.uses_system_jack_daemon():
+                sr_snap = int(cfg.sample_rate)
+
+                def _reassert_system_clock():
+                    if (self.var_clock_source.get() or "audio").strip().lower() == "system":
+                        HAL.apply_clock_source("system", sr_snap)
+                        if is_jack_running():
+                            sync_jack_routing(self._build_broadcast_config(), force=True)
+
+                try:
+                    self.root.after(350, _reassert_system_clock)
+                except RuntimeError:
+                    pass
+
         try:
             if not is_voice_lock_alive():
                 from sonobeam_jack import update_hub_voice_ctrl
@@ -2183,38 +2256,177 @@ class SonoBeamTkApp:
             if self.active_sender is not None:
                 self.pending_title = new_title
 
+    def _validate_server_fields(self) -> bool:
+        host_sel = self.var_host.get().strip()
+        if not host_sel:
+            messagebox.showerror("Parametro Mancante", "Inserisci l'indirizzo Host o IP del server di streaming.")
+            return False
+        try:
+            port_val = int(self.var_port.get().strip())
+            if not (1 <= port_val <= 65535):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Porta Non Valida", "La porta del server deve essere un numero compreso tra 1 e 65535.")
+            return False
+
+        proto_sel = self.var_proto.get().strip().lower()
+        codec_sel = self.var_codec.get().strip().lower()
+        if proto_sel == "shoutcast" and codec_sel != "mp3":
+            messagebox.showerror(
+                "Combinazione Non Supportata",
+                f"Il protocollo Shoutcast ICY supporta solo il codec MP3 (rilevato: {codec_sel.upper()}).\n\n"
+                "Seleziona Icecast per trasmettere in Opus/Vorbis/AAC/FLAC/WAV oppure imposta MP3.",
+            )
+            return False
+        return True
+
+    def toggle_server_connection(self):
+        if not self.server_connected:
+            if not self._validate_server_fields():
+                return
+            self.btn_connect_srv.configure(state="disabled", text="CONNESSIONE...")
+            with self.state_lock:
+                self.conn_detail_text = "Connessione..."
+            srv = self._build_server_config()
+            cfg = self._build_broadcast_config()
+
+            def _connect_worker():
+                sender = BroadcastSender(srv, cfg)
+                ok = sender.ensure_connected(force=True)
+                err = sender.last_conn_error or "Connessione rifiutata o timeout"
+
+                def _finish():
+                    self.btn_connect_srv.configure(state="normal")
+                    if not ok:
+                        sender.close()
+                        self.server_connected = False
+                        self.btn_connect_srv.configure(text="CONNETTI", bg="#0055aa")
+                        with self.state_lock:
+                            self.connected_flag = False
+                            self.conn_detail_text = f"Errore: {err}"
+                            self.status_text = f"ERRORE SERVER: {err}"
+                        messagebox.showerror("Connessione Server Fallita", f"Impossibile collegarsi al server:\n\n{err}")
+                        return
+
+                    with self.state_lock:
+                        old_s = self.active_sender
+                        self.active_sender = sender
+                        self.connected_flag = True
+                        self.conn_detail_text = "Connesso in attesa"
+                        self.status_text = f"CONNESSO IN ATTESA [{srv.proto.upper()}] {srv.host}:{srv.port}{srv.mount}"
+                    if old_s is not None and old_s is not sender:
+                        old_s.close()
+
+                    self.server_connected = True
+                    self.btn_connect_srv.configure(text="DISCONNETTI", bg="#b45309")
+                    self._start_keepalive_worker(sender)
+
+                try:
+                    self.root.after(0, _finish)
+                except RuntimeError:
+                    sender.close()
+
+            threading.Thread(target=_connect_worker, daemon=True).start()
+        else:
+            if self.streaming:
+                self.toggle_stream()
+            self.conn_stop_event.set()
+            self.server_connected = False
+            with self.state_lock:
+                cur_sender = self.active_sender
+                self.active_sender = None
+                self.connected_flag = False
+                self.conn_detail_text = "Disconnesso"
+                self.status_text = "Disconnesso (Standby)"
+            if cur_sender is not None:
+                cur_sender.close()
+            self.btn_connect_srv.configure(text="CONNETTI", bg="#0055aa")
+
+    def _start_keepalive_worker(self, sender: BroadcastSender):
+        self.conn_stop_event.set()
+        self.conn_stop_event = threading.Event()
+        ev = self.conn_stop_event
+        self.conn_worker_thread = threading.Thread(
+            target=self._keepalive_loop, args=(sender, ev), daemon=True
+        )
+        self.conn_worker_thread.start()
+
+    def _keepalive_loop(self, sender: BroadcastSender, stop_ev: threading.Event):
+        sil_proc = build_silence_keepalive_pipeline(sender.cfg)
+        q_bytes = 0
+        last_ping = time.monotonic()
+        try:
+            while not stop_ev.is_set() and not self.streaming:
+                if sil_proc is not None and sil_proc.poll() is not None:
+                    stop_encoder_process(sil_proc, timeout=0.5)
+                    sil_proc = build_silence_keepalive_pipeline(sender.cfg)
+
+                watch_fds = [sil_proc.stdout] if (sil_proc is not None and sil_proc.stdout is not None) else []
+                if watch_fds:
+                    rlist, _, _ = select.select(watch_fds, [], [], 0.25)
+                    if self.streaming or stop_ev.is_set():
+                        break
+                    if sil_proc is not None and sil_proc.stdout in rlist:
+                        try:
+                            chunk = os.read(sil_proc.stdout.fileno(), 8192)
+                        except (BlockingIOError, OSError):
+                            chunk = b""
+                        if chunk:
+                            alive, q_bytes = sender.send_buffered(chunk)
+                        else:
+                            alive = sender.is_connected()
+                    else:
+                        alive = sender.is_connected()
+                        if q_bytes > 0:
+                            alive, q_bytes = sender.flush()
+                else:
+                    if stop_ev.wait(timeout=1.0):
+                        break
+                    alive = sender.send_keepalive()
+
+                now = time.monotonic()
+                if alive and (now - last_ping >= 2.0):
+                    last_ping = now
+                    alive = sender.send_keepalive()
+
+                if not alive or sender.is_encoder_restart_pending():
+                    err_txt = sender.last_conn_error or "Connessione caduta"
+                    with self.state_lock:
+                        if self.active_sender is sender:
+                            self.active_sender = None
+                        self.connected_flag = False
+                        self.conn_detail_text = f"Caduta: {err_txt}"
+                        self.status_text = f"DISCONNESSO: {err_txt}"
+
+                    def _on_drop():
+                        if not self.streaming:
+                            self.server_connected = False
+                            self.btn_connect_srv.configure(text="CONNETTI", bg="#0055aa")
+
+                    try:
+                        self.root.after(0, _on_drop)
+                    except RuntimeError:
+                        pass
+                    break
+
+                with self.state_lock:
+                    if not self.streaming:
+                        self.connected_flag = True
+                        self.conn_detail_text = "Connesso in attesa (Silenzio TX attivo)"
+        finally:
+            if sil_proc is not None:
+                stop_encoder_process(sil_proc, timeout=0.5)
+
     def toggle_stream(self):
         if not self.streaming:
-            host_sel = self.var_host.get().strip()
-            if not host_sel:
-                messagebox.showerror("Parametro Mancante", "Inserisci l'indirizzo Host o IP del server di streaming.")
-                return
-            try:
-                port_val = int(self.var_port.get().strip())
-                if not (1 <= port_val <= 65535):
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Porta Non Valida", "La porta del server deve essere un numero compreso tra 1 e 65535.")
-                return
-
-            proto_sel = self.var_proto.get().strip().lower()
-            codec_sel = self.var_codec.get().strip().lower()
-            if proto_sel == "shoutcast" and codec_sel != "mp3":
-                messagebox.showerror(
-                    "Combinazione Non Supportata",
-                    f"Il protocollo Shoutcast ICY supporta solo il codec MP3 (rilevato: {codec_sel.upper()}).\n\n"
-                    "Seleziona Icecast per trasmettere in Opus/Vorbis/AAC/FLAC/WAV oppure imposta MP3.",
-                )
+            if not self._validate_server_fields():
                 return
 
             prev_thread = self.worker_thread
             if prev_thread is not None and prev_thread.is_alive():
                 self.stop_event.set()
                 with self.state_lock:
-                    old_sender = self.active_sender
                     old_enc = self.active_enc_proc
-                if old_sender is not None:
-                    old_sender.close()
                 if old_enc is not None:
                     stop_encoder_process(old_enc, timeout=0.5)
                 with self.state_lock:
@@ -2222,6 +2434,7 @@ class SonoBeamTkApp:
                 self.root.after(150, self.toggle_stream)
                 return
 
+            self.conn_stop_event.set()
             self.stop_event = threading.Event()
             ev = self.stop_event
             self.streaming = True
@@ -2233,20 +2446,51 @@ class SonoBeamTkApp:
             with self.state_lock:
                 cur_sender = self.active_sender
                 cur_enc = self.active_enc_proc
-            if cur_sender is not None:
-                cur_sender.close()
             if cur_enc is not None:
                 stop_encoder_process(cur_enc, timeout=0.5)
             self.streaming = False
             self.btn_toggle.configure(text="AVVIA STREAM", bg="#007700")
+            if self.server_connected and cur_sender is not None and cur_sender.is_connected():
+                with self.state_lock:
+                    self.connected_flag = True
+                    self.conn_detail_text = "Connesso in attesa"
+                    self.status_text = "Stream fermato — Server connesso in attesa"
+                self._start_keepalive_worker(cur_sender)
+            else:
+                if cur_sender is not None:
+                    cur_sender.close()
+                self.server_connected = False
+                with self.state_lock:
+                    self.active_sender = None
+                    self.connected_flag = False
+                    self.conn_detail_text = "Disconnesso"
+                    self.status_text = "Fermato (Standby)"
+                self.btn_connect_srv.configure(text="CONNETTI", bg="#0055aa")
 
     def _stream_loop(self, stop_ev: threading.Event):
         srv = self._build_server_config()
         cfg = self._build_broadcast_config()
 
-        sender = BroadcastSender(srv, cfg)
         with self.state_lock:
-            self.active_sender = sender
+            existing_sender = self.active_sender if (self.server_connected and self.active_sender is not None) else None
+
+        if existing_sender is not None:
+            sender = existing_sender
+            sender.srv = srv
+            sender.cfg = cfg
+            connected = sender.prepare_for_stream_start()
+        else:
+            sender = BroadcastSender(srv, cfg)
+            with self.state_lock:
+                self.active_sender = sender
+            connected = sender.ensure_connected(force=True)
+
+        if connected and not self.server_connected:
+            self.server_connected = True
+            try:
+                self.root.after(0, lambda: self.btn_connect_srv.configure(text="DISCONNETTI", bg="#b45309"))
+            except RuntimeError:
+                pass
 
         def _open_rec_segment(base_path: str, part_idx: int):
             if not cfg.record_local or not base_path:
@@ -2260,7 +2504,6 @@ class SonoBeamTkApp:
                 return None
 
         use_jack = (cfg.capture_backend.lower() == "jack")
-        connected = sender.ensure_connected(force=True)
         rec_part = 0
         rec_fp = _open_rec_segment(cfg.record_path, rec_part)
         enc_proc, src_tag = build_ffmpeg_pipeline(srv, cfg)
@@ -2564,13 +2807,21 @@ class SonoBeamTkApp:
                     rec_fp.close()
                 except OSError:
                     pass
+            keep_alive_after = bool(self.server_connected) and sender.is_connected()
             with self.state_lock:
                 self.active_enc_proc = None
-                if self.active_sender is sender:
-                    self.active_sender = None
+                if keep_alive_after:
+                    self.connected_flag = True
+                    self.conn_detail_text = "Connesso in attesa"
+                    self.status_text = "Stream fermato — Server connesso in attesa"
+                else:
+                    if self.active_sender is sender:
+                        self.active_sender = None
                     self.connected_flag = False
+                    self.conn_detail_text = "Disconnesso"
                     self.status_text = "Fermato (Standby)"
-            sender.close()
+            if not keep_alive_after:
+                sender.close()
 
     def _poll_ui(self):
         auto_dbus = bool(self.var_auto_dbus.get())
@@ -2627,7 +2878,12 @@ class SonoBeamTkApp:
         is_mono = (self.var_channels.get() == "1")
         is_jack_be = (self.var_capture_backend.get().lower() == "jack")
         if is_jack_be and not self.streaming:
-            from sonobeam_jack import get_native_jack_graph_epoch
+            from sonobeam_jack import ensure_persistent_jack_hub, get_native_jack_graph_epoch, query_native_jack_graph
+            now_idle = time.monotonic()
+            if now_idle - getattr(self, "_last_idle_hub_ensure", 0.0) >= 1.5:
+                self._last_idle_hub_ensure = now_idle
+                ensure_persistent_jack_hub("SonoBeam_Hub")
+                query_native_jack_graph()
             cur_ep = get_native_jack_graph_epoch()
             if cur_ep > 0 and cur_ep != getattr(self, "_last_idle_jack_epoch", -1):
                 self._last_idle_jack_epoch = cur_ep
@@ -2652,13 +2908,14 @@ class SonoBeamTkApp:
         if hasattr(self, "lbl_ebur128"):
             if eco_on and is_jack_be:
                 self.lbl_ebur128.configure(
-                    text="Peak Meter C Hub (0% CPU): Attivo | EBU R128 (ffmpeg): Standby"
+                    text="Peak Meter C Hub (0% CPU): Attivo | EBU R128 (ffmpeg): Standby",
+                    fg="#0284c7",
                 )
             elif eco_on:
                 self.lbl_ebur128.configure(
-                    text="EBU R128 (ffmpeg): Disattivato — Modalità Eco / Low-CPU attiva"
+                    text="EBU R128 (ffmpeg): Disattivato — Modalità Eco / Low-CPU attiva",
+                    fg="#0284c7",
                 )
-
             else:
                 c_act = self.var_codec.get().lower()
                 is_jack_be = (self.var_capture_backend.get().lower() == "jack")
@@ -2687,15 +2944,43 @@ class SonoBeamTkApp:
                     path_tag = "Bit-Transparent Bypass"
 
                 self.lbl_ebur128.configure(
-                    text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | {path_tag}"
+                    text=f"EBU R128 (ffmpeg): Momentary {m_lufs:5.1f} LUFS | Integrated {i_lufs:5.1f} LUFS | {path_tag}",
+                    fg="#d97706",
                 )
 
+        with self.state_lock:
+            cur_s = self.active_sender
+            c_det = self.conn_detail_text
+        real_sock_up = bool(cur_s is not None and cur_s.is_connected())
+
+        if hasattr(self, "cv_conn_leds"):
+            if self.streaming and real_sock_up and conn:
+                # VERDE: Connesso e ON AIR
+                self.cv_conn_leds.itemconfig(self.led_conn_red, fill="#444444")
+                self.cv_conn_leds.itemconfig(self.led_conn_yellow, fill="#444444")
+                self.cv_conn_leds.itemconfig(self.led_conn_green, fill="#00e640")
+                if hasattr(self, "lbl_conn_detail"):
+                    self.lbl_conn_detail.configure(text="[ON AIR]", fg="#007700")
+            elif real_sock_up:
+                # GIALLO: Connesso in attesa (Keep-Alive)
+                self.cv_conn_leds.itemconfig(self.led_conn_red, fill="#444444")
+                self.cv_conn_leds.itemconfig(self.led_conn_yellow, fill="#ffcc00")
+                self.cv_conn_leds.itemconfig(self.led_conn_green, fill="#444444")
+                if hasattr(self, "lbl_conn_detail"):
+                    self.lbl_conn_detail.configure(text=f"[{c_det}]", fg="#b45309")
+            else:
+                # ROSSO: Disconnesso
+                self.cv_conn_leds.itemconfig(self.led_conn_red, fill="#ff3333")
+                self.cv_conn_leds.itemconfig(self.led_conn_yellow, fill="#444444")
+                self.cv_conn_leds.itemconfig(self.led_conn_green, fill="#444444")
+                if hasattr(self, "lbl_conn_detail"):
+                    self.lbl_conn_detail.configure(text=f"[{c_det}]", fg="#cc0000")
 
         self.lbl_status.configure(
-
             text=f"Stato: {st_txt}",
-            fg="#007700" if conn else "#885500",
+            fg="#007700" if (self.streaming and real_sock_up and conn) else ("#b45309" if real_sock_up else "#885500"),
         )
+
 
         if hasattr(self, "lbl_listeners"):
             now_t = time.monotonic()
@@ -2733,12 +3018,15 @@ class SonoBeamTkApp:
 
     def on_close(self):
         self._ui_event_bus.close()
+        self.conn_stop_event.set()
+        self.server_connected = False
         try:
             HAL.apply_clock_source("audio", _safe_int(self.var_rate.get(), 48000, 8000, 192000))
         except Exception:
             pass
 
         self.stop_event.set()
+
         with self.state_lock:
             sender = self.active_sender
             enc = self.active_enc_proc
@@ -2783,9 +3071,10 @@ class SonoBeamTkApp:
                 pass
         self.eq_panel_proc = None
 
-        if self.jack_server_proc is not None and not is_voice_lock_alive():
+        if not is_voice_lock_alive():
             stop_jack_server(self.jack_server_proc)
             self.jack_server_proc = None
+
         from sonobeam_jack import close_native_jack_probe, stop_persistent_jack_hub
         stop_persistent_jack_hub()
         close_native_jack_probe()

@@ -1567,13 +1567,17 @@ class SonoBeamVoiceApp:
                     g_end = int(w * 0.72)
                     y_end = int(w * 0.90)
                     if fx > 0:
-                        self.cv_voice_vu.create_rectangle(0, 2, min(fx, g_end), 16, fill="#2ea043", outline="")
+                        self.cv_voice_vu.create_rectangle(0, 2, min(fx, g_end), 16, fill="#0284c7", outline="")
                         if fx > g_end:
-                            self.cv_voice_vu.create_rectangle(g_end, 2, min(fx, y_end), 16, fill="#d29922", outline="")
+                            self.cv_voice_vu.create_rectangle(g_end, 2, min(fx, y_end), 16, fill="#e2e8f0", outline="")
                         if fx > y_end:
-                            self.cv_voice_vu.create_rectangle(y_end, 2, fx, 16, fill="#f85149", outline="")
+                            self.cv_voice_vu.create_rectangle(y_end, 2, fx, 16, fill="#991b1b", outline="")
+                    v_txt = f"VOCE PEAK (Hub C): {pk:5.1f} dBFS"
                     self.cv_voice_vu.create_text(
-                        8, 9, text=f"VOCE PEAK (Hub C): {pk:5.1f} dBFS", anchor="w", fill="#f0f6fc", font=("TkFixedFont", 8, "bold")
+                        9, 10, text=v_txt, anchor="w", fill="#0d1117", font=("TkFixedFont", 8, "bold")
+                    )
+                    self.cv_voice_vu.create_text(
+                        8, 9, text=v_txt, anchor="w", fill="#f8fafc", font=("TkFixedFont", 8, "bold")
                     )
 
         self.lbl_status.configure(text=msg, fg="#007700" if self.bus_active else "#444444")
