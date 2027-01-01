@@ -27,7 +27,8 @@ _C_HELPER_SRC = r"""
 #include <unistd.h>
 
 #define SB_MAX_BANDS 32
-#define SB_NUM_BANKS 4
+#define SB_NUM_BANKS 6
+#define SB_NUM_MICS  4
 
 typedef struct {
     int enabled;
@@ -56,10 +57,11 @@ typedef struct {
 } sb_eq_bank_t;
 
 typedef struct {
-    int mic1_active;
-    int mic2_active;
-    float mic1_gain_lin;
-    float mic2_gain_lin;
+    int mic_active[SB_NUM_MICS];
+    int mic_off_air[SB_NUM_MICS];
+    int mic_is_minus[SB_NUM_MICS];
+    float mic_gain_lin[SB_NUM_MICS];
+    int global_off_air;
     int duck_enable;
     float duck_thresh_lin;
     float duck_range_lin;
@@ -74,9 +76,10 @@ typedef struct _jack_client jack_client_t;
 typedef struct _jack_port jack_port_t;
 typedef int (*JackProcessCallback)(jack_nframes_t nframes, void *arg);
 
-#define JACK_NO_START_SERVER 0x01
-#define JACK_PORT_IS_INPUT   0x1
-#define JACK_PORT_IS_OUTPUT  0x2
+#define JACK_NO_START_SERVER  0x01
+#define JACK_PORT_IS_INPUT    0x1
+#define JACK_PORT_IS_OUTPUT   0x2
+#define JACK_PORT_IS_PHYSICAL 0x4
 #define JACK_DEFAULT_AUDIO_TYPE "32 bit float mono audio"
 
 #include <pthread.h>
@@ -539,7 +542,8 @@ int sb_jack_query_graph(const char *lib_path, const char *probe_name,
             if (!jp) continue;
             int fl = g_p_flags(jp);
             char dir = (fl & JACK_PORT_IS_OUTPUT) ? 'O' : ((fl & JACK_PORT_IS_INPUT) ? 'I' : '?');
-            int n = snprintf(out_buf + pos, out_buf_sz - pos, "P\t%c\t%s\n", dir, ports[i]);
+            int is_phys = (fl & JACK_PORT_IS_PHYSICAL) ? 1 : 0;
+            int n = snprintf(out_buf + pos, out_buf_sz - pos, "P\t%c\t%s\t%d\n", dir, ports[i], is_phys);
             if (n > 0) pos += (size_t)n;
             if (dir == 'O') {
                 const char **cs = g_p_conns(g_probe_cli, jp);
@@ -582,6 +586,7 @@ typedef struct {
     volatile float peak_music_l;
     volatile float peak_music_r;
     volatile float peak_voice;
+    volatile float peak_mics[SB_NUM_MICS];
 } sb_hub_shm_t;
 
 static sb_hub_shm_t *g_hub_shm = NULL;
@@ -599,8 +604,8 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
     void *mem = mmap(NULL, sizeof(sb_hub_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (mem == MAP_FAILED || !mem) return NULL;
-    sb_hub_shm_t *shm = (sb_hub_shm_t *)mem;
-    if (shm->magic != 0x53424833U) {
+        sb_hub_shm_t *shm = (sb_hub_shm_t *)mem;
+    if (shm->magic != 0x53424834U) {
         memset(shm, 0, sizeof(sb_hub_shm_t));
         for (int b = 0; b < SB_NUM_BANKS; b++) {
             for (int k = 0; k < 2; k++) {
@@ -610,8 +615,9 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
             }
         }
         for (int k = 0; k < 2; k++) {
-            shm->voice_bufs[k].mic1_gain_lin = 1.0f;
-            shm->voice_bufs[k].mic2_gain_lin = 1.0f;
+            for (int m = 0; m < SB_NUM_MICS; m++) {
+                shm->voice_bufs[k].mic_gain_lin[m] = 1.0f;
+            }
             shm->voice_bufs[k].duck_thresh_lin = 0.03981f;
             shm->voice_bufs[k].duck_range_lin = 0.25119f;
             shm->voice_bufs[k].duck_att_coeff = 0.001f;
@@ -620,8 +626,9 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
             shm->voice_bufs[k].monitor_exclude_voice = 1;
         }
         __sync_synchronize();
-        shm->magic = 0x53424833U;
+        shm->magic = 0x53424834U;
     }
+
     g_hub_shm = shm;
     return shm;
 }
@@ -637,9 +644,8 @@ typedef struct sb_hub_ctx {
     fn_deactivate p_deact;
     fn_get_sample_rate p_sr;
     jack_client_t *client;
-    jack_port_t *in_ports[8];  /* music_in_1/2, mic1_in_1/2, mic2_in_1/2, jingle_in_1/2 */
-    jack_port_t *out_ports[6]; /* music_out_1/2, broadcast_out_1/2, monitor_out_1/2 */
-
+    jack_port_t *in_ports[12];  /* 0..1 music, 2..3 mic1, 4..5 mic2, 6..7 jingle, 8..9 mic3, 10..11 mic4 */
+    jack_port_t *out_ports[14]; /* 0..1 music, 2..3 broadcast, 4..5 monitor, 6..13 mixminus_1..4 */
     sb_hub_shm_t *shm;
     sb_biquad_state_t eq_st0[SB_NUM_BANKS][SB_MAX_BANDS];
     sb_biquad_state_t eq_st1[SB_NUM_BANKS][SB_MAX_BANDS];
@@ -719,60 +725,92 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
     sb_hub_ctx_t *h = (sb_hub_ctx_t *)arg;
     if (!h || !h->running || !h->shm || nframes == 0) return 0;
 
-    const float *in_b[8];
-    float *out_b[6];
-    for (int i = 0; i < 8; i++) {
+    const float *in_b[12];
+    float *out_b[14];
+    for (int i = 0; i < 12; i++) {
         in_b[i] = h->in_ports[i] ? (const float *)h->p_buf(h->in_ports[i], nframes) : NULL;
     }
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 14; i++) {
         out_b[i] = h->out_ports[i] ? (float *)h->p_buf(h->out_ports[i], nframes) : NULL;
     }
 
     sb_hub_shm_t *shm = h->shm;
-    const sb_eq_bank_params_t *p_eq0 = &shm->eq_bufs[0][shm->eq_active_idx[0] & 1];
-    const sb_eq_bank_params_t *p_eq1 = &shm->eq_bufs[1][shm->eq_active_idx[1] & 1];
-    const sb_eq_bank_params_t *p_eq2 = &shm->eq_bufs[2][shm->eq_active_idx[2] & 1];
-    const sb_eq_bank_params_t *p_eq3 = &shm->eq_bufs[3][shm->eq_active_idx[3] & 1];
+    const sb_eq_bank_params_t *p_eq_music  = &shm->eq_bufs[0][shm->eq_active_idx[0] & 1];
+    const sb_eq_bank_params_t *p_eq_jingle = &shm->eq_bufs[3][shm->eq_active_idx[3] & 1];
+    const sb_eq_bank_params_t *p_eq_mics[SB_NUM_MICS] = {
+        &shm->eq_bufs[1][shm->eq_active_idx[1] & 1],
+        &shm->eq_bufs[2][shm->eq_active_idx[2] & 1],
+        &shm->eq_bufs[4][shm->eq_active_idx[4] & 1],
+        &shm->eq_bufs[5][shm->eq_active_idx[5] & 1],
+    };
+    const int mic_eq_bank_idx[SB_NUM_MICS] = {1, 2, 4, 5};
+    const int mic_in_port_idx[SB_NUM_MICS] = {2, 4, 8, 10};
     const sb_voice_ctrl_t *vc = &shm->voice_bufs[shm->voice_active_idx & 1];
 
     float pk_ml = shm->peak_music_l * 0.92f;
     float pk_mr = shm->peak_music_r * 0.92f;
     float pk_v  = shm->peak_voice * 0.92f;
+    float pk_m[SB_NUM_MICS];
+    for (int m = 0; m < SB_NUM_MICS; m++) {
+        pk_m[m] = shm->peak_mics[m] * 0.92f;
+    }
 
     for (jack_nframes_t s = 0; s < nframes; s++) {
         double m_l = in_b[0] ? (double)in_b[0][s] : 0.0;
         double m_r = in_b[1] ? (double)in_b[1][s] : 0.0;
-        sb_process_eq_bank(p_eq0, h->eq_st0[0], h->eq_st1[0], &m_l, &m_r);
+        sb_process_eq_bank(p_eq_music, h->eq_st0[0], h->eq_st1[0], &m_l, &m_r);
 
         double j_l = in_b[6] ? (double)in_b[6][s] : 0.0;
         double j_r = in_b[7] ? (double)in_b[7][s] : 0.0;
-        sb_process_eq_bank(p_eq3, h->eq_st0[3], h->eq_st1[3], &j_l, &j_r);
+        sb_process_eq_bank(p_eq_jingle, h->eq_st0[3], h->eq_st1[3], &j_l, &j_r);
         m_l += j_l;
         m_r += j_r;
 
-        double u1_l = 0.0, u1_r = 0.0;
-        if (vc->mic1_active) {
-            u1_l = (in_b[2] ? (double)in_b[2][s] : 0.0) * (double)vc->mic1_gain_lin;
-            u1_r = (in_b[3] ? (double)in_b[3][s] : u1_l) * (double)vc->mic1_gain_lin;
-            sb_process_eq_bank(p_eq1, h->eq_st0[1], h->eq_st1[1], &u1_l, &u1_r);
+        double u_l[SB_NUM_MICS] = {0.0, 0.0, 0.0, 0.0};
+        double u_r[SB_NUM_MICS] = {0.0, 0.0, 0.0, 0.0};
+        float on_air_l = 0.0f, on_air_r = 0.0f;
+        float all_v_l  = 0.0f, all_v_r  = 0.0f;
+        float mon_v_l  = 0.0f, mon_v_r  = 0.0f;
+        int any_on_air = 0;
+
+        for (int m = 0; m < SB_NUM_MICS; m++) {
+            if (!vc->mic_active[m]) continue;
+            int pi = mic_in_port_idx[m];
+            int bi = mic_eq_bank_idx[m];
+            double g = (double)vc->mic_gain_lin[m];
+            double sl = (in_b[pi] ? (double)in_b[pi][s] : 0.0) * g;
+            double sr = (in_b[pi + 1] ? (double)in_b[pi + 1][s] : sl) * g;
+            sb_process_eq_bank(p_eq_mics[m], h->eq_st0[bi], h->eq_st1[bi], &sl, &sr);
+            u_l[m] = sl;
+            u_r[m] = sr;
+
+            float fl = (float)sl;
+            float fr = (float)sr;
+            float m_abs = 0.5f * (fabsf(fl) + fabsf(fr));
+            if (m_abs > pk_m[m]) pk_m[m] = m_abs;
+
+            all_v_l += fl;
+            all_v_r += fr;
+
+            int is_off = (vc->global_off_air || vc->mic_off_air[m]);
+            if (!is_off) {
+                on_air_l += fl;
+                on_air_r += fr;
+                any_on_air = 1;
+            }
+            if (is_off || vc->mic_is_minus[m] || !vc->monitor_exclude_voice) {
+                mon_v_l += fl;
+                mon_v_r += fr;
+            }
         }
 
-        double u2_l = 0.0, u2_r = 0.0;
-        if (vc->mic2_active) {
-            u2_l = (in_b[4] ? (double)in_b[4][s] : 0.0) * (double)vc->mic2_gain_lin;
-            u2_r = (in_b[5] ? (double)in_b[5][s] : u2_l) * (double)vc->mic2_gain_lin;
-            sb_process_eq_bank(p_eq2, h->eq_st0[2], h->eq_st1[2], &u2_l, &u2_r);
-        }
-
-        float v_l = (float)(u1_l + u2_l);
-        float v_r = (float)(u1_r + u2_r);
-        float v_mono = 0.5f * (v_l + v_r);
-
-        float v_abs = fabsf(v_mono);
+        float v_mono_air = 0.5f * (on_air_l + on_air_r);
+        float v_mono_all = 0.5f * (all_v_l + all_v_r);
+        float v_abs = fabsf(v_mono_all);
         if (v_abs > pk_v) pk_v = v_abs;
 
-        if (vc->duck_enable && (vc->mic1_active || vc->mic2_active)) {
-            double sc_in = (double)v_mono;
+        if (vc->duck_enable && any_on_air) {
+            double sc_in = (double)v_mono_air;
             double sc_hp = h->sc_hp_b0 * sc_in + h->sc_hp_z1;
             h->sc_hp_z1 = h->sc_hp_b1 * sc_in - h->sc_hp_a1 * sc_hp + h->sc_hp_z2;
             h->sc_hp_z2 = h->sc_hp_b2 * sc_in - h->sc_hp_a2 * sc_hp;
@@ -799,8 +837,8 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         if (a_ml > pk_ml) pk_ml = a_ml;
         if (a_mr > pk_mr) pk_mr = a_mr;
 
-        float b_l = ducked_ml + v_l;
-        float b_r = ducked_mr + v_r;
+        float b_l = ducked_ml + on_air_l;
+        float b_r = ducked_mr + on_air_r;
         float b_pk = fmaxf(fabsf(b_l), fabsf(b_r));
         const float lim_ceil = 0.89125f;
         float req_lim = (b_pk > lim_ceil) ? (lim_ceil / b_pk) : 1.0f;
@@ -812,8 +850,8 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         b_l *= h->lim_gain;
         b_r *= h->lim_gain;
 
-        float mon_l = ducked_ml + (vc->monitor_exclude_voice ? 0.0f : v_l);
-        float mon_r = ducked_mr + (vc->monitor_exclude_voice ? 0.0f : v_r);
+        float mon_l = ducked_ml + mon_v_l;
+        float mon_r = ducked_mr + mon_v_r;
 
         if (out_b[0]) out_b[0][s] = (float)m_l;
         if (out_b[1]) out_b[1][s] = (float)m_r;
@@ -821,11 +859,23 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         if (out_b[3]) out_b[3][s] = b_r;
         if (out_b[4]) out_b[4][s] = mon_l;
         if (out_b[5]) out_b[5][s] = mon_r;
+
+        for (int m = 0; m < SB_NUM_MICS; m++) {
+            int out_idx = 6 + (m * 2);
+            if (!out_b[out_idx] && !out_b[out_idx + 1]) continue;
+            float mm_l = vc->mic_is_minus[m] ? (ducked_ml + all_v_l - (float)u_l[m]) : 0.0f;
+            float mm_r = vc->mic_is_minus[m] ? (ducked_mr + all_v_r - (float)u_r[m]) : 0.0f;
+            if (out_b[out_idx])     out_b[out_idx][s]     = mm_l;
+            if (out_b[out_idx + 1]) out_b[out_idx + 1][s] = mm_r;
+        }
     }
 
     shm->peak_music_l = pk_ml;
     shm->peak_music_r = pk_mr;
     shm->peak_voice   = pk_v;
+    for (int m = 0; m < SB_NUM_MICS; m++) {
+        shm->peak_mics[m] = pk_m[m];
+    }
     return 0;
 }
 
@@ -865,8 +915,10 @@ void sb_jack_hub_set_eq_bank(void *ptr, int bank_id, int bypass, int mode,
     shm->eq_active_idx[bank_id] = next_idx;
 }
 
-void sb_jack_hub_set_voice_ctrl(void *ptr, int mic1_act, int mic2_act,
-                                float m1_gain, float m2_gain,
+void sb_jack_hub_set_voice_ctrl(void *ptr,
+                                const int *mic_act, const int *mic_off,
+                                const int *mic_minus, const float *mic_gains,
+                                int global_off_air,
                                 int duck_en, float duck_th, float duck_rng,
                                 float duck_att, float duck_rel,
                                 int mon_en, int mon_excl_voice) {
@@ -875,10 +927,13 @@ void sb_jack_hub_set_voice_ctrl(void *ptr, int mic1_act, int mic2_act,
     if (!shm) return;
     int next_idx = (shm->voice_active_idx & 1) ^ 1;
     sb_voice_ctrl_t *dst = &shm->voice_bufs[next_idx];
-    dst->mic1_active = mic1_act;
-    dst->mic2_active = mic2_act;
-    dst->mic1_gain_lin = m1_gain;
-    dst->mic2_gain_lin = m2_gain;
+    for (int m = 0; m < SB_NUM_MICS; m++) {
+        dst->mic_active[m]   = mic_act ? mic_act[m] : 0;
+        dst->mic_off_air[m]  = mic_off ? mic_off[m] : 0;
+        dst->mic_is_minus[m] = mic_minus ? mic_minus[m] : 0;
+        dst->mic_gain_lin[m] = mic_gains ? mic_gains[m] : 1.0f;
+    }
+    dst->global_off_air = global_off_air;
     dst->duck_enable = duck_en;
     dst->duck_thresh_lin = duck_th;
     dst->duck_range_lin = duck_rng;
@@ -942,15 +997,26 @@ void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
     h->duck_gain = 1.0f;
     h->lim_gain  = 1.0f;
 
-    const char *in_names[8]  = {"music_in_1", "music_in_2", "mic1_in_1", "mic1_in_2", "mic2_in_1", "mic2_in_2", "jingle_in_1", "jingle_in_2"};
-    const char *out_names[6] = {"music_out_1", "music_out_2", "broadcast_out_1", "broadcast_out_2", "monitor_out_1", "monitor_out_2"};
-    for (int i = 0; i < 8; i++) {
+    const char *in_names[12]  = {
+        "music_in_1", "music_in_2", "mic1_in_1", "mic1_in_2",
+        "mic2_in_1", "mic2_in_2", "jingle_in_1", "jingle_in_2",
+        "mic3_in_1", "mic3_in_2", "mic4_in_1", "mic4_in_2"
+    };
+    const char *out_names[14] = {
+        "music_out_1", "music_out_2", "broadcast_out_1", "broadcast_out_2",
+        "monitor_out_1", "monitor_out_2",
+        "mixminus_1_out_1", "mixminus_1_out_2",
+        "mixminus_2_out_1", "mixminus_2_out_2",
+        "mixminus_3_out_1", "mixminus_3_out_2",
+        "mixminus_4_out_1", "mixminus_4_out_2"
+    };
+    for (int i = 0; i < 12; i++) {
         h->in_ports[i] = h->p_reg(h->client, in_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_INPUT, 0);
         if (!h->in_ports[i]) {
             h->p_close(h->client); dlclose(dl); free(h); return NULL;
         }
     }
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 14; i++) {
         h->out_ports[i] = h->p_reg(h->client, out_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_OUTPUT, 0);
         if (!h->out_ports[i]) {
             h->p_close(h->client); dlclose(dl); free(h); return NULL;
@@ -987,6 +1053,12 @@ void sb_jack_hub_destroy(void *ptr) {
 
 _HELPER_LIB: Optional[ctypes.CDLL] = None
 _HELPER_LOCK = threading.Lock()
+_C_BUILD_ERROR: str = ""
+
+
+def get_c_helper_error() -> str:
+    """Restituisce l'eventuale messaggio di errore della compilazione/caricamento della libreria C."""
+    return _C_BUILD_ERROR
 
 
 def _find_libjack_path() -> Optional[str]:
@@ -1014,7 +1086,7 @@ def _find_libjack_path() -> Optional[str]:
 
 
 def _get_c_helper() -> Optional[ctypes.CDLL]:
-    global _HELPER_LIB
+    global _HELPER_LIB, _C_BUILD_ERROR
     if _HELPER_LIB is not None:
         return _HELPER_LIB
     with _HELPER_LOCK:
@@ -1022,6 +1094,7 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
             return _HELPER_LIB
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
+            _C_BUILD_ERROR = "Compilatore C (cc/gcc/clang) non trovato: motore DSP/Hub C disabilitato."
             return None
         cfg_dir = os.path.expanduser("~/.config/sonobeam")
         os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
@@ -1030,22 +1103,22 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
         if not os.path.exists(so_path):
             c_path = os.path.join(cfg_dir, f"libsonobeam_jack_{digest}.c")
             tmp_so = f"{so_path}.tmp.{os.getpid()}"
+            last_cc_err = ""
             try:
                 with open(c_path, "w", encoding="utf-8") as fp:
                     fp.write(_C_HELPER_SRC)
-                cmd = [cc, "-O2", "-shared", "-fPIC", "-pthread", c_path, "-o", tmp_so, "-lm", "-lrt", "-ldl"]
-                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
-                if res.returncode != 0:
-                    cmd_no_dl = [cc, "-O2", "-shared", "-fPIC", "-pthread", c_path, "-o", tmp_so, "-lm", "-lrt"]
-                    res = subprocess.run(cmd_no_dl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
-                if res.returncode != 0:
-                    cmd_bare = [cc, "-O2", "-shared", "-fPIC", "-pthread", c_path, "-o", tmp_so, "-lm"]
-                    res = subprocess.run(cmd_bare, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False)
-
-                if res.returncode == 0 and os.path.exists(tmp_so):
-                    os.replace(tmp_so, so_path)
-            except (OSError, subprocess.SubprocessError):
-                pass
+                for extra_libs in (["-lm", "-lrt", "-ldl"], ["-lm", "-lrt"], ["-lm"]):
+                    cmd = [cc, "-O2", "-shared", "-fPIC", "-pthread", c_path, "-o", tmp_so] + extra_libs
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, check=False)
+                    if res.returncode == 0 and os.path.exists(tmp_so):
+                        os.replace(tmp_so, so_path)
+                        last_cc_err = ""
+                        break
+                    err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+                    if err_lines:
+                        last_cc_err = err_lines[-1][:140]
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_cc_err = str(exc)[:140]
             finally:
                 for p_rem in (c_path, tmp_so):
                     if os.path.lexists(p_rem):
@@ -1053,8 +1126,10 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                             os.remove(p_rem)
                         except OSError:
                             pass
-        if not os.path.exists(so_path):
-            return None
+            if not os.path.exists(so_path):
+                _C_BUILD_ERROR = f"Compilazione libreria C fallita ({os.path.basename(cc)}): {last_cc_err or 'errore sconosciuto'}"
+                return None
+
         try:
             lib = ctypes.CDLL(so_path)
             lib.sb_jack_create.argtypes = [
@@ -1092,8 +1167,10 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
             ]
             lib.sb_jack_hub_set_eq_bank.restype = None
             lib.sb_jack_hub_set_voice_ctrl.argtypes = [
-                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-                ctypes.c_float, ctypes.c_float,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float),
+                ctypes.c_int,
                 ctypes.c_int, ctypes.c_float, ctypes.c_float,
                 ctypes.c_float, ctypes.c_float,
                 ctypes.c_int, ctypes.c_int,
@@ -1182,20 +1259,32 @@ def query_native_jack_graph(force: bool = False):
     raw = buf.value.decode("utf-8", errors="ignore")
     out_ports: List[str] = []
     in_ports: List[str] = []
+    phys_out_ports: List[str] = []
     links = set()
     for line in raw.splitlines():
         parts = line.split("\t")
-        if len(parts) == 3 and parts[0] == "P":
+        if len(parts) >= 3 and parts[0] == "P":
+            is_phys = (len(parts) >= 4 and parts[3] == "1")
             if parts[1] == "O":
                 out_ports.append(parts[2])
+                if is_phys:
+                    phys_out_ports.append(parts[2])
             elif parts[1] == "I":
                 in_ports.append(parts[2])
         elif len(parts) == 3 and parts[0] == "L":
             links.add((parts[1], parts[2]))
             links.add((parts[2], parts[1]))
-    _CACHED_GRAPH_DATA = (raw, out_ports, in_ports, links, int(sr_out.value))
+    _CACHED_GRAPH_DATA = (raw, out_ports, in_ports, links, int(sr_out.value), phys_out_ports)
     _CACHED_GRAPH_EPOCH = int(helper.sb_jack_get_graph_epoch())
     return _CACHED_GRAPH_DATA
+
+
+def get_physical_jack_capture_ports() -> List[str]:
+    """Restituisce tutte le porte hardware fisiche di ingresso microfono (JACK_PORT_IS_PHYSICAL) su qualsiasi OS."""
+    snap = query_native_jack_graph()
+    if snap is not None and len(snap) >= 6:
+        return list(snap[5])
+    return []
 
 def _open_c_ctx(client_name: str, in_names: List[str], out_names: List[str]) -> Tuple[ctypes.CDLL, int, int]:
     lib_path = _find_libjack_path()
@@ -1347,10 +1436,11 @@ def update_hub_eq_bank(
 
 
 def update_hub_voice_ctrl(
-    mic1_active: bool,
-    mic2_active: bool,
-    mic1_gain_lin: float,
-    mic2_gain_lin: float,
+    mic_actives: List[bool],
+    mic_off_airs: List[bool],
+    mic_is_minus: List[bool],
+    mic_gains_lin: List[float],
+    global_off_air: bool,
     duck_enable: bool,
     duck_thresh_lin: float,
     duck_range_lin: float,
@@ -1359,16 +1449,21 @@ def update_hub_voice_ctrl(
     monitor_enable: bool,
     monitor_exclude_voice: bool,
 ) -> bool:
-    """Aggiorna a latenza zero gain, mute, auto-ducking e monitor nella SHM dell'Hub C."""
+    """Aggiorna a latenza zero i 4 canali voce, fuori onda, mix-minus e ducking nell'Hub C."""
     helper = _get_c_helper()
     if helper is None:
         return False
+    act_arr = (ctypes.c_int * 4)(*[1 if (i < len(mic_actives) and mic_actives[i]) else 0 for i in range(4)])
+    off_arr = (ctypes.c_int * 4)(*[1 if (i < len(mic_off_airs) and mic_off_airs[i]) else 0 for i in range(4)])
+    min_arr = (ctypes.c_int * 4)(*[1 if (i < len(mic_is_minus) and mic_is_minus[i]) else 0 for i in range(4)])
+    gn_arr = (ctypes.c_float * 4)(*[float(mic_gains_lin[i]) if i < len(mic_gains_lin) else 1.0 for i in range(4)])
     helper.sb_jack_hub_set_voice_ctrl(
         None,
-        1 if mic1_active else 0,
-        1 if mic2_active else 0,
-        float(mic1_gain_lin),
-        float(mic2_gain_lin),
+        act_arr,
+        off_arr,
+        min_arr,
+        gn_arr,
+        1 if global_off_air else 0,
         1 if duck_enable else 0,
         float(duck_thresh_lin),
         float(duck_range_lin),
@@ -1378,7 +1473,6 @@ def update_hub_voice_ctrl(
         1 if monitor_exclude_voice else 0,
     )
     return True
-
 
 def get_hub_peaks_db() -> Tuple[float, float, float]:
     """Legge i picchi istantanei (music_L_dB, music_R_dB, voice_dB) calcolati in C dall'Hub."""

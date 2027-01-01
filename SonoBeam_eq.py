@@ -55,6 +55,10 @@ def normalize_eq_role(role: str) -> str:
         return "mic1"
     if r in ("mic2", "voice2"):
         return "mic2"
+    if r in ("mic3", "voice3"):
+        return "mic3"
+    if r in ("mic4", "voice4"):
+        return "mic4"
     if r in ("jingle", "jingles", "pad"):
         return "jingle"
     return "music"
@@ -67,10 +71,8 @@ def get_eq_config_path(role: str) -> str:
 
 def default_bus_name_for_role(role: str) -> str:
     clean_role = normalize_eq_role(role)
-    if clean_role == "mic1":
-        return "SonoBeam_EQ_Mic1"
-    if clean_role == "mic2":
-        return "SonoBeam_EQ_Mic2"
+    if clean_role in ("mic1", "mic2", "mic3", "mic4"):
+        return f"SonoBeam_EQ_Mic{clean_role[-1]}"
     if clean_role == "jingle":
         return "SonoBeam_EQ_Jingle"
     return "SonoBeam_EQ_Music"
@@ -125,7 +127,7 @@ class EQMixerConfig:
 
 def push_eq_bank_to_hub(cfg: EQMixerConfig) -> bool:
     """Calcola i 32 biquad RBJ e li aggiorna in tempo reale nell'Hub C senza riavviare processi."""
-    role_map = {"music": 0, "mic1": 1, "mic2": 2, "jingle": 3}
+    role_map = {"music": 0, "mic1": 1, "mic2": 2, "jingle": 3, "mic3": 4, "mic4": 5}
     bank_id = role_map.get(normalize_eq_role(cfg.role), 0)
     bank = cfg.bank
     sr = float(get_jack_sample_rate() or cfg.sample_rate or 48000)
@@ -392,12 +394,13 @@ def _build_band_chain_str(bands: List[EQBandConfig], sample_rate: int) -> str:
     return ",".join(items) if items else "anull"
 
 def _probe_usb_mic_for_role(role: str, sample_rate: int) -> Optional[Tuple[str, int]]:
-    """Individua l'eventuale device USB/secondario configurato per mic1/mic2 tramite HAL."""
+    """Individua l'eventuale device USB/secondario configurato per mic1..mic4 tramite HAL."""
     clean = normalize_eq_role(role)
-    if clean not in ("mic1", "mic2"):
+    if clean not in ("mic1", "mic2", "mic3", "mic4"):
         return None
 
-    dev = HAL.default_mic1 if clean == "mic1" else HAL.default_mic2
+    m_num = int(clean[-1])
+    dev = getattr(HAL, f"default_mic{m_num}", HAL.default_mic1)
     ch = 1
 
     if os.path.exists(VOICE_CONFIG_PATH):
@@ -405,12 +408,8 @@ def _probe_usb_mic_for_role(role: str, sample_rate: int) -> Optional[Tuple[str, 
             with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as fp:
                 vraw = json.load(fp)
             if isinstance(vraw, dict):
-                if clean == "mic1":
-                    dev = str(vraw.get("mic1_device", dev)).strip() or dev
-                    ch = max(1, min(2, int(vraw.get("mic1_channels", 1))))
-                else:
-                    dev = str(vraw.get("mic2_device", dev)).strip() or dev
-                    ch = max(1, min(2, int(vraw.get("mic2_channels", 1))))
+                dev = str(vraw.get(f"mic{m_num}_device", dev)).strip() or dev
+                ch = max(1, min(2, int(vraw.get(f"mic{m_num}_channels", 1))))
         except (OSError, ValueError, TypeError):
             pass
 
@@ -738,16 +737,17 @@ def sync_eq_role_routing(cfg: EQMixerConfig, active: bool, uses_usb: bool = Fals
         downstream_mon = [] if vmix_in else (mon_in if allow_hw_mon else [])
 
     else:
+        m_num = int(role[-1]) if role in ("mic1", "mic2", "mic3", "mic4") else 1
         if uses_usb:
             src_ports = []
         else:
             sys_caps = sorted([p for p in out_ports if p.startswith("system:capture")], key=jack_port_sort_key)
-            if role == "mic1":
-                src_ports = [sys_caps[0]] if len(sys_caps) >= 1 else []
+            if len(sys_caps) >= m_num:
+                src_ports = [sys_caps[m_num - 1]]
             else:
-                src_ports = [sys_caps[1]] if len(sys_caps) >= 2 else ([sys_caps[0]] if len(sys_caps) == 1 else [])
+                src_ports = [sys_caps[0]] if sys_caps else []
         if is_voice_lock_alive():
-            mic_tag = "Mic1" if role == "mic1" else "Mic2"
+            mic_tag = f"Mic{m_num}"
             vmix_mic_in = sorted([p for p in in_ports if p.startswith(f"{voice_bus}_{mic_tag}_In:")], key=jack_port_sort_key)
             downstream_in = vmix_mic_in
         else:
@@ -911,7 +911,14 @@ class SonoBeamEQApp:
     def __init__(self, root: tk.Tk, role: str = "music", auto_start: bool = True):
         self.root = root
         self.role = normalize_eq_role(role)
-        role_names = {"music": "MUSICA", "mic1": "MIC 1", "mic2": "MIC 2", "jingle": "JINGLE"}
+        role_names = {
+            "music": "MUSICA",
+            "mic1": "MIC 1",
+            "mic2": "MIC 2",
+            "mic3": "MIC 3",
+            "mic4": "MIC 4",
+            "jingle": "JINGLE",
+        }
         self.role_label = role_names[self.role]
         self.cfg = load_eq_config(self.role)
         self.peer_procs: Dict[str, subprocess.Popen] = {}
@@ -950,7 +957,7 @@ class SonoBeamEQApp:
         self.var_out_gain = tk.StringVar(value=f"{self.cfg.bank.output_gain_db:.1f}")
         self.var_limiter = tk.BooleanVar(value=self.cfg.bank.limiter_enable)
         self.var_preset_sel = tk.StringVar(
-            value="Voice Presence & De-Ess" if self.role in ("mic1", "mic2") else "Flat (0 dB)"
+            value="Voice Presence & De-Ess" if self.role in ("mic1", "mic2", "mic3", "mic4") else "Flat (0 dB)"
         )
 
         # Variabili Inspector Banda Selezionata
@@ -995,7 +1002,14 @@ class SonoBeamEQApp:
         hdr = ttk.Frame(self.root)
         hdr.pack(fill="x", padx=10, pady=(6, 2))
 
-        role_colors = {"music": "#0055aa", "mic1": "#8a2be2", "mic2": "#b03060", "jingle": "#007a78"}
+        role_colors = {
+            "music": "#0055aa",
+            "mic1": "#8a2be2",
+            "mic2": "#b03060",
+            "mic3": "#0d9488",
+            "mic4": "#c2410c",
+            "jingle": "#007a78",
+        }
         tk.Label(
             hdr,
             text=f"SonoBeam EQ — Sessione {self.role_label} ({self.cfg.bus_name})",
@@ -1008,6 +1022,8 @@ class SonoBeamEQApp:
             ("jingle", "+ Jingle"),
             ("mic1", "+ Mic 1"),
             ("mic2", "+ Mic 2"),
+            ("mic3", "+ Mic 3"),
+            ("mic4", "+ Mic 4"),
         ]
         for idx_b, (r_key, r_txt) in enumerate(btn_specs):
             if r_key == self.role:
@@ -1020,7 +1036,7 @@ class SonoBeamEQApp:
 
         ttk.Button(
             hdr,
-            text="Apri Tutti (Musica + Jingle + Mic 1 + Mic 2)",
+            text="Apri Tutti (Musica + Jingle + Mic 1..4)",
             command=self._launch_all_sessions,
         ).pack(side="left", padx=(6, 8))
 
@@ -1403,7 +1419,7 @@ class SonoBeamEQApp:
     def _launch_all_sessions(self):
         if not self.bus_active:
             self.toggle_bus(silent=True)
-        for r_key in ("music", "jingle", "mic1", "mic2"):
+        for r_key in ("music", "jingle", "mic1", "mic2", "mic3", "mic4"):
             if r_key != self.role:
                 self._launch_separate_session(r_key, warn_if_open=False)
 
@@ -1582,7 +1598,7 @@ class SonoBeamEQApp:
         last_voice_state: Optional[bool] = None
         mic_flag_path: Optional[str] = None
 
-        if self.role in ("mic1", "mic2"):
+        if self.role in ("mic1", "mic2", "mic3", "mic4"):
             os.makedirs(BASE_CONFIG_DIR, exist_ok=True)
             mic_flag_path = os.path.join(BASE_CONFIG_DIR, f".eq-{self.role}-active")
             try:
@@ -1590,6 +1606,7 @@ class SonoBeamEQApp:
                     fp.write(str(os.getpid()))
             except OSError:
                 pass
+
         eq_event_bus = SonoBeamEventBus(f"eq_{self.role}")
         broadcast_sonobeam_event(f"EQ_{self.role.upper()}_ON")
         try:
@@ -1640,7 +1657,7 @@ class SonoBeamEQApp:
                         self.status_msg = f"ERRORE EQ: {last_ffmpeg_err} | {msg}" if last_ffmpeg_err else msg
 
                     if proc is None:
-                        if self.role in ("mic1", "mic2"):
+                        if self.role in ("mic1", "mic2", "mic3", "mic4"):
 
                             hotplug_wake = threading.Event()
                             threading.Thread(
@@ -1776,6 +1793,10 @@ def main():
             role = "mic1"
         elif arg == "--mic2":
             role = "mic2"
+        elif arg == "--mic3":
+            role = "mic3"
+        elif arg == "--mic4":
+            role = "mic4"
         elif arg == "--music":
             role = "music"
         elif arg in ("--jingle", "--jingles"):

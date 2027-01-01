@@ -327,7 +327,8 @@ def resolve_raw_player_ports(
     if clock_monitors:
         return clock_monitors, clock_monitors
 
-    internal_excl = excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_Jingle_")
+    internal_excl = excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_Jingle_", "SonoBeam_VoIP_", "SonoBeam_MicFeed_")
+
     candidates = [
         p for p in out_ports
         if not p.startswith(internal_excl)
@@ -452,7 +453,7 @@ def read_jack_graph() -> Optional[Tuple[str, List[str], List[str], Set[Tuple[str
     """
     c_snap = _query_c_jack_snapshot()
     if c_snap is not None:
-        raw_c, out_c, in_c, links_c, _ = c_snap
+        raw_c, out_c, in_c, links_c = c_snap[0], c_snap[1], c_snap[2], c_snap[3]
         return raw_c, out_c, in_c, links_c
 
     native_graph = HAL.read_native_jack_graph()

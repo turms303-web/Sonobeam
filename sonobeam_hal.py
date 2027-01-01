@@ -18,6 +18,8 @@ class BaseAudioHAL:
     default_device: str = "/dev/audio"
     default_mic1: str = "/dev/audio1"
     default_mic2: str = "/dev/audio2"
+    default_mic3: str = "/dev/audio3"
+    default_mic4: str = "/dev/audio4"
     default_loopback: str = "/dev/pad0"
     supports_kernel_config: bool = False
     supports_pad_loopback: bool = False
@@ -26,6 +28,24 @@ class BaseAudioHAL:
 
     def detect_capture_devices(self) -> List[Tuple[str, str]]:
         return []
+
+    def voip_platform_presets(self) -> List[Tuple[str, str]]:
+        """Restituisce (nome_visualizzato, identificativo_tecnico) per i canali Mix-Minus VoIP."""
+        return [
+            ("Telegram Desktop", "telegram"),
+            ("WhatsApp / Browser (WebRTC)", "browser"),
+            ("Discord", "discord"),
+            ("Zoom / Meet / Jitsi", "voip_all"),
+            ("Porta JACK / Device Manuale", "manual"),
+        ]
+
+    def setup_voip_channel(self, ch_idx: int, preset_id: str, sample_rate: int = 48000) -> Tuple[str, str]:
+        """Prepara i nodi/device virtuali per il canale VoIP ch_idx (1..4). Ritorna (in_target, out_target)."""
+        return "", ""
+
+    def teardown_voip_channel(self, ch_idx: int) -> None:
+        """Rimuove eventuali nodi virtuali VoIP creati per ch_idx (1..4)."""
+        return None
 
     def prepare_capture_device(self, dev: str, rate: int, channels: int, blk_ms: int = 20) -> bool:
         return True
@@ -170,10 +190,15 @@ class NetBSDHAL(BaseAudioHAL):
     default_device = "/dev/audio"
     default_mic1 = "/dev/audio1"
     default_mic2 = "/dev/audio2"
+    default_mic3 = "/dev/audio3"
+    default_mic4 = "/dev/audio4"
     default_loopback = "/dev/pad0"
     supports_kernel_config = True
     supports_pad_loopback = True
     jack_drivers = ["sun", "dummy"]
+
+    def setup_voip_channel(self, ch_idx: int, preset_id: str, sample_rate: int = 48000) -> Tuple[str, str]:
+        return f"/dev/pad{ch_idx}", f"/dev/pad{ch_idx + 4}"
 
     def _supports_capture(self, dev_path: str) -> bool:
         audioctl_bin = shutil.which("audioctl")
@@ -301,8 +326,13 @@ class FreeBSDHAL(BaseAudioHAL):
     default_device = "/dev/dsp"
     default_mic1 = "/dev/dsp1"
     default_mic2 = "/dev/dsp2"
+    default_mic3 = "/dev/dsp3"
+    default_mic4 = "/dev/dsp4"
     default_loopback = "/dev/dsp0"
     jack_drivers = ["oss", "dummy"]
+
+    def setup_voip_channel(self, ch_idx: int, preset_id: str, sample_rate: int = 48000) -> Tuple[str, str]:
+        return f"/dev/dsp.voip{ch_idx}_in", f"/dev/dsp.voip{ch_idx}_out"
 
     def detect_capture_devices(self) -> List[Tuple[str, str]]:
         found: List[Tuple[str, str]] = []
@@ -358,8 +388,13 @@ class OpenBSDHAL(BaseAudioHAL):
     default_device = "snd/0"
     default_mic1 = "snd/1"
     default_mic2 = "snd/2"
+    default_mic3 = "snd/3"
+    default_mic4 = "snd/4"
     default_loopback = "snd/0.mon"
     jack_drivers = ["sndio", "dummy"]
+
+    def setup_voip_channel(self, ch_idx: int, preset_id: str, sample_rate: int = 48000) -> Tuple[str, str]:
+        return f"snd/{ch_idx}.mon", f"snd/{ch_idx}"
 
     def detect_capture_devices(self) -> List[Tuple[str, str]]:
         found: List[Tuple[str, str]] = []
@@ -423,10 +458,91 @@ class LinuxHAL(BaseAudioHAL):
     default_device = "default"
     default_mic1 = "hw:1,0"
     default_mic2 = "hw:2,0"
+    default_mic3 = "hw:3,0"
+    default_mic4 = "hw:4,0"
     default_loopback = "hw:Loopback,1,0"
     diag_button_label = "Verifica Grafo Live (pw-top)"
     jack_drivers = ["pipewire", "alsa", "dummy"]
 
+    def _find_module_by_prop(self, pactl_bin: str, token: str) -> List[str]:
+        found: List[str] = []
+        try:
+            res = subprocess.run([pactl_bin, "list", "short", "modules"], capture_output=True, text=True, timeout=1.5, check=False)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if token in line:
+                        parts = line.split("\t")
+                        if parts and parts[0].strip().isdigit():
+                            found.append(parts[0].strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return found
+
+    def _route_voip_app_stream(self, pactl_bin: str, preset_id: str, target_sink: str) -> None:
+        bin_map = {
+            "telegram": ("telegram",),
+            "discord": ("discord", "vesktop", "webcord"),
+            "browser": ("firefox", "chromium", "chrome", "brave", "vivaldi", "librewolf"),
+            "voip_all": ("telegram", "discord", "zoom", "teams", "skype", "firefox", "chromium", "chrome", "brave"),
+        }
+        keywords = bin_map.get(preset_id, ())
+        if not keywords:
+            return
+        try:
+            res = subprocess.run([pactl_bin, "list", "sink-inputs"], capture_output=True, text=True, timeout=2.0, check=False)
+            if res.returncode != 0:
+                return
+            cur_id = ""
+            cur_blob = ""
+            for raw in res.stdout.splitlines() + ["Sink Input #END"]:
+                st = raw.strip()
+                if st.startswith("Sink Input #"):
+                    if cur_id and any(k in cur_blob.lower() for k in keywords):
+                        subprocess.run([pactl_bin, "move-sink-input", cur_id, target_sink], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False)
+                    cur_id = st.split("#", 1)[1].strip()
+                    cur_blob = ""
+                else:
+                    cur_blob += " " + st
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def setup_voip_channel(self, ch_idx: int, preset_id: str, sample_rate: int = 48000) -> Tuple[str, str]:
+        pactl_bin = shutil.which("pactl")
+        in_sink = f"SonoBeam_VoIP_In_{ch_idx}"
+        out_mic = f"SonoBeam_VoIP_Mic_{ch_idx}"
+        if not pactl_bin:
+            return f"{in_sink}.monitor", out_mic
+        rate = max(8000, min(192000, int(sample_rate)))
+        if not self._find_module_by_prop(pactl_bin, f"sink_name={in_sink}"):
+            subprocess.run(
+                [
+                    pactl_bin, "load-module", "module-null-sink",
+                    f"sink_name={in_sink}", f"rate={rate}", "channels=2",
+                    f"sink_properties='device.description=\"SonoBeam_Ospite_Ch{ch_idx}\" node.always-process=true'",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+            )
+        if not self._find_module_by_prop(pactl_bin, f"sink_name={out_mic}"):
+            subprocess.run(
+                [
+                    pactl_bin, "load-module", "module-null-sink",
+                    "media.class=Audio/Source/Virtual",
+                    f"sink_name={out_mic}", f"rate={rate}", "channels=2",
+                    f"sink_properties='device.description=\"SonoBeam_MixMinus_Ch{ch_idx}\" node.always-process=true'",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+            )
+        if preset_id and preset_id != "manual":
+            self._route_voip_app_stream(pactl_bin, preset_id, in_sink)
+        return f"{in_sink}:monitor_", f"{out_mic}:input_"
+
+    def teardown_voip_channel(self, ch_idx: int) -> None:
+        pactl_bin = shutil.which("pactl")
+        if not pactl_bin:
+            return
+        for tok in (f"sink_name=SonoBeam_VoIP_In_{ch_idx}", f"sink_name=SonoBeam_VoIP_Mic_{ch_idx}"):
+            for mod_id in self._find_module_by_prop(pactl_bin, tok):
+                subprocess.run([pactl_bin, "unload-module", mod_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
 
     def _pw_jack_bin(self) -> str:
         return shutil.which("pw-jack") or ""
@@ -837,8 +953,15 @@ class LinuxHAL(BaseAudioHAL):
             return False
 
         if clean_dev.startswith(("hw:", "plughw:")):
-            return True
+            m_card = re.match(r"^(?:plug)?hw:([^,]+)", clean_dev)
+            if m_card:
+                card_id = m_card.group(1).strip()
+                if card_id.isdigit():
+                    return os.path.exists(f"/proc/asound/card{card_id}")
+                return os.path.exists(f"/proc/asound/{card_id}")
+            return False
         pactl_bin = shutil.which("pactl")
+
         if not pactl_bin:
             return True
         try:

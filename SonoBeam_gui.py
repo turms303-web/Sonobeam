@@ -1044,15 +1044,26 @@ class SonoBeamTkApp:
             command=lambda: [self._refresh_leds_and_ui(), self._set_tech_detail("jack-32bit")],
         ).pack(side="left", padx=(0, 12))
 
-        from sonobeam_jack import is_native_libjack_available
-        jack_ok = self.has_ffmpeg_jack or (HAL.uses_system_jack_daemon() and is_native_libjack_available())
-        tk.Label(
+        from sonobeam_jack import get_c_helper_error, is_native_libjack_available
+        c_nat_ok = is_native_libjack_available()
+        c_err = get_c_helper_error()
+        jack_ok = self.has_ffmpeg_jack or (HAL.uses_system_jack_daemon() and c_nat_ok)
+        if c_nat_ok:
+            badge_txt = "[Motore C Hub & libjack 32-bit OK]"
+        elif c_err:
+            badge_txt = "[ERRORE Compilazione C — Fallback ffmpeg]"
+        else:
+            badge_txt = "[libjack non rilevato]"
+        lbl_c_badge = tk.Label(
             r_jb1,
-            text="[libjack 32-bit OK]" if jack_ok else "[libjack non rilevato]",
+            text=badge_txt,
             font=("Arial", 8, "bold"),
-            fg="#007700" if jack_ok else "#cc0000",
-        ).pack(side="right")
-
+            fg="#007700" if c_nat_ok else "#cc0000",
+            cursor="hand2" if c_err else "",
+        )
+        lbl_c_badge.pack(side="right")
+        if c_err:
+            lbl_c_badge.bind("<Button-1>", lambda _e, msg=c_err: messagebox.showwarning("Errore Compilazione Motore C", msg))
 
         if not HAL.uses_system_jack_daemon():
             f_js = ttk.LabelFrame(tab_jack, text=f"Controllo Demone Server JACK (jackd su {HAL.os_name})")
@@ -1141,12 +1152,39 @@ class SonoBeamTkApp:
         r_jr2 = ttk.Frame(f_jr)
         r_jr2.pack(fill="x", padx=28, pady=(0, 6))
         ttk.Label(r_jr2, text="Prefisso Porte Ascolto Locale:", width=26).pack(side="left")
-        self.ent_jack_mon_target = ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=22)
-        self.ent_jack_mon_target.pack(side="left", padx=4)
-        ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left", padx=10)
-        ttk.Button(r_jr2, text="Apri Regia Voce / Mic", command=self._launch_voice_panel).pack(side="left", padx=6)
-        ttk.Button(r_jr2, text="Apri Equalizzatore / DSP", command=self._launch_eq_panel).pack(side="left", padx=6)
-        ttk.Button(r_jr2, text="Apri Jingle Pad (12)", command=self._launch_jingle_panel).pack(side="left", padx=6)
+        self.ent_jack_mon_target = ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=26)
+        self.ent_jack_mon_target.pack(side="left", padx=(4, 12))
+        ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left")
+
+        f_jmods = ttk.LabelFrame(tab_jack, text="Moduli Studio Esterni (Patchbay SonoBeam_Hub — 0.0 ms)")
+        f_jmods.pack(fill="x", padx=10, pady=(4, 6))
+
+        r_jr_tools = ttk.Frame(f_jmods)
+        r_jr_tools.pack(fill="x", padx=10, pady=8)
+
+        mod_btn_specs = [
+            ("APRI REGIA VOCE (4 MIC / MIX-MINUS)", self._launch_voice_panel),
+            ("APRI EQUALIZZATORE / DSP (32 BANDE)", self._launch_eq_panel),
+            ("APRI JINGLE PAD (12 CARTUCCE)", self._launch_jingle_panel),
+        ]
+        for idx_m, (m_txt, m_cmd) in enumerate(mod_btn_specs):
+            tk.Button(
+                r_jr_tools,
+                text=m_txt,
+                command=m_cmd,
+                bg="#14171c",
+                fg="#f59e0b",
+                activebackground="#d97706",
+                activeforeground="#ffffff",
+                highlightbackground="#d97706",
+                highlightthickness=1,
+                bd=1,
+                relief="raised",
+                font=("Arial", 9, "bold"),
+                padx=14,
+                pady=6,
+                cursor="hand2",
+            ).pack(side="left", fill="x", expand=True, padx=(0 if idx_m == 0 else 8, 0))
 
         # --- TAB 7: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
         tab_ctrl = ttk.Frame(self.notebook)
@@ -1182,12 +1220,17 @@ class SonoBeamTkApp:
 
         self.txt_exp = tk.Text(frame_exp, wrap="word", height=4, bg="#f4f4f4", font=("Arial", 9))
         self.txt_exp.pack(fill="both", expand=True, padx=6, pady=4)
-        self.txt_exp.insert(
-            "1.0",
+        from sonobeam_jack import get_c_helper_error
+        c_warn = get_c_helper_error()
+        welcome_txt = (
             f"Benvenuto in SonoBeam Fortezza — Audio Control Center ({HAL.os_name}).\n"
             "Gerarchia attiva: 1. Opus -> 2. Ogg Vorbis -> 3. AAC -> 4. MP3 -> 5. FLAC -> 6. WAV.\n"
-            "Seleziona un preset TX, un codec o un parametro DSP/Audio per visualizzare i dettagli tecnici.",
         )
+        if c_warn:
+            welcome_txt += f"[AVVISO MOTORE C] {c_warn} (installa gcc/clang per latenza 0.0 ms).\n"
+        else:
+            welcome_txt += "Seleziona un preset TX, un codec o un parametro DSP/Audio per visualizzare i dettagli tecnici."
+        self.txt_exp.insert("1.0", welcome_txt)
         self.txt_exp.config(state="disabled")
 
     def _expected_channels_for_codec(self, codec_name: str) -> str:
@@ -1794,10 +1837,11 @@ class SonoBeamTkApp:
             ensure_persistent_jack_hub("SonoBeam_Hub")
             if not is_voice_lock_alive():
                 update_hub_voice_ctrl(
-                    mic1_active=False,
-                    mic2_active=False,
-                    mic1_gain_lin=1.0,
-                    mic2_gain_lin=1.0,
+                    mic_actives=[False, False, False, False],
+                    mic_off_airs=[False, False, False, False],
+                    mic_is_minus=[False, False, False, False],
+                    mic_gains_lin=[1.0, 1.0, 1.0, 1.0],
+                    global_off_air=False,
                     duck_enable=False,
                     duck_thresh_lin=0.03981,
                     duck_range_lin=0.25119,
@@ -1806,6 +1850,7 @@ class SonoBeamTkApp:
                     monitor_enable=mon_on,
                     monitor_exclude_voice=True,
                 )
+
         except Exception:
             pass
         try:
@@ -2167,10 +2212,11 @@ class SonoBeamTkApp:
             if not is_voice_lock_alive():
                 from sonobeam_jack import update_hub_voice_ctrl
                 update_hub_voice_ctrl(
-                    mic1_active=False,
-                    mic2_active=False,
-                    mic1_gain_lin=1.0,
-                    mic2_gain_lin=1.0,
+                    mic_actives=[False, False, False, False],
+                    mic_off_airs=[False, False, False, False],
+                    mic_is_minus=[False, False, False, False],
+                    mic_gains_lin=[1.0, 1.0, 1.0, 1.0],
+                    global_off_air=False,
                     duck_enable=False,
                     duck_thresh_lin=0.03981,
                     duck_range_lin=0.25119,
@@ -2181,6 +2227,7 @@ class SonoBeamTkApp:
                 )
         except Exception:
             pass
+
         if is_jack_running():
             sync_jack_routing(self._build_broadcast_config(), force=True)
 
@@ -2618,7 +2665,7 @@ class SonoBeamTkApp:
                                 mon_tgt = self.live_jack_mon_target or cfg.jack_monitor_target
                             if auto_src:
                                 bus_b = get_active_voice_bus_name()
-                                excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                                excl = (f"{cfg.jack_client_name}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
                                 attach_players_to_hub_only(src_pat, excl, mon_tgt)
 
                 if sender.consume_encoder_restart():
@@ -2917,8 +2964,9 @@ class SonoBeamTkApp:
                             query_native_jack_graph()
                         if do_rt and auto_s:
                             bus_b = get_active_voice_bus_name()
-                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
                             attach_players_to_hub_only(pat, excl, mon_t)
+
                     finally:
                         self._idle_route_busy = False
 

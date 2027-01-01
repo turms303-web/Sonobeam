@@ -59,19 +59,48 @@ class VoiceMixerConfig:
     monitor_exclude_voice: bool = True
     monitor_target_prefix: str = "system:playback"
 
-    # Microfono 1 (Conduttore)
+    # Controllo Generale Fuori Onda (sgancia tutti i microfoni dalla diretta, restano in locale/mix-minus)
+    global_off_air: bool = False
+
+    # Canale 1 (Conduttore — Mic Puro o Mix-Minus VoIP)
     mic1_enable: bool = True
     mic1_mute: bool = False
+    mic1_off_air: bool = False
+    mic1_is_minus: bool = False
+    mic1_voip_app: str = "telegram"
     mic1_device: str = field(default_factory=lambda: HAL.default_mic1)
     mic1_channels: int = 1
     mic1_gain_db: float = 0.0
 
-    # Microfono 2 (Ospite)
+    # Canale 2 (Co-Conduttore / Ospite 1 — Mic Puro o Mix-Minus VoIP)
     mic2_enable: bool = False
     mic2_mute: bool = False
+    mic2_off_air: bool = False
+    mic2_is_minus: bool = False
+    mic2_voip_app: str = "browser"
     mic2_device: str = field(default_factory=lambda: HAL.default_mic2)
     mic2_channels: int = 1
     mic2_gain_db: float = 0.0
+
+    # Canale 3 (Ospite 2 — Mic Puro o Mix-Minus VoIP)
+    mic3_enable: bool = False
+    mic3_mute: bool = False
+    mic3_off_air: bool = False
+    mic3_is_minus: bool = True
+    mic3_voip_app: str = "telegram"
+    mic3_device: str = field(default_factory=lambda: HAL.default_mic3)
+    mic3_channels: int = 1
+    mic3_gain_db: float = 0.0
+
+    # Canale 4 (Ospite 3 — Mic Puro o Mix-Minus VoIP)
+    mic4_enable: bool = False
+    mic4_mute: bool = False
+    mic4_off_air: bool = False
+    mic4_is_minus: bool = True
+    mic4_voip_app: str = "browser"
+    mic4_device: str = field(default_factory=lambda: HAL.default_mic4)
+    mic4_channels: int = 1
+    mic4_gain_db: float = 0.0
 
     # Parametri Auto-Ducking (Sidechain)
     duck_enable: bool = True
@@ -82,13 +111,34 @@ class VoiceMixerConfig:
     eco_low_cpu: bool = True
 
 
+def _get_mic_slot_attrs(cfg: VoiceMixerConfig, idx: int) -> Tuple[bool, bool, bool, bool, str, str, int, float]:
+    """Restituisce (enable, mute, off_air, is_minus, voip_app, device, channels, gain_db) per slot 1..4."""
+    return (
+        bool(getattr(cfg, f"mic{idx}_enable", False)),
+        bool(getattr(cfg, f"mic{idx}_mute", False)),
+        bool(getattr(cfg, f"mic{idx}_off_air", False)),
+        bool(getattr(cfg, f"mic{idx}_is_minus", False)),
+        str(getattr(cfg, f"mic{idx}_voip_app", "telegram")),
+        str(getattr(cfg, f"mic{idx}_device", "")),
+        int(getattr(cfg, f"mic{idx}_channels", 1)),
+        float(getattr(cfg, f"mic{idx}_gain_db", 0.0)),
+    )
+
+
 def push_voice_ctrl_to_hub(cfg: VoiceMixerConfig, bus_active: bool) -> bool:
-    """Invia istantaneamente all'Hub C i parametri di Gain, Mute, Ducking e Monitor a latenza zero."""
+    """Invia istantaneamente all'Hub C i 4 canali voce, fuori onda, mix-minus, ducking e monitor."""
     sr = float(get_jack_sample_rate() or cfg.sample_rate or 48000)
-    m1_act = bool(bus_active and cfg.mic1_enable and not cfg.mic1_mute)
-    m2_act = bool(bus_active and cfg.mic2_enable and not cfg.mic2_mute)
-    m1_lin = 10.0 ** (max(-24.0, min(24.0, float(cfg.mic1_gain_db))) / 20.0)
-    m2_lin = 10.0 ** (max(-24.0, min(24.0, float(cfg.mic2_gain_db))) / 20.0)
+    actives: List[bool] = []
+    off_airs: List[bool] = []
+    minus_flags: List[bool] = []
+    gains_lin: List[float] = []
+
+    for m_idx in range(1, 5):
+        en, mt, off_a, is_min, _, _, _, g_db = _get_mic_slot_attrs(cfg, m_idx)
+        actives.append(bool(bus_active and en and not mt))
+        off_airs.append(bool(off_a))
+        minus_flags.append(bool(bus_active and en and not mt and is_min))
+        gains_lin.append(10.0 ** (max(-24.0, min(24.0, g_db)) / 20.0))
 
     th_db = max(-60.0, min(-5.0, float(cfg.duck_threshold_db)))
     th_lin = 10.0 ** (th_db / 20.0)
@@ -102,10 +152,11 @@ def push_voice_ctrl_to_hub(cfg: VoiceMixerConfig, bus_active: bool) -> bool:
 
     ensure_persistent_jack_hub("SonoBeam_Hub")
     return update_hub_voice_ctrl(
-        mic1_active=m1_act,
-        mic2_active=m2_act,
-        mic1_gain_lin=m1_lin,
-        mic2_gain_lin=m2_lin,
+        mic_actives=actives,
+        mic_off_airs=off_airs,
+        mic_is_minus=minus_flags,
+        mic_gains_lin=gains_lin,
+        global_off_air=bool(cfg.global_off_air),
         duck_enable=bool(bus_active and cfg.duck_enable),
         duck_thresh_lin=th_lin,
         duck_range_lin=rng_lin,
@@ -399,54 +450,127 @@ def _configure_mic_dev(dev_path: str, rate: int, channels: int) -> None:
 
 
 def sync_mics_to_hub(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, Optional[subprocess.Popen]]:
-    """Collega i microfoni alle porte SonoBeam_Hub:mic1_in / mic2_in a latenza zero."""
+    """Collega i 4 canali duali (Mic Puro o Mix-Minus VoIP) alle porte SonoBeam_Hub a latenza zero."""
     ensure_persistent_jack_hub("SonoBeam_Hub")
     graph = read_jack_graph()
     if graph is None:
         return 0, None
     _, out_ports, in_ports, links = graph
-    m1_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:mic1_in_")], key=jack_port_sort_key)
-    m2_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:mic2_in_")], key=jack_port_sort_key)
+
+    all_hub_mic_ins = sorted(
+        [p for p in in_ports if p.startswith(("SonoBeam_Hub:mic1_in_", "SonoBeam_Hub:mic2_in_", "SonoBeam_Hub:mic3_in_", "SonoBeam_Hub:mic4_in_"))],
+        key=jack_port_sort_key,
+    )
+    all_hub_mm_outs = sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Hub:mixminus_")],
+        key=jack_port_sort_key,
+    )
 
     if not active:
         for s in out_ports:
-            for d in m1_in + m2_in:
+            for d in all_hub_mic_ins:
                 if (s, d) in links:
                     HAL.disconnect_jack_ports(s, d)
+        for s in all_hub_mm_outs:
+            for d in in_ports:
+                if (s, d) in links:
+                    HAL.disconnect_jack_ports(s, d)
+        for ch_idx in range(1, 5):
+            HAL.teardown_voip_channel(ch_idx)
         return 0, None
 
-    connected_cnt = 0
-    sys_caps = sorted([p for p in out_ports if p.startswith("system:capture")], key=jack_port_sort_key)
-    mic_specs = [
-        (1, cfg.mic1_enable and not cfg.mic1_mute, (cfg.mic1_device or "").strip(), m1_in, sys_caps[:1]),
-        (2, cfg.mic2_enable and not cfg.mic2_mute, (cfg.mic2_device or "").strip(), m2_in, sys_caps[1:2] or sys_caps[:1]),
-    ]
-
-    usb_inputs: List[Tuple[int, str, int]] = []
     rate = int(get_jack_sample_rate() or cfg.sample_rate or 48000)
+    voip_targets: dict[int, Tuple[str, str]] = {}
+    for ch_idx in range(1, 5):
+        en, mt, _, is_min, v_app, _, _, _ = _get_mic_slot_attrs(cfg, ch_idx)
+        if en and not mt and is_min:
+            voip_targets[ch_idx] = HAL.setup_voip_channel(ch_idx, v_app, rate)
+        else:
+            HAL.teardown_voip_channel(ch_idx)
 
-    for m_id, m_on, m_dev, dst_ports, fallback_jack in mic_specs:
-        if not m_on or not dst_ports:
+    if voip_targets:
+        time.sleep(0.08)
+        g_refresh = read_jack_graph()
+        if g_refresh is not None:
+            _, out_ports, in_ports, links = g_refresh
+
+    from sonobeam_jack import get_physical_jack_capture_ports
+    connected_cnt = 0
+    phys_caps = sorted(
+        get_physical_jack_capture_ports() or [p for p in out_ports if HAL.is_hardware_input_port(p)],
+        key=jack_port_sort_key,
+    )
+    phys_client_prefixes = tuple(sorted({f"{p.split(':', 1)[0]}:" for p in phys_caps if ":" in p}))
+    usb_inputs: List[Tuple[int, str, int]] = []
+    mm_outputs: List[Tuple[int, str]] = []
+
+    for m_id in range(1, 5):
+        en, mt, _, is_min, _, m_dev_raw, m_ch_raw, _ = _get_mic_slot_attrs(cfg, m_id)
+        dst_ports = sorted([p for p in in_ports if p.startswith(f"SonoBeam_Hub:mic{m_id}_in_")], key=jack_port_sort_key)
+        mm_src_ports = sorted([p for p in out_ports if p.startswith(f"SonoBeam_Hub:mixminus_{m_id}_out_")], key=jack_port_sort_key)
+
+        if not en or mt or not dst_ports:
+            for s in out_ports:
+                for d in dst_ports:
+                    if (s, d) in links:
+                        HAL.disconnect_jack_ports(s, d)
             continue
-        exact_jack = [p for p in out_ports if m_dev and p.startswith(m_dev)]
-        if exact_jack:
-            for idx, dst in enumerate(dst_ports):
-                src = exact_jack[idx % len(exact_jack)]
-                if (src, dst) not in links:
-                    HAL.connect_jack_ports(src, dst)
-                connected_cnt += 1
-        elif m_dev and m_dev not in ("default", HAL.default_device) and HAL.is_device_available(m_dev):
-            ch = int(cfg.mic1_channels if m_id == 1 else cfg.mic2_channels)
-            _configure_mic_dev(m_dev, rate, max(1, min(2, ch)))
-            usb_inputs.append((m_id, m_dev, max(1, min(2, ch))))
-        elif fallback_jack:
-            for idx, dst in enumerate(dst_ports):
-                src = fallback_jack[idx % len(fallback_jack)]
-                if (src, dst) not in links:
-                    HAL.connect_jack_ports(src, dst)
-                connected_cnt += 1
 
-    if not usb_inputs:
+        if is_min:
+            v_in_prefix, v_out_prefix = voip_targets.get(m_id, ("", ""))
+            m_dev = (m_dev_raw or "").strip()
+            in_matches = [p for p in out_ports if v_in_prefix and p.startswith(v_in_prefix)]
+            if not in_matches and m_dev:
+                in_matches = [p for p in out_ports if p.startswith(m_dev)]
+            if in_matches:
+                for idx, dst in enumerate(dst_ports):
+                    src = in_matches[idx % len(in_matches)]
+                    if (src, dst) not in links:
+                        HAL.connect_jack_ports(src, dst)
+                    connected_cnt += 1
+            elif v_in_prefix and HAL.is_device_available(v_in_prefix):
+                _configure_mic_dev(v_in_prefix, rate, 2)
+                usb_inputs.append((m_id, v_in_prefix, 2))
+
+            out_matches = [p for p in in_ports if v_out_prefix and p.startswith(v_out_prefix)]
+            if out_matches and mm_src_ports:
+                for idx, dst in enumerate(out_matches):
+                    src = mm_src_ports[idx % len(mm_src_ports)]
+                    if (src, dst) not in links:
+                        HAL.connect_jack_ports(src, dst)
+                    connected_cnt += 1
+            elif v_out_prefix and mm_src_ports and not HAL.uses_system_jack_daemon():
+                mm_outputs.append((m_id, v_out_prefix))
+        else:
+            m_dev = (m_dev_raw or "").strip()
+            if len(phys_caps) >= 2 and m_id == 1:
+                default_phys = phys_caps[:2]
+            else:
+                default_phys = phys_caps[m_id - 1 : m_id] or phys_caps[:1]
+            exact_jack = [p for p in out_ports if m_dev and p.startswith(m_dev)]
+            is_already_jack_node = bool(m_dev) and any(
+                (f"{m_dev}:" if ":" not in m_dev else m_dev).startswith(pref) for pref in phys_client_prefixes
+            )
+
+            if exact_jack:
+                for idx, dst in enumerate(dst_ports):
+                    src = exact_jack[idx % len(exact_jack)]
+                    if (src, dst) not in links:
+                        HAL.connect_jack_ports(src, dst)
+                    connected_cnt += 1
+            elif m_dev and not is_already_jack_node and m_dev not in ("default", HAL.default_device) and HAL.is_device_available(m_dev):
+                safe_ch = max(1, min(2, int(m_ch_raw)))
+                _configure_mic_dev(m_dev, rate, safe_ch)
+                usb_inputs.append((m_id, m_dev, safe_ch))
+            elif default_phys:
+                for idx, dst in enumerate(dst_ports):
+                    src = default_phys[idx % len(default_phys)]
+                    if (src, dst) not in links:
+                        HAL.connect_jack_ports(src, dst)
+                    connected_cnt += 1
+
+
+    if not usb_inputs and not mm_outputs:
         return connected_cnt, None
 
     ffmpeg_bin = find_ffmpeg_bin()
@@ -457,43 +581,63 @@ def sync_mics_to_hub(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, Optional
     use_native = is_native_libjack_available()
 
     cmd: List[str] = [
-
         ffmpeg_bin, "-hide_banner", "-nostats", "-loglevel", "error",
         "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
     ]
     fc: List[str] = []
+    in_groups: List[Tuple[str, int]] = []
     out_groups: List[Tuple[str, int]] = []
+    next_in_idx = 0
 
-    for idx_in, (m_id, m_dev, m_ch) in enumerate(usb_inputs):
+    for m_id, m_dev, m_ch in usb_inputs:
         cmd += HAL.build_ffmpeg_input_args(m_dev, rate, m_ch, queue_size=256)
         fc.append(
-            f"[{idx_in}:a]aresample=async=1:first_pts=0,"
+            f"[{next_in_idx}:a]aresample=async=1:first_pts=0,"
             f"aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo[m{m_id}_out]"
         )
         out_groups.append((f"SonoBeam_MicFeed_{m_id}", 2))
+        next_in_idx += 1
+
+    for m_id, _ in mm_outputs:
+        if use_native:
+            cmd += ["-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"]
+            in_groups.append((f"SonoBeam_MMFeed_{m_id}", 2))
+        else:
+            cmd += ["-f", "jack", "-ac", "2", "-i", f"SonoBeam_MMFeed_{m_id}"]
+        next_in_idx += 1
 
     if use_native:
-        if len(usb_inputs) == 1:
-            m_id = usb_inputs[0][0]
-            cmd += ["-filter_complex", ";".join(fc), "-map", f"[m{m_id}_out]", "-f", "f32le", "-ar", str(rate), "-ac", "2", "-flush_packets", "1", "pipe:1"]
-        else:
-            fc.append("[m1_out][m2_out]amerge=inputs=2[all_mics]")
-            cmd += ["-filter_complex", ";".join(fc), "-map", "[all_mics]", "-f", "f32le", "-ar", str(rate), "-ac", "4", "-flush_packets", "1", "pipe:1"]
+        map_nodes = [f"[m{m_id}_out]" for m_id, _, _ in usb_inputs]
+        if fc:
+            cmd += ["-filter_complex", ";".join(fc)]
+        if len(map_nodes) == 1:
+            cmd += ["-map", map_nodes[0], "-f", "f32le", "-ar", str(rate), "-ac", "2", "-flush_packets", "1", "pipe:1"]
+        elif len(map_nodes) > 1:
+            fc.append(f"{''.join(map_nodes)}amerge=inputs={len(map_nodes)}[all_mics]")
+            cmd[-2:] = ["-filter_complex", ";".join(fc)]
+            cmd += ["-map", "[all_mics]", "-f", "f32le", "-ar", str(rate), "-ac", str(2 * len(map_nodes)), "-flush_packets", "1", "pipe:1"]
+        for idx_mm, (m_id, mm_dev) in enumerate(mm_outputs):
+            in_i = len(usb_inputs) + idx_mm
+            cmd += ["-map", f"{in_i}:a", "-f", "s16le", "-ar", str(rate), "-ac", "2", mm_dev]
     else:
-        cmd += ["-filter_complex", ";".join(fc)]
+        if fc:
+            cmd += ["-filter_complex", ";".join(fc)]
         for m_id, _, _ in usb_inputs:
             cmd += ["-map", f"[m{m_id}_out]", "-f", "jack", f"SonoBeam_MicFeed_{m_id}"]
+        for idx_mm, (m_id, mm_dev) in enumerate(mm_outputs):
+            in_i = len(usb_inputs) + idx_mm
+            cmd += ["-map", f"{in_i}:a", "-f", "s16le", "-ar", str(rate), "-ac", "2", mm_dev]
 
     try:
         proc = subprocess.Popen(
             cmd if use_native else HAL.wrap_jack_cmd(cmd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if use_native else subprocess.DEVNULL,
+            stdin=subprocess.PIPE if (use_native and in_groups) else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if (use_native and out_groups) else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
-        if use_native:
-            bridge = JackDuplexBridge("SonoBeam_MicFeed", [], out_groups, proc)
+        if use_native and (in_groups or out_groups):
+            bridge = JackDuplexBridge("SonoBeam_MicFeed", in_groups, out_groups, proc)
             setattr(proc, "_jack_bridge", bridge)
         time.sleep(0.15)
         g2 = read_jack_graph()
@@ -505,6 +649,15 @@ def sync_mics_to_hub(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, Optional
                 for i_p, dst in enumerate(h_ins):
                     if f_outs:
                         src = f_outs[i_p % len(f_outs)]
+                        if (src, dst) not in links2:
+                            HAL.connect_jack_ports(src, dst)
+                        connected_cnt += 1
+            for m_id, _ in mm_outputs:
+                h_outs = sorted([p for p in out2 if p.startswith(f"SonoBeam_Hub:mixminus_{m_id}_out_")], key=jack_port_sort_key)
+                f_ins = sorted([p for p in in2 if p.startswith(f"SonoBeam_MMFeed_{m_id}:")], key=jack_port_sort_key)
+                for i_p, dst in enumerate(f_ins):
+                    if h_outs:
+                        src = h_outs[i_p % len(h_outs)]
                         if (src, dst) not in links2:
                             HAL.connect_jack_ports(src, dst)
                         connected_cnt += 1
@@ -749,8 +902,8 @@ def _safe_float(val, default: float, lo: float, hi: float) -> float:
 class SonoBeamVoiceApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(f"SonoBeam Voice — Regia Microfoni & Auto-Ducking ({HAL.os_name})")
-        self.root.geometry("760x490")
+        self.root.title(f"SonoBeam Voice — Regia 4 Canali Duali (Mic Puro / Mix-Minus) & Auto-Ducking ({HAL.os_name})")
+        self.root.geometry("920x635")
         self.root.resizable(False, False)
 
         style = ttk.Style()
@@ -768,24 +921,32 @@ class SonoBeamVoiceApp:
         self.state_lock = threading.Lock()
         self.active_proc: Optional[subprocess.Popen] = None
         self.voice_peak_db: float = -60.0
-        self.status_msg = "Pronto (Bus Voce in Standby — percorso diretto Strawberry -> SonoBeam)"
+        self.status_msg = "Pronto (Bus Voce in Standby — percorso diretto Sorgente -> SonoBeam)"
         self.var_rate = tk.StringVar(value=str(self.cfg.sample_rate))
         self.var_bus_name = tk.StringVar(value=self.cfg.jack_bus_name)
         self.var_music_pat = tk.StringVar(value=self.cfg.music_source_pattern)
         self.var_cap_target = tk.StringVar(value=self.cfg.capture_target_prefix)
         self.var_local_mon = tk.BooleanVar(value=self.cfg.local_monitor)
         self.var_mon_no_voice = tk.BooleanVar(value=self.cfg.monitor_exclude_voice)
-        self.var_m1_en = tk.BooleanVar(value=self.cfg.mic1_enable)
-        self.var_m1_mute = tk.BooleanVar(value=self.cfg.mic1_mute)
-        self.var_m1_dev = tk.StringVar(value=self.cfg.mic1_device)
-        self.var_m1_ch = tk.StringVar(value=str(self.cfg.mic1_channels))
-        self.var_m1_gain = tk.StringVar(value=f"{self.cfg.mic1_gain_db:.1f}")
+        self.var_global_off_air = tk.BooleanVar(value=self.cfg.global_off_air)
 
-        self.var_m2_en = tk.BooleanVar(value=self.cfg.mic2_enable)
-        self.var_m2_mute = tk.BooleanVar(value=self.cfg.mic2_mute)
-        self.var_m2_dev = tk.StringVar(value=self.cfg.mic2_device)
-        self.var_m2_ch = tk.StringVar(value=str(self.cfg.mic2_channels))
-        self.var_m2_gain = tk.StringVar(value=f"{self.cfg.mic2_gain_db:.1f}")
+        self.slot_vars: dict[int, dict[str, tk.Variable]] = {}
+        self.slot_widgets: dict[int, dict[str, tk.Widget]] = {}
+        self._voip_label_to_id = {lbl: pid for lbl, pid in HAL.voip_platform_presets()}
+        self._voip_id_to_label = {pid: lbl for lbl, pid in HAL.voip_platform_presets()}
+
+        for idx in range(1, 5):
+            en, mt, off_a, is_min, v_app, dev, ch, g_db = _get_mic_slot_attrs(self.cfg, idx)
+            self.slot_vars[idx] = {
+                "en": tk.BooleanVar(value=en),
+                "mute": tk.BooleanVar(value=mt),
+                "off_air": tk.BooleanVar(value=off_a),
+                "is_minus": tk.BooleanVar(value=is_min),
+                "voip_label": tk.StringVar(value=self._voip_id_to_label.get(v_app, "Telegram Desktop")),
+                "dev": tk.StringVar(value=dev),
+                "ch": tk.StringVar(value=str(ch)),
+                "gain": tk.StringVar(value=f"{g_db:.1f}"),
+            }
 
         self.var_duck_en = tk.BooleanVar(value=self.cfg.duck_enable)
         self.var_duck_th = tk.StringVar(value=f"{self.cfg.duck_threshold_db:.1f}")
@@ -803,7 +964,7 @@ class SonoBeamVoiceApp:
 
         tk.Label(
             hdr,
-            text="SonoBeam Voice — Mixer 2 Microfoni & Auto-Ducking",
+            text="SonoBeam Voice — Regia 4 Canali (Mic Puro / Mix-Minus) & Auto-Ducking",
             font=("Arial", 11, "bold"),
         ).pack(side="left")
 
@@ -818,6 +979,18 @@ class SonoBeamVoiceApp:
             pady=3,
         )
         self.btn_master.pack(side="right")
+
+        self.btn_global_off_air = tk.Button(
+            hdr,
+            text="DIRETTA ATTIVA (TUTTI IN ONDA)",
+            command=self._toggle_global_off_air,
+            bg="#1e293b",
+            fg="#ffffff",
+            font=("Arial", 9, "bold"),
+            padx=12,
+            pady=3,
+        )
+        self.btn_global_off_air.pack(side="right", padx=(0, 8))
 
         f_rt = ttk.LabelFrame(self.root, text="Routing in Serie JACK & Clock Master")
         f_rt.pack(fill="x", padx=10, pady=4)
@@ -866,82 +1039,92 @@ class SonoBeamVoiceApp:
 
         ttk.Button(r_rt1, text="Rileva USB", command=self._scan_usb_mics).pack(side="right")
 
-        self.mics_row = ttk.Frame(self.root)
-        self.mics_row.pack(fill="x", padx=10, pady=4)
+        self.mics_grid = ttk.Frame(self.root)
+        self.mics_grid.pack(fill="x", padx=10, pady=4)
+        self.mics_grid.columnconfigure(0, weight=1, uniform="mcol")
+        self.mics_grid.columnconfigure(1, weight=1, uniform="mcol")
 
-        f_m1 = ttk.LabelFrame(self.mics_row, text="Microfono 1 — Conduttore (Anti-Drift Async)")
-        f_m1.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        slot_titles = {
+            1: "Canale 1 — Conduttore",
+            2: "Canale 2 — Co-Conduttore / Ospite 1",
+            3: "Canale 3 — Ospite 2 (VoIP / Mic)",
+            4: "Canale 4 — Ospite 3 (VoIP / Mic)",
+        }
+        for idx in range(1, 5):
+            r_idx = (idx - 1) // 2
+            c_idx = (idx - 1) % 2
+            sv = self.slot_vars[idx]
+            box = ttk.LabelFrame(self.mics_grid, text=slot_titles[idx])
+            box.grid(row=r_idx, column=c_idx, sticky="nsew", padx=4, pady=3)
 
-        r_m1_top = ttk.Frame(f_m1)
-        r_m1_top.pack(fill="x", padx=8, pady=4)
-        self.cv_m1 = tk.Canvas(r_m1_top, width=14, height=14, highlightthickness=0)
-        self.cv_m1.pack(side="left", padx=(0, 6))
-        self.led_m1 = self.cv_m1.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
-        ttk.Checkbutton(r_m1_top, text="Abilita Mic 1", variable=self.var_m1_en, command=self._on_live_param_change).pack(side="left")
-        self.btn_m1_mute = tk.Button(r_m1_top, text="ON AIR", width=9, font=("Arial", 8, "bold"), command=lambda: self._toggle_mute(1))
-        self.btn_m1_mute.pack(side="right")
+            r_top = ttk.Frame(box)
+            r_top.pack(fill="x", padx=6, pady=(4, 2))
+            cv_led = tk.Canvas(r_top, width=14, height=14, highlightthickness=0)
+            cv_led.pack(side="left", padx=(0, 4))
+            led_id = cv_led.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
+            ttk.Checkbutton(
+                r_top, text=f"Ch {idx}", variable=sv["en"], command=lambda i=idx: self._on_slot_structure_change(i)
+            ).pack(side="left")
 
-        r_m1_dev = ttk.Frame(f_m1)
-        r_m1_dev.pack(fill="x", padx=8, pady=3)
-        ttk.Label(r_m1_dev, text="Device USB:", width=11).pack(side="left")
-        ent_m1_dev = ttk.Entry(r_m1_dev, textvariable=self.var_m1_dev, width=14)
-        ent_m1_dev.pack(side="left", padx=(0, 8))
-        ent_m1_dev.bind("<Return>", lambda e: self._on_live_param_change())
-        ent_m1_dev.bind("<FocusOut>", lambda e: self._on_live_param_change())
-        ttk.Label(r_m1_dev, text="Ch:").pack(side="left")
-        cb_m1_ch = ttk.Combobox(r_m1_dev, textvariable=self.var_m1_ch, values=["1", "2"], state="readonly", width=3)
-        cb_m1_ch.pack(side="left", padx=4)
-        cb_m1_ch.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
-        r_m1_gain = ttk.Frame(f_m1)
-        r_m1_gain.pack(fill="x", padx=8, pady=(3, 6))
-        ttk.Label(r_m1_gain, text="Gain Trim (dB):", width=14).pack(side="left")
-        cb_m1_g = ttk.Combobox(
-            r_m1_gain,
-            textvariable=self.var_m1_gain,
-            values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
-            width=7,
-        )
-        cb_m1_g.pack(side="left", padx=4)
-        cb_m1_g.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
-        cb_m1_g.bind("<Return>", lambda e: self._on_live_param_change())
-        ttk.Button(r_m1_gain, text="Applica Ora", command=self._on_live_param_change).pack(side="right")
+            btn_mode = tk.Button(
+                r_top, text="MIC PURO", width=11, font=("Arial", 8, "bold"),
+                command=lambda i=idx: self._toggle_slot_minus(i),
+            )
+            btn_mode.pack(side="left", padx=(6, 4))
 
-        f_m2 = ttk.LabelFrame(self.mics_row, text="Microfono 2 — Ospite (Anti-Drift Async)")
-        f_m2.pack(side="right", fill="both", expand=True, padx=(5, 0))
+            btn_off = tk.Button(
+                r_top, text="IN ONDA", width=10, font=("Arial", 8, "bold"),
+                command=lambda i=idx: self._toggle_slot_off_air(i),
+            )
+            btn_off.pack(side="right", padx=(4, 0))
 
-        r_m2_top = ttk.Frame(f_m2)
-        r_m2_top.pack(fill="x", padx=8, pady=4)
-        self.cv_m2 = tk.Canvas(r_m2_top, width=14, height=14, highlightthickness=0)
-        self.cv_m2.pack(side="left", padx=(0, 6))
-        self.led_m2 = self.cv_m2.create_oval(2, 2, 12, 12, fill="#555555", outline="#333333")
-        ttk.Checkbutton(r_m2_top, text="Abilita Mic 2", variable=self.var_m2_en, command=self._on_live_param_change).pack(side="left")
-        self.btn_m2_mute = tk.Button(r_m2_top, text="ON AIR", width=9, font=("Arial", 8, "bold"), command=lambda: self._toggle_mute(2))
-        self.btn_m2_mute.pack(side="right")
+            btn_mute = tk.Button(
+                r_top, text="ON AIR", width=8, font=("Arial", 8, "bold"),
+                command=lambda i=idx: self._toggle_mute(i),
+            )
+            btn_mute.pack(side="right")
 
-        r_m2_dev = ttk.Frame(f_m2)
-        r_m2_dev.pack(fill="x", padx=8, pady=3)
-        ttk.Label(r_m2_dev, text="Device USB:", width=11).pack(side="left")
-        ent_m2_dev = ttk.Entry(r_m2_dev, textvariable=self.var_m2_dev, width=14)
-        ent_m2_dev.pack(side="left", padx=(0, 8))
-        ent_m2_dev.bind("<Return>", lambda e: self._on_live_param_change())
-        ent_m2_dev.bind("<FocusOut>", lambda e: self._on_live_param_change())
-        ttk.Label(r_m2_dev, text="Ch:").pack(side="left")
-        cb_m2_ch = ttk.Combobox(r_m2_dev, textvariable=self.var_m2_ch, values=["1", "2"], state="readonly", width=3)
-        cb_m2_ch.pack(side="left", padx=4)
-        cb_m2_ch.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
-        r_m2_gain = ttk.Frame(f_m2)
-        r_m2_gain.pack(fill="x", padx=8, pady=(3, 6))
-        ttk.Label(r_m2_gain, text="Gain Trim (dB):", width=14).pack(side="left")
-        cb_m2_g = ttk.Combobox(
-            r_m2_gain,
-            textvariable=self.var_m2_gain,
-            values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
-            width=7,
-        )
-        cb_m2_g.pack(side="left", padx=4)
-        cb_m2_g.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
-        cb_m2_g.bind("<Return>", lambda e: self._on_live_param_change())
-        ttk.Button(r_m2_gain, text="Applica Ora", command=self._on_live_param_change).pack(side="right")
+            r_src = ttk.Frame(box)
+            r_src.pack(fill="x", padx=6, pady=2)
+            lbl_src = ttk.Label(r_src, text="Device USB:", width=11)
+            lbl_src.pack(side="left")
+            ent_dev = ttk.Entry(r_src, textvariable=sv["dev"], width=16)
+            ent_dev.pack(side="left", padx=(0, 6))
+            ent_dev.bind("<Return>", lambda e, i=idx: self._on_slot_structure_change(i))
+            ent_dev.bind("<FocusOut>", lambda e, i=idx: self._on_slot_structure_change(i))
+
+            cb_voip = ttk.Combobox(
+                r_src,
+                textvariable=sv["voip_label"],
+                values=[lbl for lbl, _ in HAL.voip_platform_presets()],
+                state="readonly",
+                width=22,
+            )
+            cb_voip.bind("<<ComboboxSelected>>", lambda e, i=idx: self._on_slot_structure_change(i))
+
+            ttk.Label(r_src, text="Ch:").pack(side="left")
+            cb_ch = ttk.Combobox(r_src, textvariable=sv["ch"], values=["1", "2"], state="readonly", width=3)
+            cb_ch.pack(side="left", padx=3)
+            cb_ch.bind("<<ComboboxSelected>>", lambda e, i=idx: self._on_slot_structure_change(i))
+
+            r_gn = ttk.Frame(box)
+            r_gn.pack(fill="x", padx=6, pady=(2, 5))
+            ttk.Label(r_gn, text="Gain (dB):", width=11).pack(side="left")
+            cb_g = ttk.Combobox(
+                r_gn, textvariable=sv["gain"],
+                values=["-12.0", "-6.0", "-3.0", "0.0", "3.0", "6.0", "9.0", "12.0", "15.0", "18.0"],
+                width=6,
+            )
+            cb_g.pack(side="left", padx=(0, 6))
+            cb_g.bind("<<ComboboxSelected>>", lambda e: self._on_live_param_change())
+            cb_g.bind("<Return>", lambda e: self._on_live_param_change())
+            ttk.Button(r_gn, text=f"EQ Ch{idx}", width=7, command=lambda i=idx: self._open_slot_eq(i)).pack(side="right")
+
+            self.slot_widgets[idx] = {
+                "cv": cv_led, "led": led_id, "btn_mode": btn_mode,
+                "btn_off": btn_off, "btn_mute": btn_mute,
+                "lbl_src": lbl_src, "ent_dev": ent_dev, "cb_voip": cb_voip,
+            }
 
         f_dk = ttk.LabelFrame(self.root, text="Auto-Ducking Intelligente (Sidechain Compress sulla Base Musicale)")
         f_dk.pack(fill="x", padx=10, pady=4)
@@ -1035,16 +1218,22 @@ class SonoBeamVoiceApp:
             local_monitor=bool(self.var_local_mon.get()),
             monitor_exclude_voice=bool(self.var_mon_no_voice.get()),
             monitor_target_prefix=mon_prefix or "system:playback",
-            mic1_enable=bool(self.var_m1_en.get()),
-            mic1_mute=bool(self.var_m1_mute.get()),
-            mic1_device=self.var_m1_dev.get().strip() or HAL.default_mic1,
-            mic1_channels=_safe_int(self.var_m1_ch.get(), 1, 1, 2),
-            mic1_gain_db=_safe_float(self.var_m1_gain.get(), 0.0, -24.0, 24.0),
-            mic2_enable=bool(self.var_m2_en.get()),
-            mic2_mute=bool(self.var_m2_mute.get()),
-            mic2_device=self.var_m2_dev.get().strip() or HAL.default_mic2,
-            mic2_channels=_safe_int(self.var_m2_ch.get(), 1, 1, 2),
-            mic2_gain_db=_safe_float(self.var_m2_gain.get(), 0.0, -24.0, 24.0),
+            global_off_air=bool(self.var_global_off_air.get()),
+            **{
+                k: v
+                for idx in range(1, 5)
+                for k, v in {
+                    f"mic{idx}_enable": bool(self.slot_vars[idx]["en"].get()),
+                    f"mic{idx}_mute": bool(self.slot_vars[idx]["mute"].get()),
+                    f"mic{idx}_off_air": bool(self.slot_vars[idx]["off_air"].get()),
+                    f"mic{idx}_is_minus": bool(self.slot_vars[idx]["is_minus"].get()),
+                    f"mic{idx}_voip_app": self._voip_label_to_id.get(str(self.slot_vars[idx]["voip_label"].get()), "telegram"),
+                    f"mic{idx}_device": str(self.slot_vars[idx]["dev"].get()).strip() or getattr(HAL, f"default_mic{idx}"),
+                    f"mic{idx}_channels": _safe_int(self.slot_vars[idx]["ch"].get(), 1, 1, 2),
+                    f"mic{idx}_gain_db": _safe_float(self.slot_vars[idx]["gain"].get(), 0.0, -24.0, 24.0),
+                }.items()
+            },
+
             duck_enable=bool(self.var_duck_en.get()),
             duck_threshold_db=_safe_float(self.var_duck_th.get(), -28.0, -60.0, -5.0),
             duck_reduction_db=_safe_float(self.var_duck_red.get(), -12.0, -30.0, -1.0),
@@ -1077,20 +1266,45 @@ class SonoBeamVoiceApp:
             )
             return
 
-        self.var_m1_dev.set(devs[0][0])
-        if len(devs) >= 2:
-            self.var_m2_dev.set(devs[1][0])
+        pure_slots = [idx for idx in range(1, 5) if not bool(self.slot_vars[idx]["is_minus"].get())]
+        for slot_idx, (dev_path, _) in zip(pure_slots, devs):
+            self.slot_vars[slot_idx]["dev"].set(dev_path)
         summary = "\n".join(f"• {d} — {desc}" for d, desc in devs)
         self._on_live_param_change()
-        messagebox.showinfo("Microfoni USB Rilevati", f"Dispositivi individuati e assegnati:\n\n{summary}")
+        if self.bus_active:
+            with self.state_lock:
+                self.restart_requested = True
+        messagebox.showinfo("Microfoni USB Rilevati", f"Dispositivi individuati e assegnati ai canali Mic Puro:\n\n{summary}")
 
     def _toggle_mute(self, mic_num: int):
-
-        if mic_num == 1:
-            self.var_m1_mute.set(not self.var_m1_mute.get())
-        else:
-            self.var_m2_mute.set(not self.var_m2_mute.get())
+        sv = self.slot_vars[mic_num]
+        sv["mute"].set(not sv["mute"].get())
         self._on_live_param_change()
+
+    def _toggle_slot_off_air(self, mic_num: int):
+        sv = self.slot_vars[mic_num]
+        sv["off_air"].set(not sv["off_air"].get())
+        self._on_live_param_change()
+
+    def _toggle_global_off_air(self):
+        self.var_global_off_air.set(not self.var_global_off_air.get())
+        self._on_live_param_change()
+
+    def _toggle_slot_minus(self, mic_num: int):
+        sv = self.slot_vars[mic_num]
+        sv["is_minus"].set(not sv["is_minus"].get())
+        self._on_slot_structure_change(mic_num)
+
+    def _on_slot_structure_change(self, mic_num: int):
+        self._on_live_param_change()
+        if self.bus_active:
+            with self.state_lock:
+                self.restart_requested = True
+
+    def _open_slot_eq(self, mic_num: int):
+        eq_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SonoBeam_eq.py")
+        if os.path.exists(eq_script):
+            subprocess.Popen([sys.executable, eq_script, "--role", f"mic{mic_num}"])
 
     def _on_live_param_change(self):
         self._refresh_leds()
@@ -1131,21 +1345,49 @@ class SonoBeamVoiceApp:
             self.chk_voice_mon.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "chk_voice_no_voice"):
             self.chk_voice_no_voice.config(state="disabled" if no_soundcard else "normal")
-        m1_on = self.var_m1_en.get() and not self.var_m1_mute.get()
-        m2_on = self.var_m2_en.get() and not self.var_m2_mute.get()
-        self.cv_m1.itemconfig(self.led_m1, fill="#00FF00" if m1_on else ("#FF8800" if self.var_m1_en.get() else "#555555"))
-        self.cv_m2.itemconfig(self.led_m2, fill="#00FF00" if m2_on else ("#FF8800" if self.var_m2_en.get() else "#555555"))
+        g_off = bool(self.var_global_off_air.get())
+        if hasattr(self, "btn_global_off_air"):
+            if g_off:
+                self.btn_global_off_air.configure(text="FUORI ONDA (PARLA IN LOCALE)", bg="#d97706", fg="#ffffff")
+            else:
+                self.btn_global_off_air.configure(text="DIRETTA ATTIVA (TUTTI IN ONDA)", bg="#1e293b", fg="#ffffff")
+
+        for idx in range(1, 5):
+            sv = self.slot_vars[idx]
+            sw = self.slot_widgets[idx]
+            en = bool(sv["en"].get())
+            mt = bool(sv["mute"].get())
+            off_a = bool(sv["off_air"].get()) or g_off
+            is_min = bool(sv["is_minus"].get())
+
+            led_col = "#555555" if not en else ("#FF8800" if mt else ("#0284c7" if off_a else "#00FF00"))
+            sw["cv"].itemconfig(sw["led"], fill=led_col)
+
+            sw["btn_mode"].configure(
+                text="MIX-MINUS" if is_min else "MIC PURO",
+                bg="#0284c7" if is_min else "#334155",
+                fg="#ffffff",
+            )
+            sw["btn_off"].configure(
+                text="FUORI ONDA" if bool(sv["off_air"].get()) else "IN ONDA",
+                bg="#d97706" if bool(sv["off_air"].get()) else "#1e293b",
+                fg="#ffffff",
+            )
+            sw["btn_mute"].configure(
+                text="MUTED" if mt else "ON AIR",
+                bg="#cc0000" if mt else "#007700",
+                fg="#ffffff",
+            )
+            if is_min:
+                sw["lbl_src"].configure(text="App VoIP:")
+                sw["ent_dev"].pack_forget()
+                sw["cb_voip"].pack(side="left", padx=(0, 6))
+            else:
+                sw["lbl_src"].configure(text="Device USB:")
+                sw["cb_voip"].pack_forget()
+                sw["ent_dev"].pack(side="left", padx=(0, 6))
+
         self.cv_dk.itemconfig(self.led_dk, fill="#00FF00" if self.var_duck_en.get() else "#555555")
-
-        if self.var_m1_mute.get():
-            self.btn_m1_mute.configure(text="MUTED", bg="#cc0000", fg="#ffffff")
-        else:
-            self.btn_m1_mute.configure(text="ON AIR", bg="#007700", fg="#ffffff")
-
-        if self.var_m2_mute.get():
-            self.btn_m2_mute.configure(text="MUTED", bg="#cc0000", fg="#ffffff")
-        else:
-            self.btn_m2_mute.configure(text="ON AIR", bg="#007700", fg="#ffffff")
 
         if hasattr(self, "btn_voice_vu_toggle"):
             if self.var_eco_mode.get():
@@ -1216,22 +1458,13 @@ class SonoBeamVoiceApp:
             if not devs:
                 return
             changed = False
-            d1_cur = self.var_m1_dev.get().strip()
-            d2_cur = self.var_m2_dev.get().strip()
-            if (not d1_cur or not HAL.is_device_available(d1_cur)) and len(devs) >= 1:
-                new_d1 = devs[0][0]
-                if new_d1 != d1_cur:
+            pure_slots = [idx for idx in range(1, 5) if not bool(self.slot_vars[idx]["is_minus"].get())]
+            for slot_idx, (new_dev, _) in zip(pure_slots, devs):
+                cur_dev = str(self.slot_vars[slot_idx]["dev"].get()).strip()
+                if (not cur_dev or not HAL.is_device_available(cur_dev)) and new_dev != cur_dev:
                     changed = True
                     try:
-                        self.root.after(0, lambda d=new_d1: self.var_m1_dev.set(d))
-                    except RuntimeError:
-                        pass
-            if (not d2_cur or not HAL.is_device_available(d2_cur)) and len(devs) >= 2:
-                new_d2 = devs[1][0]
-                if new_d2 != d2_cur and new_d2 != devs[0][0]:
-                    changed = True
-                    try:
-                        self.root.after(0, lambda d=new_d2: self.var_m2_dev.set(d))
+                        self.root.after(0, lambda i=slot_idx, d=new_dev: self.slot_vars[i]["dev"].set(d))
                     except RuntimeError:
                         pass
             if changed:
@@ -1487,19 +1720,27 @@ class SonoBeamVoiceApp:
                     pass
 
         try:
+            from sonobeam_jack import get_c_helper_error
             cfg = self._collect_cfg()
-            push_voice_ctrl_to_hub(cfg, bus_active=True)
+            hub_ok = push_voice_ctrl_to_hub(cfg, bus_active=True)
             links_n, feed_proc = sync_mics_to_hub(cfg, active=True)
+            c_err = get_c_helper_error()
             with self.state_lock:
                 self.active_proc = feed_proc
-                self.status_msg = f"Regia Voce & Auto-Ducking attivi in C sull'Hub (0.0 ms | {links_n} porte Mic)"
+                if not hub_ok and c_err:
+                    self.status_msg = f"AVVISO MOTORE C: {c_err}"
+                else:
+                    self.status_msg = f"Regia Voce & Auto-Ducking attivi in C sull'Hub (0.0 ms | {links_n} porte Mic)"
 
+            last_feed_spawn = time.monotonic()
             while not stop_ev.is_set():
+                now_f = time.monotonic()
                 if feed_proc is not None and feed_proc.poll() is not None:
                     _stop_feeder(feed_proc)
                     feed_proc = None
-                    with self.state_lock:
-                        self.restart_requested = True
+                    if now_f - last_feed_spawn >= 1.5:
+                        with self.state_lock:
+                            self.restart_requested = True
 
                 with self.state_lock:
                     need_rewire = self.restart_requested
@@ -1508,6 +1749,7 @@ class SonoBeamVoiceApp:
                 if need_rewire:
                     _stop_feeder(feed_proc)
                     feed_proc = None
+                    last_feed_spawn = time.monotonic()
                     cfg = self._collect_cfg()
                     push_voice_ctrl_to_hub(cfg, bus_active=True)
                     links_n, feed_proc = sync_mics_to_hub(cfg, active=True)
