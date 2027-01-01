@@ -1876,31 +1876,36 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
 
 def poll_strawberry_dbus(last_track: str, selected_player: str = "Strawberry") -> Optional[str]:
     _, target_bus = PLAYER_PROFILES.get(selected_player, ("", ""))
-    if target_bus:
-        mpris_players = [target_bus]
-    else:
-        try:
-            services_out = subprocess.check_output(
-                [
-                    "dbus-send",
-                    "--session",
-                    "--dest=org.freedesktop.DBus",
-                    "--type=method_call",
-                    "--print-reply",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus.ListNames",
-                ],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=1.5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
+    try:
+        services_out = subprocess.check_output(
+            [
+                "dbus-send",
+                "--session",
+                "--dest=org.freedesktop.DBus",
+                "--type=method_call",
+                "--print-reply",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.ListNames",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
 
-        mpris_players = re.findall(r'"(org\.mpris\.MediaPlayer2\.[^"]+)"', services_out)
-        if not mpris_players:
-            return None
-        mpris_players.sort(key=lambda s: 0 if "strawberry" in s else 1)
+    all_mpris = re.findall(r'"(org\.mpris\.MediaPlayer2\.[^"]+)"', services_out)
+    if target_bus:
+        mpris_players = [
+            s for s in all_mpris
+            if s == target_bus or s.startswith(f"{target_bus}.")
+        ]
+    else:
+        mpris_players = all_mpris
+
+    if not mpris_players:
+        return None
+    mpris_players.sort(key=lambda s: 0 if "strawberry" in s else 1)
 
     for dest in mpris_players:
 

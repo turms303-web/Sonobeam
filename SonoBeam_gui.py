@@ -2896,22 +2896,36 @@ class SonoBeamTkApp:
         eco_on = bool(self.var_eco_mode.get())
         is_mono = (self.var_channels.get() == "1")
         is_jack_be = (self.var_capture_backend.get().lower() == "jack")
-        if is_jack_be and not self.streaming:
+        if is_jack_be and not self.streaming and not getattr(self, "_idle_route_busy", False):
             from sonobeam_jack import ensure_persistent_jack_hub, get_native_jack_graph_epoch, query_native_jack_graph
             now_idle = time.monotonic()
-            if now_idle - getattr(self, "_last_idle_hub_ensure", 0.0) >= 1.5:
-                self._last_idle_hub_ensure = now_idle
-                ensure_persistent_jack_hub("SonoBeam_Hub")
-                query_native_jack_graph()
+            need_ensure = (now_idle - getattr(self, "_last_idle_hub_ensure", 0.0) >= 1.5)
             cur_ep = get_native_jack_graph_epoch()
-            if cur_ep > 0 and cur_ep != getattr(self, "_last_idle_jack_epoch", -1):
-                self._last_idle_jack_epoch = cur_ep
-                if j_auto_src:
-                    bus_b = get_active_voice_bus_name()
-                    excl = (f"{self.var_jack_client.get().strip() or 'SonoBeam_Capture'}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
-                    attach_players_to_hub_only(j_src_pat, excl, j_mon_tgt)
+            need_route = (cur_ep > 0 and cur_ep != getattr(self, "_last_idle_jack_epoch", -1))
+            if need_ensure or need_route:
+                self._idle_route_busy = True
+                if need_ensure:
+                    self._last_idle_hub_ensure = now_idle
+                if need_route:
+                    self._last_idle_jack_epoch = cur_ep
+                cli_snap = self.var_jack_client.get().strip() or "SonoBeam_Capture"
+
+                def _idle_jack_worker(do_ens=need_ensure, do_rt=need_route, auto_s=j_auto_src, pat=j_src_pat, mon_t=j_mon_tgt, cli=cli_snap):
+                    try:
+                        if do_ens:
+                            ensure_persistent_jack_hub("SonoBeam_Hub")
+                            query_native_jack_graph()
+                        if do_rt and auto_s:
+                            bus_b = get_active_voice_bus_name()
+                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+                            attach_players_to_hub_only(pat, excl, mon_t)
+                    finally:
+                        self._idle_route_busy = False
+
+                threading.Thread(target=_idle_jack_worker, daemon=True).start()
 
         if eco_on and is_jack_be:
+
             from sonobeam_jack import get_hub_peaks_db
             hub_ml, hub_mr, _ = get_hub_peaks_db()
             self.vu_left.draw(hub_ml, hub_ml)

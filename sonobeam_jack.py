@@ -600,7 +600,7 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
     close(fd);
     if (mem == MAP_FAILED || !mem) return NULL;
     sb_hub_shm_t *shm = (sb_hub_shm_t *)mem;
-    if (shm->magic != 0x53424832U) {
+    if (shm->magic != 0x53424833U) {
         memset(shm, 0, sizeof(sb_hub_shm_t));
         for (int b = 0; b < SB_NUM_BANKS; b++) {
             for (int k = 0; k < 2; k++) {
@@ -620,7 +620,7 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
             shm->voice_bufs[k].monitor_exclude_voice = 1;
         }
         __sync_synchronize();
-        shm->magic = 0x53424832U;
+        shm->magic = 0x53424833U;
     }
     g_hub_shm = shm;
     return shm;

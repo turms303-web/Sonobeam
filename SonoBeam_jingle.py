@@ -286,12 +286,15 @@ class SonoBeamJingleApp:
         self._sync_jingle_eq_on_start()
 
     def _sync_jingle_eq_on_start(self) -> None:
-        try:
-            ensure_persistent_jack_hub("SonoBeam_Hub")
-            eq_j = load_eq_config("jingle")
-            push_eq_bank_to_hub(eq_j)
-        except Exception:
-            pass
+        def _bg_sync():
+            try:
+                ensure_persistent_jack_hub("SonoBeam_Hub")
+                eq_j = load_eq_config("jingle")
+                push_eq_bank_to_hub(eq_j)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_sync, daemon=True).start()
 
     def _build_ui(self) -> None:
         top = ttk.Frame(self.root)
