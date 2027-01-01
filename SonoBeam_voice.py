@@ -197,30 +197,12 @@ def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monito
     return cfg
 
 def enforce_voice_safe_defaults(cfg: VoiceMixerConfig) -> VoiceMixerConfig:
-    """Forza tutti i 4 canali voce a OFF, 1-2 su Mic Puro, 3 su Mix-Minus Telegram, 4 su Mix-Minus WhatsApp."""
-    cfg.mic1_enable = False
-    cfg.mic1_mute = False
-    cfg.mic1_off_air = False
-    cfg.mic1_is_minus = False
-
-    cfg.mic2_enable = False
-    cfg.mic2_mute = False
-    cfg.mic2_off_air = False
-    cfg.mic2_is_minus = False
-
-    cfg.mic3_enable = False
-    cfg.mic3_mute = False
-    cfg.mic3_off_air = False
-    cfg.mic3_is_minus = True
-    cfg.mic3_voip_app = "telegram"
-
-    cfg.mic4_enable = False
-    cfg.mic4_mute = False
-    cfg.mic4_off_air = False
-    cfg.mic4_is_minus = True
-    cfg.mic4_voip_app = "browser"
+    """Forza tutti i 4 canali voce a OFF (spenti) preservando la modalità Mic Puro / Mix-Minus salvata."""
+    for idx in range(1, 5):
+        setattr(cfg, f"mic{idx}_enable", False)
+        setattr(cfg, f"mic{idx}_mute", False)
+        setattr(cfg, f"mic{idx}_off_air", False)
     return cfg
-
 
 def reset_voice_defaults_and_push(path: str = VOICE_CONFIG_PATH) -> VoiceMixerConfig:
     """Resetta i 4 canali voce all'assetto sicuro predefinito, salva su disco e aggiorna l'Hub C."""

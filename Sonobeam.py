@@ -1881,6 +1881,37 @@ def fetch_server_listeners(srv: ServerConfig, timeout: float = 1.5) -> Optional[
 
 def poll_strawberry_dbus(last_track: str, selected_player: str = "Strawberry") -> Optional[str]:
     _, target_bus = PLAYER_PROFILES.get(selected_player, ("", ""))
+    pctl_bin = shutil.which("playerctl")
+    if pctl_bin:
+        p_args = [pctl_bin]
+        if target_bus:
+            short_name = target_bus.replace("org.mpris.MediaPlayer2.", "")
+            p_args += [f"--player={short_name}"]
+        else:
+            p_args += ["--player=strawberry,%any"]
+        try:
+            status = subprocess.check_output(
+                p_args + ["status"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+            ).strip()
+            if status == "Playing":
+                raw_meta = subprocess.check_output(
+                    p_args + ["metadata", "--format", "{{artist}}\t{{title}}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.0,
+                ).strip()
+                parts = raw_meta.split("\t", 1)
+                artist = parts[0].strip() if len(parts) > 0 else ""
+                title = parts[1].strip() if len(parts) > 1 else ""
+                track = f"{artist} - {title}" if (artist and title) else (title or artist)
+                if track:
+                    return track if track != last_track else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     try:
         services_out = subprocess.check_output(
             [
@@ -1913,7 +1944,6 @@ def poll_strawberry_dbus(last_track: str, selected_player: str = "Strawberry") -
     mpris_players.sort(key=lambda s: 0 if "strawberry" in s else 1)
 
     for dest in mpris_players:
-
         try:
             out = subprocess.check_output(
                 [
@@ -1930,10 +1960,10 @@ def poll_strawberry_dbus(last_track: str, selected_player: str = "Strawberry") -
                 text=True,
                 timeout=1.0,
             )
-            title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out)
-            artist_m = re.search(r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out)
-            title = title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if title_m else ""
-            artist = artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip() if artist_m else ""
+            title_m = re.search(r'string "xesam:title"\s+variant\s+string "((?:\\.|[^"\\])*)"', out, re.DOTALL)
+            artist_m = re.search(r'string "xesam:artist"\s+variant\s+array\s*\[\s*string "((?:\\.|[^"\\])*)"', out, re.DOTALL)
+            title = " ".join(title_m.group(1).replace('\\"', '"').replace('\\\\', '\\').split()) if title_m else ""
+            artist = " ".join(artist_m.group(1).replace('\\"', '"').replace('\\\\', '\\').split()) if artist_m else ""
             track = f"{artist} - {title}" if (artist and title) else (title or artist)
             if track:
                 return track if track != last_track else None

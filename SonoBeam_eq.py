@@ -152,7 +152,7 @@ def push_eq_bank_to_hub(cfg: EQMixerConfig) -> bool:
         mode=mode_id,
         preamp_lin=pre_lin,
         out_gain_lin=out_lin,
-        limiter_enable=False,
+        limiter_enable=bool(bank.limiter_enable),
         en0=en0,
         coeffs0=c0,
         en1=en1,
@@ -189,7 +189,7 @@ def _parse_bank(raw_bank: object) -> EQChannelBankConfig:
         process_mode=mode,
         preamp_db=max(-18.0, min(18.0, float(raw_bank.get("preamp_db", 0.0)))),
         output_gain_db=max(-18.0, min(18.0, float(raw_bank.get("output_gain_db", 0.0)))),
-        limiter_enable=False,
+        limiter_enable=bool(raw_bank.get("limiter_enable", False)),
         bands_stereo=_parse_band_list(raw_bank.get("bands_stereo")),
         bands_left=_parse_band_list(raw_bank.get("bands_left")),
         bands_right=_parse_band_list(raw_bank.get("bands_right")),
@@ -544,6 +544,7 @@ class SonoBeamEQApp:
         self.var_ms_solo = tk.StringVar(value="both")
         self.var_preamp = tk.StringVar(value=f"{self.cfg.bank.preamp_db:.1f}")
         self.var_out_gain = tk.StringVar(value=f"{self.cfg.bank.output_gain_db:.1f}")
+        self.var_limiter = tk.BooleanVar(value=bool(self.cfg.bank.limiter_enable))
         self.var_preset_sel = tk.StringVar(
 
             value="Voice Presence & De-Ess" if self.role in ("mic1", "mic2", "mic3", "mic4") else "Flat (0 dB)"
@@ -702,6 +703,13 @@ class SonoBeamEQApp:
             ent_g.bind("<Return>", lambda e: self._on_gain_trim_changed())
             ent_g.bind("<FocusOut>", lambda e: self._on_gain_trim_changed())
 
+        ttk.Checkbutton(
+            bar_mid,
+            text="Soft-Limiter",
+            variable=self.var_limiter,
+            command=self._on_gain_trim_changed,
+        ).pack(side="left", padx=(0, 6))
+
         cb_pre = ttk.Combobox(
 
             bar_mid,
@@ -851,6 +859,7 @@ class SonoBeamEQApp:
             self.var_proc_mode.set(bank.process_mode)
             self.var_preamp.set(f"{bank.preamp_db:.1f}")
             self.var_out_gain.set(f"{bank.output_gain_db:.1f}")
+            self.var_limiter.set(bool(bank.limiter_enable))
 
             if bank.process_mode == "dual_mono":
 
@@ -1052,7 +1061,7 @@ class SonoBeamEQApp:
             bank.output_gain_db = max(-18.0, min(18.0, float(self.var_out_gain.get().replace(",", "."))))
         except ValueError:
             pass
-        bank.limiter_enable = False
+        bank.limiter_enable = bool(self.var_limiter.get())
         self._redraw_graph()
         self._schedule_live_restart()
 

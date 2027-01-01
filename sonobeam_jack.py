@@ -138,6 +138,7 @@ typedef struct sb_jack_ctx {
     pthread_mutex_t wake_mtx;
     pthread_cond_t wake_cond;
 
+    volatile float out_gain;
     volatile int running;
     volatile int server_gone;
     struct sb_jack_ctx *next;
@@ -216,9 +217,10 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
             ch_ptrs[c] = (float *)ctx->p_buf(ctx->out_ports[c], nframes);
         }
         if (avail >= need) {
+            float g = ctx->out_gain;
             for (jack_nframes_t i = 0; i < nframes; i++) {
                 for (int c = 0; c < ctx->n_out; c++) {
-                    float v = ctx->out_ring[r];
+                    float v = ctx->out_ring[r] * g;
                     r = (r + 1 == cap) ? 0 : (r + 1);
                     if (ch_ptrs[c]) ch_ptrs[c][i] = v;
                 }
@@ -231,6 +233,14 @@ static int rt_process_cb(jack_nframes_t nframes, void *arg) {
         }
     }
     return 0;
+}
+
+void sb_jack_set_out_gain(void *ptr, float gain) {
+    sb_jack_ctx_t *ctx = (sb_jack_ctx_t *)ptr;
+    if (!ctx) return;
+    if (gain < 0.0f) gain = 0.0f;
+    if (gain > 4.0f) gain = 4.0f;
+    ctx->out_gain = gain;
 }
 
 #include <stdio.h>
@@ -323,8 +333,10 @@ void *sb_jack_create(const char *lib_path, const char *client_name,
     fn_on_shutdown p_shut = (fn_on_shutdown)dlsym(dl, "jack_on_shutdown");
     if (p_shut) p_shut(ctx->client, on_ctx_shutdown, ctx);
 
+    ctx->out_gain = 1.0f;
     ctx->running = 1;
     sb_register_ctx(ctx);
+
     ctx->p_set_cb(ctx->client, rt_process_cb, ctx);
     if (ctx->p_act(ctx->client) != 0) goto fail;
     return ctx;
@@ -703,6 +715,22 @@ static inline void sb_process_eq_bank(const sb_eq_bank_params_t *p,
 
     s0 *= p->out_gain_lin;
     s1 *= p->out_gain_lin;
+    if (p->limiter_enable) {
+        const double knee = 0.89125; /* -1.0 dBFS */
+        const double head = 0.09730; /* tetto a ~ -0.1 dBFS */
+        double a0 = fabs(s0);
+        if (a0 > knee) {
+            double over = (a0 - knee) / head;
+            double shaped = knee + head * (over / (1.0 + over));
+            s0 = (s0 >= 0.0) ? shaped : -shaped;
+        }
+        double a1 = fabs(s1);
+        if (a1 > knee) {
+            double over = (a1 - knee) / head;
+            double shaped = knee + head * (over / (1.0 + over));
+            s1 = (s1 >= 0.0) ? shaped : -shaped;
+        }
+    }
     *l = s0;
     *r = s1;
 }
@@ -1151,6 +1179,8 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
             lib.sb_jack_read_wait.restype = ctypes.c_size_t
             lib.sb_jack_write.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
             lib.sb_jack_write.restype = ctypes.c_size_t
+            lib.sb_jack_set_out_gain.argtypes = [ctypes.c_void_p, ctypes.c_float]
+            lib.sb_jack_set_out_gain.restype = None
             lib.sb_jack_stop_client.argtypes = [ctypes.c_void_p]
             lib.sb_jack_stop_client.restype = None
             lib.sb_jack_destroy.argtypes = [ctypes.c_void_p]
@@ -1553,7 +1583,12 @@ class JackDuplexBridge:
         self._in_thread.start()
         self._out_thread.start()
 
+    def set_out_gain(self, gain: float) -> None:
+        if not self._closed and self._ctx:
+            self._helper.sb_jack_set_out_gain(ctypes.c_void_p(self._ctx), ctypes.c_float(gain))
+
     def _in_loop(self) -> None:
+
         max_floats = 4096
         buf = (ctypes.c_float * max_floats)()
         if self.proc.stdin is None:

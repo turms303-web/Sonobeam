@@ -251,19 +251,16 @@ class JinglePlayerInstance:
     def stop(self, fade_ms: int = 0) -> None:
         if fade_ms > 0 and self.proc is not None and self.proc.poll() is None:
             def _fade_and_stop() -> None:
-                hub = ensure_persistent_jack_hub("SonoBeam_Hub")
                 steps = max(5, min(30, fade_ms // 15))
                 dt = (fade_ms / 1000.0) / steps
                 for i in range(steps - 1, -1, -1):
                     if self._stop_ev.is_set():
                         break
-                    if hub is not None and hasattr(hub, "set_jingle_gain"):
-                        hub.set_jingle_gain(i / steps)
+                    if self.bridge is not None:
+                        self.bridge.set_out_gain(i / steps)
                     time.sleep(dt)
                 self._stop_ev.set()
                 self._cleanup_resources()
-                if hub is not None and hasattr(hub, "set_jingle_gain"):
-                    hub.set_jingle_gain(1.0)
 
             threading.Thread(target=_fade_and_stop, daemon=True).start()
         else:
