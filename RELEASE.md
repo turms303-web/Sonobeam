@@ -4,7 +4,17 @@
 
 <img width="128" height="128" alt="image_bc9dcc30" src="https://github.com/user-attachments/assets/9a67a074-3903-4240-9f65-7391aee6cad6" />
 
-Release multi-piattaforma (**v1.3.0**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
+Release multi-piattaforma (**v1.4.0**) di **SonoBeam Fortezza**, lo studio di trasmissione radiofonica e centro di controllo audio nativo per **NetBSD 11.1**, **FreeBSD**, **OpenBSD** e **Kubuntu / Linux**.
+
+---
+
+## Novità e Miglioramenti (v1.4.0)
+
+* **Nuova Cartucciera Broadcast 12 Pad (`SonoBeam_jingle.py`)**: introdotto il pannello autonomo a **12 cartucce (`F1`–`F12`, griglia `3x4`)** con volume trim individuale per singolo pad, modalità **Loop** per tappeti musicali, Master Volume Jingle, **Fade-Out morbido allo stop (`ESC`)**, rinomina rapida (casella dedicata o tasto destro sul pulsante) e salvataggio persistente in `~/.config/sonobeam/jingles.json` su **Linux** e **BSD**.
+* **Bus Jingle Dedicato (`SonoBeam_Hub:jingle_in_1/2`) & 4° Banco EQ 32 Bande (`SonoBeam_EQ_Jingle` / `--jingle`)**: aggiunte nel motore C `SonoBeam_Hub` due porte stereo dedicate ai jingle con un **4° banco equalizzatore parametrico a 32 bande a 64-bit IEEE 754** completamente separato dall'EQ musicale (per correggere i file dei jingle lasciando intatta la musica) e instradato dentro l'**Auto-Ducking** e nel **Monitor**.
+* **Standby Silenzioso Reale (LED Giallo Permanente su Icecast / Caster.fm)**: quando si preme **CONNETTI** (LED giallo), `Sonobeam` avvia un micro-encoder di silenzio digitale puro (`anullsrc`) nel codec attivo (inclusi **Ogg Vorbis** e **Opus**), evitando la caduta della connessione per inattività del server fino all'avvio della musica.
+* **Pipeline PipeWire/JACK Sincronizzata & Routing Player Severo**: eliminato lo stallo in ingresso su `pipe:0` (`f32le`) su Linux, ancorate tutte le regex dei player all'inizio del client (`^client:`) ed eliminati i fallback ciechi con l'aggiunta di una blacklist anti-rumore desktop (`plasmashell`, `kwin`, `speech-dispatcher`, `pipewire`, `wireplumber`, `SonoBeam_*`).
+* **Clock Master Effimero Blindato & Nuovi VU Meter**: introdotto lock inter-processo (`config_file_lock`) e riallineamento sincronizzato all'avvio su `SonoBeam_Clock` (con volatilizzazione totale di profili e moduli allo spegnimento), insieme alla nuova palette ad alto contrasto **azzurro / bianco / rosso scuro** sui VU meter principali e voce.
 
 ---
 
@@ -54,12 +64,13 @@ Nelle trasmissioni broadcast **EBU R128** è lo standard di riferimento per il c
 
 ---
 
-## Riepilogo Funzionalità Suite (v1.3.0)
+## Riepilogo Funzionalità Suite (v1.4.0)
 
-* **Catena Studio C 64-bit / 32-bit Float (`SonoBeam_Hub`) & Bit-Transparent Bypass**: cattura diretta via **JACK / PipeWire** (`f32le`), elaborazione DSP interna a **64-bit IEEE 754** nel callback C lock-free e ascolto locale simultaneo a latenza zero (`SonoBeam_Hub:monitor_out_1/2`) senza troncamenti fino all'encoder (incluso **FLAC 24-bit** su JACK), oppure cattura nativa tramite kernel NetBSD `audio(4)` / `pad(4)` (`16-bit s16le`).
-* **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: motore biquad RBJ a **64-bit float** eseguito direttamente in C sull'Hub con aggiornamento istantaneo a **0.0 ms** (zero riavvii, zero click), grafico logaritmico live, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** e **3 banchi indipendenti** (`Musica`, `Mic 1`, `Mic 2`) avviabili singolarmente o insieme (`--all`) con configurazioni dedicate (`eq_music.conf`, `eq_mic1.conf`, `eq_mic2.conf`).
-* **Misurazione Professionale EBU R128 + Peak Meter Atomici C**: misuratori di picco istantanei a costo zero (`0% CPU`) attivi in tempo reale dall'Hub C affiancati dall'analisi parallela **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e barre `True Peak` con peak hold).
-* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: mixer live a **2 microfoni** (JACK/PipeWire e USB con compensazione anti-drift `aresample=async=1`), limiter anti-clipping a `-1.0 dBFS`, uscita monitor dedicata senza ritorno voce (`No Voce Mon`) e compressione sidechain intelligente (`highpass=f=85`) eseguita a latenza zero dentro `SonoBeam_Hub`.
+* **Catena Studio C 64-bit / 32-bit Float (`SonoBeam_Hub`) & Bit-Transparent Bypass**: cattura diretta via **JACK / PipeWire** (`f32le`), elaborazione DSP interna a **64-bit IEEE 754** nel callback C lock-free su 4 bus dedicati (`music_in`, `jingle_in`, `mic1_in`, `mic2_in`), ascolto locale simultaneo a latenza zero (`SonoBeam_Hub:monitor_out_1/2`) e pulizia effimera totale allo spegnimento.
+* **Cartucciera Broadcast 12 Pad (`SonoBeam_jingle.py`)**: pannello dedicato (`F1`–`F12`, griglia `3x4`) con trim dB per singolo pad, **Loop** per sottofondi parlati, Master Volume, **Fade-Out allo stop (`ESC`)**, rinomina rapida e ingresso isolato su `SonoBeam_Hub:jingle_in_1/2` con EQ a 32 bande dedicato.
+* **Equalizzatore Parametrico Standalone 32 Bande (`SonoBeam_eq.py`)**: motore biquad RBJ a **64-bit float** eseguito direttamente in C sull'Hub con aggiornamento istantaneo a **0.0 ms** (zero riavvii, zero click), grafico logaritmico live, modalità **Stereo**, **Dual-Mono (L/R)** e **Mid/Side** e **4 banchi indipendenti** (`Musica`, `Jingle`, `Mic 1`, `Mic 2`) avviabili singolarmente o insieme (`--all`) con configurazioni dedicate (`eq_music.conf`, `eq_jingle.conf`, `eq_mic1.conf`, `eq_mic2.conf`).
+* **Misurazione Professionale EBU R128 + Peak Meter Atomici C**: misuratori di picco istantanei a costo zero (`0% CPU`) attivi in tempo reale dall'Hub C con palette ad alto contrasto **azzurro / bianco / rosso scuro**, affiancati dall'analisi parallela **EBU R128** (`Momentary LUFS`, `Integrated LUFS` e `True Peak`).
+* **Regia Vocale Autonoma & Auto-Ducking (`SonoBeam_voice.py`)**: mixer live a **2 microfoni** (JACK/PipeWire e USB con compensazione anti-drift `aresample=async=1`), limiter anti-clipping a `-1.0 dBFS`, uscita monitor dedicata senza ritorno voce (`No Voce Mon`) e compressione sidechain intelligente (`highpass=f=85`) eseguita a latenza zero dentro `SonoBeam_Hub` sia sulla musica sia sui jingle.
 * **Gerarchia Codec & Preset TX Adattivi**: supporto completo per **Opus**, **Ogg Vorbis**, **AAC / HE-AAC**, **MP3 (LAME)**, **FLAC** e **WAV PCM**, con filtro polifase `libsoxr`, dithering e profili calibrati (`96`, `128`, `192`, `320` kbps).
 * **Streaming Icecast & Shoutcast con SSL/TLS (HTTPS) + Metadati Live**: connessione cifrata TLS nativa (`--ssl` / `--ssl-no-verify`), riconnessione automatica con rigenerazione pulita degli header Ogg/FLAC/WAV, registrazione locale allineata allo stream con rotazione automatica `_partN` e sincronizzazione titoli in tempo reale da **qualsiasi player attivo** (Strawberry, VLC, Audacious, Rhythmbox, Clementine, Elisa, DeaDBeeF, Spotify, mpv, browser web) via D-Bus MPRIS (`org.mpris.MediaPlayer2.*`).
 

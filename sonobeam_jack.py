@@ -27,7 +27,7 @@ _C_HELPER_SRC = r"""
 #include <unistd.h>
 
 #define SB_MAX_BANDS 32
-#define SB_NUM_BANKS 3
+#define SB_NUM_BANKS 4
 
 typedef struct {
     int enabled;
@@ -637,7 +637,7 @@ typedef struct sb_hub_ctx {
     fn_deactivate p_deact;
     fn_get_sample_rate p_sr;
     jack_client_t *client;
-    jack_port_t *in_ports[6];  /* music_in_1/2, mic1_in_1/2, mic2_in_1/2 */
+    jack_port_t *in_ports[8];  /* music_in_1/2, mic1_in_1/2, mic2_in_1/2, jingle_in_1/2 */
     jack_port_t *out_ports[6]; /* music_out_1/2, broadcast_out_1/2, monitor_out_1/2 */
 
     sb_hub_shm_t *shm;
@@ -719,10 +719,12 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
     sb_hub_ctx_t *h = (sb_hub_ctx_t *)arg;
     if (!h || !h->running || !h->shm || nframes == 0) return 0;
 
-    const float *in_b[6];
+    const float *in_b[8];
     float *out_b[6];
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         in_b[i] = h->in_ports[i] ? (const float *)h->p_buf(h->in_ports[i], nframes) : NULL;
+    }
+    for (int i = 0; i < 6; i++) {
         out_b[i] = h->out_ports[i] ? (float *)h->p_buf(h->out_ports[i], nframes) : NULL;
     }
 
@@ -730,6 +732,7 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
     const sb_eq_bank_params_t *p_eq0 = &shm->eq_bufs[0][shm->eq_active_idx[0] & 1];
     const sb_eq_bank_params_t *p_eq1 = &shm->eq_bufs[1][shm->eq_active_idx[1] & 1];
     const sb_eq_bank_params_t *p_eq2 = &shm->eq_bufs[2][shm->eq_active_idx[2] & 1];
+    const sb_eq_bank_params_t *p_eq3 = &shm->eq_bufs[3][shm->eq_active_idx[3] & 1];
     const sb_voice_ctrl_t *vc = &shm->voice_bufs[shm->voice_active_idx & 1];
 
     float pk_ml = shm->peak_music_l * 0.92f;
@@ -740,6 +743,12 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
         double m_l = in_b[0] ? (double)in_b[0][s] : 0.0;
         double m_r = in_b[1] ? (double)in_b[1][s] : 0.0;
         sb_process_eq_bank(p_eq0, h->eq_st0[0], h->eq_st1[0], &m_l, &m_r);
+
+        double j_l = in_b[6] ? (double)in_b[6][s] : 0.0;
+        double j_r = in_b[7] ? (double)in_b[7][s] : 0.0;
+        sb_process_eq_bank(p_eq3, h->eq_st0[3], h->eq_st1[3], &j_l, &j_r);
+        m_l += j_l;
+        m_r += j_r;
 
         double u1_l = 0.0, u1_r = 0.0;
         if (vc->mic1_active) {
@@ -933,15 +942,21 @@ void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
     h->duck_gain = 1.0f;
     h->lim_gain  = 1.0f;
 
-    const char *in_names[6]  = {"music_in_1", "music_in_2", "mic1_in_1", "mic1_in_2", "mic2_in_1", "mic2_in_2"};
+    const char *in_names[8]  = {"music_in_1", "music_in_2", "mic1_in_1", "mic1_in_2", "mic2_in_1", "mic2_in_2", "jingle_in_1", "jingle_in_2"};
     const char *out_names[6] = {"music_out_1", "music_out_2", "broadcast_out_1", "broadcast_out_2", "monitor_out_1", "monitor_out_2"};
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         h->in_ports[i] = h->p_reg(h->client, in_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_INPUT, 0);
-        h->out_ports[i] = h->p_reg(h->client, out_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_OUTPUT, 0);
-        if (!h->in_ports[i] || !h->out_ports[i]) {
+        if (!h->in_ports[i]) {
             h->p_close(h->client); dlclose(dl); free(h); return NULL;
         }
     }
+    for (int i = 0; i < 6; i++) {
+        h->out_ports[i] = h->p_reg(h->client, out_names[i], JACK_DEFAULT_AUDIO_TYPE, JACK_PORT_IS_OUTPUT, 0);
+        if (!h->out_ports[i]) {
+            h->p_close(h->client); dlclose(dl); free(h); return NULL;
+        }
+    }
+
     fn_on_shutdown p_shut = (fn_on_shutdown)dlsym(dl, "jack_on_shutdown");
     if (p_shut) p_shut(h->client, on_hub_shutdown, h);
 

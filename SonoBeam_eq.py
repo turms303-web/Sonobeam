@@ -55,6 +55,8 @@ def normalize_eq_role(role: str) -> str:
         return "mic1"
     if r in ("mic2", "voice2"):
         return "mic2"
+    if r in ("jingle", "jingles", "pad"):
+        return "jingle"
     return "music"
 
 
@@ -69,6 +71,8 @@ def default_bus_name_for_role(role: str) -> str:
         return "SonoBeam_EQ_Mic1"
     if clean_role == "mic2":
         return "SonoBeam_EQ_Mic2"
+    if clean_role == "jingle":
+        return "SonoBeam_EQ_Jingle"
     return "SonoBeam_EQ_Music"
 
 ISO_32_FREQS: List[float] = [
@@ -121,7 +125,7 @@ class EQMixerConfig:
 
 def push_eq_bank_to_hub(cfg: EQMixerConfig) -> bool:
     """Calcola i 32 biquad RBJ e li aggiorna in tempo reale nell'Hub C senza riavviare processi."""
-    role_map = {"music": 0, "mic1": 1, "mic2": 2}
+    role_map = {"music": 0, "mic1": 1, "mic2": 2, "jingle": 3}
     bank_id = role_map.get(normalize_eq_role(cfg.role), 0)
     bank = cfg.bank
     sr = float(get_jack_sample_rate() or cfg.sample_rate or 48000)
@@ -906,7 +910,7 @@ class SonoBeamEQApp:
     def __init__(self, root: tk.Tk, role: str = "music", auto_start: bool = True):
         self.root = root
         self.role = normalize_eq_role(role)
-        role_names = {"music": "MUSICA", "mic1": "MIC 1", "mic2": "MIC 2"}
+        role_names = {"music": "MUSICA", "mic1": "MIC 1", "mic2": "MIC 2", "jingle": "JINGLE"}
         self.role_label = role_names[self.role]
         self.cfg = load_eq_config(self.role)
         self.peer_procs: Dict[str, subprocess.Popen] = {}
@@ -990,7 +994,7 @@ class SonoBeamEQApp:
         hdr = ttk.Frame(self.root)
         hdr.pack(fill="x", padx=10, pady=(6, 2))
 
-        role_colors = {"music": "#0055aa", "mic1": "#8a2be2", "mic2": "#b03060"}
+        role_colors = {"music": "#0055aa", "mic1": "#8a2be2", "mic2": "#b03060", "jingle": "#007a78"}
         tk.Label(
             hdr,
             text=f"SonoBeam EQ — Sessione {self.role_label} ({self.cfg.bus_name})",
@@ -1000,6 +1004,7 @@ class SonoBeamEQApp:
 
         btn_specs = [
             ("music", "+ Musica"),
+            ("jingle", "+ Jingle"),
             ("mic1", "+ Mic 1"),
             ("mic2", "+ Mic 2"),
         ]
@@ -1014,7 +1019,7 @@ class SonoBeamEQApp:
 
         ttk.Button(
             hdr,
-            text="Apri Tutti (Musica + Mic 1 + Mic 2)",
+            text="Apri Tutti (Musica + Jingle + Mic 1 + Mic 2)",
             command=self._launch_all_sessions,
         ).pack(side="left", padx=(6, 8))
 
@@ -1397,7 +1402,7 @@ class SonoBeamEQApp:
     def _launch_all_sessions(self):
         if not self.bus_active:
             self.toggle_bus(silent=True)
-        for r_key in ("music", "mic1", "mic2"):
+        for r_key in ("music", "jingle", "mic1", "mic2"):
             if r_key != self.role:
                 self._launch_separate_session(r_key, warn_if_open=False)
 
@@ -1772,6 +1777,8 @@ def main():
             role = "mic2"
         elif arg == "--music":
             role = "music"
+        elif arg in ("--jingle", "--jingles"):
+            role = "jingle"
         elif arg.startswith("--role="):
             role = normalize_eq_role(arg.split("=", 1)[1])
         elif arg == "--role" and idx + 1 < len(sys.argv):

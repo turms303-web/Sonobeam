@@ -1146,6 +1146,7 @@ class SonoBeamTkApp:
         ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left", padx=10)
         ttk.Button(r_jr2, text="Apri Regia Voce / Mic", command=self._launch_voice_panel).pack(side="left", padx=6)
         ttk.Button(r_jr2, text="Apri Equalizzatore / DSP", command=self._launch_eq_panel).pack(side="left", padx=6)
+        ttk.Button(r_jr2, text="Apri Jingle Pad (12)", command=self._launch_jingle_panel).pack(side="left", padx=6)
 
         # --- TAB 7: SALVATAGGIO, CARTELLE & DIAGNOSTICA ---
         tab_ctrl = ttk.Frame(self.notebook)
@@ -1882,6 +1883,24 @@ class SonoBeamTkApp:
             self.eq_panel_proc = subprocess.Popen([sys.executable, eq_script])
         except OSError as exc:
             messagebox.showerror("Errore Avvio Equalizzatore", f"Impossibile avviare SonoBeam_eq.py:\n{exc}")
+
+    def _launch_jingle_panel(self):
+        existing = getattr(self, "jingle_panel_proc", None)
+        if existing is not None and existing.poll() is None:
+            messagebox.showinfo("Jingle Pad Già Attivo", "La cartucciera SonoBeam Jingle Pad è già aperta.")
+            return
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        jingle_script = os.path.join(script_dir, "SonoBeam_jingle.py")
+        if not os.path.exists(jingle_script):
+            messagebox.showerror(
+                "Jingle Pad Non Trovato",
+                f"File non trovato:\n{jingle_script}\n\nAssicurati che SonoBeam_jingle.py sia nella stessa cartella di SonoBeam_gui.py.",
+            )
+            return
+        try:
+            self.jingle_panel_proc = subprocess.Popen([sys.executable, jingle_script])
+        except OSError as exc:
+            messagebox.showerror("Errore Avvio Jingle Pad", f"Impossibile avviare SonoBeam_jingle.py:\n{exc}")
 
     def _build_server_config(self) -> ServerConfig:
         codec = self.var_codec.get().lower()
@@ -3070,6 +3089,21 @@ class SonoBeamTkApp:
             except OSError:
                 pass
         self.eq_panel_proc = None
+
+        jingle_proc = getattr(self, "jingle_panel_proc", None)
+        if jingle_proc is not None and jingle_proc.poll() is None:
+            try:
+                jingle_proc.terminate()
+                jingle_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                jingle_proc.kill()
+                try:
+                    jingle_proc.wait(timeout=0.5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
+        self.jingle_panel_proc = None
 
         if not is_voice_lock_alive():
             stop_jack_server(self.jack_server_proc)
