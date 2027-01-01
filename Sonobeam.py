@@ -751,7 +751,7 @@ def build_ffmpeg_pipeline(srv: ServerConfig, cfg: BroadcastConfig) -> Tuple[Opti
         if is_jack_running():
             client_name = (cfg.jack_client_name or "SonoBeam_Capture").strip() or "SonoBeam_Capture"
             from sonobeam_jack import is_native_libjack_available
-            if HAL.uses_system_jack_daemon() and is_native_libjack_available():
+            if is_native_libjack_available():
                 cmd += [
                     "-thread_queue_size",
                     "1024",

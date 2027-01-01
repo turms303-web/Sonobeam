@@ -129,7 +129,7 @@ class JinglePlayerInstance:
         sr = int(get_jack_sample_rate() or self.sample_rate or 48000)
         total_gain_db = max(-48.0, min(18.0, float(self.slot.gain_db) + float(self.master_gain_db)))
 
-        use_native_bridge = HAL.uses_system_jack_daemon() and is_native_libjack_available()
+        use_native_bridge = is_native_libjack_available()
 
         cmd: List[str] = [
             ffmpeg_bin,

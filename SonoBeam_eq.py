@@ -527,9 +527,10 @@ def build_eq_bus_pipeline(
 
 
     from sonobeam_jack import JackDuplexBridge, is_native_libjack_available
-    use_native_bridge = HAL.uses_system_jack_daemon() and is_native_libjack_available()
+    use_native_bridge = is_native_libjack_available()
 
     if uses_usb and usb_mic is not None:
+
         usb_dev, usb_ch = usb_mic
         cmd += HAL.build_ffmpeg_input_args(usb_dev, rate, usb_ch, queue_size=512)
         src_desc = f"USB {usb_dev}"

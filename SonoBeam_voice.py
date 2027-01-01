@@ -454,9 +454,10 @@ def sync_mics_to_hub(cfg: VoiceMixerConfig, active: bool) -> Tuple[int, Optional
         return connected_cnt, None
 
     from sonobeam_jack import JackDuplexBridge, is_native_libjack_available
-    use_native = HAL.uses_system_jack_daemon() and is_native_libjack_available()
+    use_native = is_native_libjack_available()
 
     cmd: List[str] = [
+
         ffmpeg_bin, "-hide_banner", "-nostats", "-loglevel", "error",
         "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
     ]
@@ -550,7 +551,7 @@ def build_voice_bus_pipeline(cfg: VoiceMixerConfig) -> Tuple[Optional[subprocess
     bus_mon_name = f"{bus_base}_Mon"
 
     from sonobeam_jack import JackDuplexBridge, is_native_libjack_available
-    use_native_bridge = HAL.uses_system_jack_daemon() and is_native_libjack_available()
+    use_native_bridge = is_native_libjack_available()
 
     cmd: List[str] = [
         ffmpeg_bin,
