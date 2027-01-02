@@ -756,11 +756,22 @@ class LinuxHAL(BaseAudioHAL):
 
         if getattr(self, "_last_applied_clock", None) == cache_key:
             if src == "system":
-                clock_ok = (pactl_bin is None) or (self._find_sonobeam_clock_module_id(pactl_bin) is not None)
-                if clock_ok:
-                    return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
-            else:
-                return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
+                return True, f"Clock di Sistema attivo ({rate} Hz): timer software master, scheda audio esclusa."
+            return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
+
+        if pactl_bin:
+            try:
+                mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
+                if mod_id:
+                    subprocess.run(
+                        [pactl_bin, "unload-module", mod_id],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+            except (OSError, subprocess.SubprocessError):
+                pass
 
         if src == "system":
             if pw_meta:
@@ -776,49 +787,12 @@ class LinuxHAL(BaseAudioHAL):
                     pass
             if pactl_bin:
                 try:
-                    mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
-                    if mod_id:
-                        subprocess.run(
-                            [pactl_bin, "unload-module", mod_id],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=1.5,
-                            check=False,
-                        )
-                        _time.sleep(0.05)
-                    subprocess.run(
-                        [
-                            pactl_bin,
-                            "load-module",
-                            "module-null-sink",
-                            "sink_name=SonoBeam_Clock",
-                            f"rate={rate}",
-                            "channels=2",
-                            "sink_properties='node.driver=true priority.driver=20000 node.always-process=true'",
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2.0,
-                        check=False,
-                    )
-                    for _ in range(10):
-                        _time.sleep(0.05)
-                        if self._find_sonobeam_clock_module_id(pactl_bin) is not None:
-                            break
                     self._set_alsa_cards_profile(pactl_bin, off=True)
-                    _time.sleep(0.05)
-                    subprocess.run(
-                        [pactl_bin, "set-default-sink", "SonoBeam_Clock"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.5,
-                        check=False,
-                    )
                 except (OSError, subprocess.SubprocessError):
                     pass
 
             self._last_applied_clock = cache_key
-            return True, f"Clock Interno Default SonoBeam_Clock ({rate} Hz): timer software master, scheda audio esclusa."
+            return True, f"Clock di Sistema attivo ({rate} Hz): timer software master, scheda audio esclusa."
 
         self._last_applied_clock = cache_key
 
@@ -831,15 +805,6 @@ class LinuxHAL(BaseAudioHAL):
                 if hw_sink:
                     subprocess.run(
                         [pactl_bin, "set-default-sink", hw_sink],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.5,
-                        check=False,
-                    )
-                mod_id = self._find_sonobeam_clock_module_id(pactl_bin)
-                if mod_id:
-                    subprocess.run(
-                        [pactl_bin, "unload-module", mod_id],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=1.5,
