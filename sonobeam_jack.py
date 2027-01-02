@@ -1274,6 +1274,12 @@ void *sb_jack_hub_create(const char *lib_path, const char *client_name) {
     return h;
 }
 
+int sb_jack_hub_is_alive(void *ptr) {
+    sb_hub_ctx_t *h = (sb_hub_ctx_t *)ptr;
+    if (!h) return 0;
+    return (__atomic_load_n(&h->running, __ATOMIC_ACQUIRE) && !h->server_gone && h->client != NULL) ? 1 : 0;
+}
+
 void sb_jack_hub_destroy(void *ptr) {
     sb_hub_ctx_t *h = (sb_hub_ctx_t *)ptr;
     if (!h) return;
@@ -1452,6 +1458,8 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
             lib.sb_jack_hub_get_lim_gr.restype = ctypes.c_float
             lib.sb_jack_hub_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
             lib.sb_jack_hub_create.restype = ctypes.c_void_p
+            lib.sb_jack_hub_is_alive.argtypes = [ctypes.c_void_p]
+            lib.sb_jack_hub_is_alive.restype = ctypes.c_int
             lib.sb_jack_hub_destroy.argtypes = [ctypes.c_void_p]
             lib.sb_jack_hub_destroy.restype = None
             _HELPER_LIB = lib
@@ -1677,25 +1685,26 @@ _HUB_LOCK = threading.Lock()
 
 
 def ensure_persistent_jack_hub(hub_name: str = "SonoBeam_Hub") -> bool:
-    """Attiva o verifica il patchbay multi-porta persistente SonoBeam_Hub in C (auto-ripristino al riavvio server)."""
+    """Attiva o verifica il patchbay multi-porta persistente SonoBeam_Hub in C senza mai ricrearlo se già attivo."""
     global _HUB_HANDLE
-    snap = query_native_jack_graph()
-    if snap is not None and f"{hub_name}:broadcast_out_1" in snap[0]:
-        return True
     lib_path = _find_libjack_path()
     helper = _get_c_helper()
     if not lib_path or helper is None:
         return False
     with _HUB_LOCK:
         if _HUB_HANDLE:
+            if int(helper.sb_jack_hub_is_alive(ctypes.c_void_p(_HUB_HANDLE))) == 1:
+                return True
             helper.sb_jack_hub_destroy(ctypes.c_void_p(_HUB_HANDLE))
             _HUB_HANDLE = 0
+        snap = query_native_jack_graph()
+        if snap is not None and f"{hub_name}:broadcast_out_1" in snap[0]:
+            return True
         ptr = helper.sb_jack_hub_create(lib_path.encode("utf-8"), hub_name.encode("utf-8"))
         if ptr:
             _HUB_HANDLE = int(ptr)
             return True
     return False
-
 
 def update_hub_eq_bank(
     bank_id: int,

@@ -319,14 +319,19 @@ def resolve_raw_player_ports(
     pat_raw = (source_pattern or default_rx).strip()
     allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
 
-    clock_monitors = sorted(
-        [p for p in out_ports if p.startswith("SonoBeam_Clock:monitor_")],
+    virtual_out_ports = sorted(
+        [
+            p for p in out_ports
+            if p.startswith(("SonoBeam_Virtual_Out:monitor_", "SonoBeam_Pad_Bridge:output_"))
+        ],
         key=jack_port_sort_key,
     )
-    if clock_monitors:
-        return clock_monitors, clock_monitors
+    if virtual_out_ports:
+        return virtual_out_ports, []
 
-    internal_excl = excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_Jingle_", "SonoBeam_VoIP_", "SonoBeam_MicFeed_")
+    internal_excl = excluded_prefixes + (
+        "SonoBeam_Hub:", "SonoBeam_Virtual_Out", "SonoBeam_Pad_Bridge:", "SonoBeam_Jingle_", "SonoBeam_VoIP_", "SonoBeam_MicFeed_"
+    )
 
     candidates = [
         p for p in out_ports
@@ -341,12 +346,8 @@ def resolve_raw_player_ports(
     except re.error:
         src_rx = re.compile(re.escape(pat_raw), re.IGNORECASE)
 
-    matched = [p for p in candidates if src_rx.search(p)]
-    if not matched:
-        return [], []
-
-    selected = sorted(matched, key=jack_port_sort_key)
-    return selected, matched
+    matched = sorted([p for p in candidates if src_rx.search(p)], key=jack_port_sort_key)
+    return matched, matched
 
 def resolve_music_source_ports(
     out_ports: List[str],
@@ -415,6 +416,7 @@ def attach_players_to_hub_only(
     source_pattern: str,
     excluded_prefixes: Tuple[str, ...],
     monitor_target: str = "system:playback",
+    allow_hw_monitor: bool = True,
 ) -> None:
     """
     Aggancia esclusivamente i nuovi stream del player (es. Strawberry al cambio brano)
@@ -425,16 +427,22 @@ def attach_players_to_hub_only(
     if graph is None:
         return
     _, out_ports, in_ports, links = graph
+    mon_inputs = resolve_hardware_playback_ports(in_ports, monitor_target)
+    if not allow_hw_monitor and mon_inputs:
+        for out_p in out_ports:
+            for dst in mon_inputs:
+                if (out_p, dst) in links:
+                    HAL.disconnect_jack_ports(out_p, dst)
     hub_in = sorted([p for p in in_ports if p.startswith("SonoBeam_Hub:music_in_")], key=jack_port_sort_key)
     if not hub_in:
         return
     raw_players, all_matched = resolve_raw_player_ports(out_ports, source_pattern, excluded_prefixes)
     if not raw_players and not all_matched:
         return
-    mon_inputs = resolve_hardware_playback_ports(in_ports, monitor_target)
-    real_players = [p for p in all_matched if not p.startswith("SonoBeam_Clock:")]
-    disconnect_players_from_hardware(real_players, mon_inputs, links)
+    disconnect_players_from_hardware(all_matched, mon_inputs, links)
+
     by_client: Dict[str, List[str]] = {}
+
     for p in raw_players:
         by_client.setdefault(p.split(":", 1)[0], []).append(p)
     for c_ports in by_client.values():

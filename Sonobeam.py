@@ -447,25 +447,8 @@ def detect_ffmpeg_encoders() -> Dict[str, bool]:
         pass
     return available
 
-def detect_ffmpeg_jack_input() -> bool:
-    """Verifica se ffmpeg supporta il demuxer in ingresso -f jack."""
-    ffmpeg_bin = find_ffmpeg_bin()
-    if not ffmpeg_bin:
-        return False
-
-    try:
-        res = subprocess.run(
-            [ffmpeg_bin, "-hide_banner", "-demuxers"],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-            check=False,
-        )
-        return bool(re.search(r"\bjack\b", res.stdout))
-    except (OSError, subprocess.SubprocessError):
-        return False
-
 def read_jack_status() -> str:
+
     """Restituisce l'elenco porte e connessioni attive del server JACK / PipeWire."""
     native_status = HAL.jack_backend_status()
     if native_status is not None:
@@ -613,7 +596,7 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     bus_in_prefix = f"{bus_base}_In:"
     bus_out_prefix = f"{bus_base}_Out:"
-    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "system:")
+    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Virtual_Out", "system:")
 
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
     mon_inputs = resolve_hardware_playback_ports(input_ports, mon_prefix)
@@ -2186,7 +2169,26 @@ def main():
         )
         sys.exit(1)
 
-    HAL.apply_clock_source(getattr(cfg, "clock_source", "audio"), int(cfg.sample_rate))
+    clk_src = (getattr(cfg, "clock_source", "audio") or "audio").strip().lower()
+    cli_jack_proc: Optional[subprocess.Popen] = None
+    if clk_src == "system" and not HAL.uses_system_jack_daemon():
+        cfg.capture_backend = "jack"
+        cfg.jack_driver = "dummy"
+        if not is_jack_running():
+            cli_jack_proc, _ = start_jack_server(
+                driver="dummy",
+                sample_rate=int(cfg.sample_rate),
+                period=int(cfg.jack_period),
+                nperiods=int(cfg.jack_nperiods),
+                device=HAL.default_device,
+                realtime=bool(cfg.jack_realtime),
+            )
+            ensure_persistent_jack_hub("SonoBeam_Hub")
+
+    HAL.apply_clock_source(clk_src, int(cfg.sample_rate))
+    if clk_src == "system" and is_jack_running():
+        time.sleep(0.25)
+        sync_jack_routing(cfg, force=True)
 
     sender = BroadcastSender(srv, cfg)
 
@@ -2465,10 +2467,6 @@ def main():
                 sys.stdout.flush()
     finally:
         event_bus.close()
-        try:
-            HAL.apply_clock_source("audio", int(cfg.sample_rate))
-        except Exception:
-            pass
         if enc_proc:
             stop_encoder_process(enc_proc)
             enc_proc = None
@@ -2482,7 +2480,14 @@ def main():
         from sonobeam_jack import close_native_jack_probe
         stop_persistent_jack_hub()
         close_native_jack_probe()
+        if cli_jack_proc is not None and not is_voice_lock_alive():
+            stop_jack_server(cli_jack_proc)
+        try:
+            HAL.apply_clock_source("audio", int(cfg.sample_rate))
+        except Exception:
+            pass
 
 if __name__ == "__main__":
+
     main()
 

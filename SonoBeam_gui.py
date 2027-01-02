@@ -1638,14 +1638,17 @@ class SonoBeamTkApp:
         if not HAL.uses_system_jack_daemon():
             target_drv = "dummy" if src == "system" else HAL.jack_drivers[0]
             self.var_jack_driver.set(target_drv)
+            if src == "system":
+                self.var_capture_backend.set("jack")
 
             jack_was_active = (self.jack_server_proc is not None and self.jack_server_proc.poll() is None) or is_pid_lock_alive(
                 JACK_PID_PATH
             )
 
-            if jack_was_active:
-                stop_jack_server(self.jack_server_proc)
-                self.jack_server_proc = None
+            if jack_was_active or (src == "system" and not is_jack_running()):
+                if jack_was_active:
+                    stop_jack_server(self.jack_server_proc)
+                    self.jack_server_proc = None
                 dev = self.var_jack_device.get().strip() or HAL.default_device
                 per = _safe_int(self.var_jack_period.get(), 1024, 64, 8192)
                 nper = _safe_int(self.var_jack_nperiods.get(), 2, 2, 8)
@@ -1665,6 +1668,18 @@ class SonoBeamTkApp:
                 ensure_persistent_jack_hub("SonoBeam_Hub")
 
         ok, msg = HAL.apply_clock_source(src, rate)
+
+        def _delayed_graph_sync():
+            if is_jack_running():
+                sync_jack_routing(self._build_broadcast_config(), force=True)
+            self._probe_jack_async(force=True)
+            self._refresh_leds_and_ui()
+
+        try:
+            self.root.after(250, _delayed_graph_sync)
+        except RuntimeError:
+            pass
+
         try:
             loaded = load_full_config(CONFIG_PATH)
             if loaded is not None:
@@ -1695,12 +1710,30 @@ class SonoBeamTkApp:
                 reset_voice_defaults_and_push()
             except Exception:
                 pass
+            try:
+                from sonobeam_jack import ensure_persistent_jack_hub, update_hub_voice_ctrl
+                ensure_persistent_jack_hub("SonoBeam_Hub")
+                update_hub_voice_ctrl(
+                    mic_actives=[False, False, False, False],
+                    mic_off_airs=[False, False, False, False],
+                    mic_is_minus=[False, False, False, False],
+                    mic_gains_lin=[1.0, 1.0, 1.0, 1.0],
+                    global_off_air=True,
+                    duck_enable=False,
+                    duck_thresh_lin=0.03981,
+                    duck_range_lin=0.25119,
+                    duck_att_coeff=0.001,
+                    duck_rel_coeff=0.00005,
+                    monitor_enable=False,
+                    monitor_exclude_voice=True,
+                )
+            except Exception:
+                pass
         broadcast_sonobeam_event("CLOCK_CHANGED")
-        if is_jack_running():
-            sync_jack_routing(self._build_broadcast_config(), force=True)
-        if hasattr(self, "lbl_clock_status"):
 
+        if hasattr(self, "lbl_clock_status"):
             self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
+
         self._probe_jack_async(force=True)
         self._refresh_leds_and_ui()
         self._set_tech_detail("kernel-clock")
@@ -2843,17 +2876,39 @@ class SonoBeamTkApp:
             self._apply_server_config_to_vars(srv)
             self._apply_broadcast_config_to_vars(cfg)
             clk_src = getattr(cfg, "clock_source", "audio")
-            ok, msg = HAL.apply_clock_source(clk_src, int(cfg.sample_rate))
+            sr_snap = int(cfg.sample_rate)
+            if clk_src == "system" and not HAL.uses_system_jack_daemon():
+                self.var_jack_driver.set("dummy")
+                self.var_capture_backend.set("jack")
+                if not is_jack_running():
+                    per = _safe_int(self.var_jack_period.get(), 1024, 64, 8192)
+                    nper = _safe_int(self.var_jack_nperiods.get(), 2, 2, 8)
+                    rt_mode = bool(self.var_jack_realtime.get())
+                    proc, _ = start_jack_server(
+                        driver="dummy",
+                        sample_rate=sr_snap,
+                        period=per,
+                        nperiods=nper,
+                        device=HAL.default_device,
+                        realtime=rt_mode,
+                    )
+                    if proc is not None:
+                        self.jack_server_proc = proc
+                    from sonobeam_jack import ensure_persistent_jack_hub
+                    ensure_persistent_jack_hub("SonoBeam_Hub")
+
+            ok, msg = HAL.apply_clock_source(clk_src, sr_snap)
             if hasattr(self, "lbl_clock_status"):
                 self.lbl_clock_status.config(text=msg, fg="#007700" if ok else "#885500")
-            if clk_src == "system" and HAL.uses_system_jack_daemon():
-                sr_snap = int(cfg.sample_rate)
-
+            if clk_src == "system":
                 def _reassert_system_clock():
                     if (self.var_clock_source.get() or "audio").strip().lower() == "system":
-                        HAL.apply_clock_source("system", sr_snap)
+                        if HAL.uses_system_jack_daemon():
+                            HAL.apply_clock_source("system", sr_snap)
                         if is_jack_running():
                             sync_jack_routing(self._build_broadcast_config(), force=True)
+                        self._probe_jack_async(force=True)
+                        self._refresh_leds_and_ui()
 
                 try:
                     self.root.after(350, _reassert_system_clock)
@@ -2863,22 +2918,24 @@ class SonoBeamTkApp:
         try:
             if not is_voice_lock_alive():
                 from sonobeam_jack import update_hub_voice_ctrl
+                no_hw_clock = ((self.var_clock_source.get() or "audio").strip().lower() == "system")
                 update_hub_voice_ctrl(
                     mic_actives=[False, False, False, False],
                     mic_off_airs=[False, False, False, False],
                     mic_is_minus=[False, False, False, False],
                     mic_gains_lin=[1.0, 1.0, 1.0, 1.0],
-                    global_off_air=False,
+                    global_off_air=no_hw_clock,
                     duck_enable=False,
                     duck_thresh_lin=0.03981,
                     duck_range_lin=0.25119,
                     duck_att_coeff=0.001,
                     duck_rel_coeff=0.00005,
-                    monitor_enable=bool(self.var_jack_local_mon.get()),
+                    monitor_enable=bool(self.var_jack_local_mon.get()) and not no_hw_clock,
                     monitor_exclude_voice=True,
                 )
         except Exception:
             pass
+
 
         self._push_limiter_to_hub()
         if is_jack_running():
@@ -3610,18 +3667,28 @@ class SonoBeamTkApp:
                 if need_route:
                     self._last_idle_jack_epoch = cur_ep
                 cli_snap = self.var_jack_client.get().strip() or "SonoBeam_Capture"
+                clk_snap = (self.var_clock_source.get() or "audio").strip().lower()
 
-                def _idle_jack_worker(do_ens=need_ensure, do_rt=need_route, auto_s=j_auto_src, pat=j_src_pat, mon_t=j_mon_tgt, cli=cli_snap):
+                def _idle_jack_worker(
+                    do_ens=need_ensure,
+                    do_rt=need_route,
+                    auto_s=j_auto_src,
+                    pat=j_src_pat,
+                    mon_t=j_mon_tgt,
+                    cli=cli_snap,
+                    allow_hw=(clk_snap != "system"),
+                ):
                     try:
                         if do_ens:
                             ensure_persistent_jack_hub("SonoBeam_Hub")
                             query_native_jack_graph()
                         if do_rt and auto_s:
                             bus_b = get_active_voice_bus_name()
-                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
-                            attach_players_to_hub_only(pat, excl, mon_t)
+                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Virtual_Out", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
+                            attach_players_to_hub_only(pat, excl, mon_t, allow_hw_monitor=allow_hw)
 
                     finally:
+
                         self._idle_route_busy = False
 
                 threading.Thread(target=_idle_jack_worker, daemon=True).start()
@@ -3800,10 +3867,6 @@ class SonoBeamTkApp:
         self._ui_event_bus.close()
         self.conn_stop_event.set()
         self.server_connected = False
-        try:
-            HAL.apply_clock_source("audio", _safe_int(self.var_rate.get(), 48000, 8000, 192000))
-        except Exception:
-            pass
 
         self.stop_event.set()
 
@@ -3872,14 +3935,20 @@ class SonoBeamTkApp:
         except Exception:
             pass
 
-        if not is_voice_lock_alive():
-            stop_jack_server(self.jack_server_proc)
-            self.jack_server_proc = None
-
         from sonobeam_jack import close_native_jack_probe, stop_persistent_jack_hub
 
         stop_persistent_jack_hub()
         close_native_jack_probe()
+
+        if not is_voice_lock_alive():
+            stop_jack_server(self.jack_server_proc)
+            self.jack_server_proc = None
+
+        try:
+            HAL.apply_clock_source("audio", _safe_int(self.var_rate.get(), 48000, 8000, 192000))
+        except Exception:
+            pass
+
         self.root.destroy()
 
 def main():
