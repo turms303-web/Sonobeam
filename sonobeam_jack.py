@@ -69,6 +69,7 @@ typedef struct {
     float duck_rel_coeff;
     int monitor_enable;
     int monitor_exclude_voice;
+    int monitor_post_master;
 } sb_voice_ctrl_t;
 
 typedef uint32_t jack_nframes_t;
@@ -667,7 +668,7 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
     close(fd);
     if (mem == MAP_FAILED || !mem) return NULL;
     sb_hub_shm_t *shm = (sb_hub_shm_t *)mem;
-    if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != 0x53424836U) {
+    if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != 0x53424837U) {
         memset(shm, 0, sizeof(sb_hub_shm_t));
         for (int b = 0; b < SB_NUM_BANKS; b++) {
             for (int k = 0; k < 3; k++) {
@@ -686,7 +687,7 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
             shm->voice_bufs[k].duck_rel_coeff = 0.00005f;
             shm->voice_bufs[k].monitor_enable = 1;
             shm->voice_bufs[k].monitor_exclude_voice = 1;
-
+            shm->voice_bufs[k].monitor_post_master = 0;
             shm->lim_bufs[k].enable = 1;
             shm->lim_bufs[k].route_music = 0;
             shm->lim_bufs[k].route_jingle = 0;
@@ -700,7 +701,7 @@ static sb_hub_shm_t *sb_get_hub_shm(void) {
             shm->lim_bufs[k].soft_clip = 1;
         }
         shm->lim_gr_min = 1.0f;
-        __atomic_store_n(&shm->magic, 0x53424836U, __ATOMIC_RELEASE);
+        __atomic_store_n(&shm->magic, 0x53424837U, __ATOMIC_RELEASE);
     }
 
     g_hub_shm = shm;
@@ -1030,8 +1031,8 @@ static int rt_hub_process_cb(jack_nframes_t nframes, void *arg) {
             b_r = ducked_mr + on_air_r;
         }
 
-        float mon_l = ducked_ml + mon_v_l;
-        float mon_r = ducked_mr + mon_v_r;
+        float mon_l = vc->monitor_post_master ? b_l : (ducked_ml + mon_v_l);
+        float mon_r = vc->monitor_post_master ? b_r : (ducked_mr + mon_v_r);
 
         if (out_b[0]) out_b[0][s] = (float)m_l;
         if (out_b[1]) out_b[1][s] = (float)m_r;
@@ -1106,7 +1107,8 @@ void sb_jack_hub_set_voice_ctrl(void *ptr,
                                 int global_off_air,
                                 int duck_en, float duck_th, float duck_rng,
                                 float duck_att, float duck_rel,
-                                int mon_en, int mon_excl_voice) {
+                                int mon_en, int mon_excl_voice,
+                                int mon_post_master) {
     (void)ptr;
     sb_hub_shm_t *shm = sb_get_hub_shm();
     if (!shm) return;
@@ -1127,6 +1129,7 @@ void sb_jack_hub_set_voice_ctrl(void *ptr,
     dst->duck_rel_coeff = duck_rel;
     dst->monitor_enable = mon_en;
     dst->monitor_exclude_voice = mon_excl_voice;
+    dst->monitor_post_master = mon_post_master;
     __atomic_store_n(&shm->voice_active_idx, next_idx, __ATOMIC_RELEASE);
 }
 
@@ -1431,7 +1434,7 @@ def _get_c_helper() -> Optional[ctypes.CDLL]:
                 ctypes.c_int,
                 ctypes.c_int, ctypes.c_float, ctypes.c_float,
                 ctypes.c_float, ctypes.c_float,
-                ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ]
             lib.sb_jack_hub_set_voice_ctrl.restype = None
             lib.sb_jack_hub_get_peaks.argtypes = [
@@ -1755,6 +1758,7 @@ def update_hub_voice_ctrl(
     duck_rel_coeff: float,
     monitor_enable: bool,
     monitor_exclude_voice: bool,
+    monitor_post_master: bool = False,
 ) -> bool:
     """Aggiorna a latenza zero i 4 canali voce, fuori onda, mix-minus e ducking nell'Hub C."""
     helper = _get_c_helper()
@@ -1778,6 +1782,7 @@ def update_hub_voice_ctrl(
         float(duck_rel_coeff),
         1 if monitor_enable else 0,
         1 if monitor_exclude_voice else 0,
+        1 if monitor_post_master else 0,
     )
     return True
 

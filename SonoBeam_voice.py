@@ -47,6 +47,7 @@ class VoiceMixerConfig:
     capture_target_prefix: str = "SonoBeam_Capture"
     local_monitor: bool = True
     monitor_exclude_voice: bool = True
+    monitor_post_master: bool = False
     monitor_target_prefix: str = "system:playback"
 
     # Controllo Generale Fuori Onda (sgancia tutti i microfoni dalla diretta, restano in locale/mix-minus)
@@ -154,6 +155,7 @@ def push_voice_ctrl_to_hub(cfg: VoiceMixerConfig, bus_active: bool) -> bool:
         duck_rel_coeff=rel_coeff,
         monitor_enable=bool(cfg.local_monitor),
         monitor_exclude_voice=bool(cfg.monitor_exclude_voice),
+        monitor_post_master=bool(cfg.monitor_post_master),
     )
 
 def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> None:
@@ -164,9 +166,17 @@ def save_voice_config(cfg: VoiceMixerConfig, path: str = VOICE_CONFIG_PATH) -> N
                 with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
                     main_raw = json.load(fp)
                 brd = main_raw.get("broadcast")
-                if isinstance(brd, dict) and bool(brd.get("jack_local_monitor")) != bool(cfg.local_monitor):
-                    brd["jack_local_monitor"] = bool(cfg.local_monitor)
-                    atomic_write_json(MAIN_CONFIG_PATH, main_raw, mode=0o600)
+                if isinstance(brd, dict):
+                    changed = False
+                    if bool(brd.get("jack_local_monitor")) != bool(cfg.local_monitor):
+                        brd["jack_local_monitor"] = bool(cfg.local_monitor)
+                        changed = True
+                    if bool(brd.get("jack_monitor_post_master", False)) != bool(cfg.monitor_post_master):
+                        brd["jack_monitor_post_master"] = bool(cfg.monitor_post_master)
+                        changed = True
+                    if changed:
+                        atomic_write_json(MAIN_CONFIG_PATH, main_raw, mode=0o600)
+
             except (OSError, ValueError, TypeError):
                 pass
 
@@ -197,7 +207,8 @@ def _sync_from_main_sonobeam_conf(cfg: VoiceMixerConfig, preserve_runtime_monito
     return cfg
 
 def enforce_voice_safe_defaults(cfg: VoiceMixerConfig) -> VoiceMixerConfig:
-    """Forza tutti i 4 canali voce a OFF (spenti) preservando la modalità Mic Puro / Mix-Minus salvata."""
+    """Forza tutti i 4 canali voce a OFF (spenti) e Ascolto Master spento preservando la modalità salvata."""
+    cfg.monitor_post_master = False
     for idx in range(1, 5):
         setattr(cfg, f"mic{idx}_enable", False)
         setattr(cfg, f"mic{idx}_mute", False)
@@ -515,8 +526,8 @@ class SonoBeamVoiceApp:
         self.var_cap_target = tk.StringVar(value=self.cfg.capture_target_prefix)
         self.var_local_mon = tk.BooleanVar(value=self.cfg.local_monitor)
         self.var_mon_no_voice = tk.BooleanVar(value=self.cfg.monitor_exclude_voice)
+        self.var_mon_post_master = tk.BooleanVar(value=False)
         self.var_global_off_air = tk.BooleanVar(value=self.cfg.global_off_air)
-
         self.slot_vars: dict[int, dict[str, tk.Variable]] = {}
         self.slot_widgets: dict[int, dict[str, tk.Widget]] = {}
         self._voip_label_to_id = {lbl: pid for lbl, pid in HAL.voip_platform_presets()}
@@ -613,7 +624,7 @@ class SonoBeamVoiceApp:
             r_rt1,
             text="Monitor",
             variable=self.var_local_mon,
-            command=self._on_live_param_change,
+            command=self._on_voice_monitor_toggled,
         )
         self.chk_voice_mon.pack(side="left", padx=(0, 3))
         self.chk_voice_no_voice = ttk.Checkbutton(
@@ -623,6 +634,17 @@ class SonoBeamVoiceApp:
             command=self._on_live_param_change,
         )
         self.chk_voice_no_voice.pack(side="left", padx=(0, 4))
+        self.btn_voice_post_master = tk.Button(
+            r_rt1,
+            text="Ascolto Master",
+            command=self._toggle_post_master_monitor,
+            bg="#334155",
+            fg="#ffffff",
+            font=("Arial", 8, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self.btn_voice_post_master.pack(side="left", padx=(0, 4))
 
         ttk.Button(r_rt1, text="Rileva USB", command=self._scan_usb_mics).pack(side="right")
 
@@ -806,9 +828,11 @@ class SonoBeamVoiceApp:
             jack_bus_name=self.var_bus_name.get().strip() or "SonoBeam_VoiceBus",
             music_source_pattern=self.var_music_pat.get().strip() or "strawberry|gst-launch|jackaudiosink",
             capture_target_prefix=self.var_cap_target.get().strip() or "SonoBeam_Capture",
-            local_monitor=bool(self.var_local_mon.get()),
+                        local_monitor=bool(self.var_local_mon.get()),
             monitor_exclude_voice=bool(self.var_mon_no_voice.get()),
+            monitor_post_master=bool(self.var_mon_post_master.get()),
             monitor_target_prefix=mon_prefix or "system:playback",
+
             global_off_air=bool(self.var_global_off_air.get()),
             **{
                 k: v
@@ -881,7 +905,22 @@ class SonoBeamVoiceApp:
         self.var_global_off_air.set(not self.var_global_off_air.get())
         self._on_live_param_change()
 
+    def _on_voice_monitor_toggled(self):
+        if not bool(self.var_local_mon.get()) and bool(self.var_mon_post_master.get()):
+            self.var_mon_post_master.set(False)
+        self._on_live_param_change()
+
+    def _toggle_post_master_monitor(self):
+        if _get_active_clock_source() == "system":
+            return
+        new_state = not bool(self.var_mon_post_master.get())
+        self.var_mon_post_master.set(new_state)
+        if new_state and not bool(self.var_local_mon.get()):
+            self.var_local_mon.set(True)
+        self._on_live_param_change()
+
     def _toggle_slot_minus(self, mic_num: int):
+
         sv = self.slot_vars[mic_num]
         sv["is_minus"].set(not sv["is_minus"].get())
         self._on_slot_structure_change(mic_num)
@@ -935,7 +974,17 @@ class SonoBeamVoiceApp:
             self.chk_voice_mon.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "chk_voice_no_voice"):
             self.chk_voice_no_voice.config(state="disabled" if no_soundcard else "normal")
+        pm_on = bool(self.var_mon_post_master.get()) and not no_soundcard
+        if hasattr(self, "btn_voice_post_master"):
+            self.btn_voice_post_master.configure(
+                text="ASCOLTO MASTER: ON" if pm_on else "Ascolto Master",
+                bg="#d97706" if pm_on else "#334155",
+                activebackground="#b45309" if pm_on else "#475569",
+                fg="#ffffff",
+                state="disabled" if no_soundcard else "normal",
+            )
         g_off = bool(self.var_global_off_air.get())
+
         if hasattr(self, "btn_global_off_air"):
             if g_off:
                 self.btn_global_off_air.configure(text="FUORI ONDA (PARLA IN LOCALE)", bg="#d97706", fg="#ffffff")
@@ -1107,6 +1156,21 @@ class SonoBeamVoiceApp:
 
                 ev_list = voice_event_bus.drain_events()
                 if ev_list:
+                    if any("MON_" in ev for ev in ev_list) and os.path.exists(MAIN_CONFIG_PATH):
+                        try:
+                            with config_file_lock():
+                                with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as fp:
+                                    brd_sync = json.load(fp).get("broadcast", {})
+                            if isinstance(brd_sync, dict):
+                                d_mon = bool(brd_sync.get("jack_local_monitor", self.var_local_mon.get()))
+                                d_pm = bool(brd_sync.get("jack_monitor_post_master", False))
+                                def _sync_mon_ui(m_v=d_mon, pm_v=d_pm):
+                                    self.var_local_mon.set(m_v)
+                                    self.var_mon_post_master.set(pm_v)
+                                    self._refresh_leds()
+                                self.root.after(0, _sync_mon_ui)
+                        except Exception:
+                            pass
                     cfg = self._collect_cfg()
                     push_voice_ctrl_to_hub(cfg, bus_active=True)
                     if any("CLOCK_" in ev for ev in ev_list):

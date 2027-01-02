@@ -195,6 +195,7 @@ class BroadcastConfig:
     selected_player: str = "Strawberry"
     jack_source_pattern: str = "strawberry|gst-launch|jackaudiosink"
     jack_local_monitor: bool = False
+    jack_monitor_post_master: bool = False
     jack_monitor_target: str = "system:playback"
     active_tx_tier: str = "custom"    # "custom" | "tx_96" | "tx_128" | "tx_192" | "tx_320"
 
@@ -1749,6 +1750,7 @@ def load_full_config(path: str = CONFIG_PATH) -> Optional[Tuple[ServerConfig, Br
         )
         brd_raw = raw.get("broadcast", {})
         cfg = BroadcastConfig(**{k: v for k, v in brd_raw.items() if k in BroadcastConfig.__dataclass_fields__})
+        cfg.jack_monitor_post_master = False
         if HAL.uses_system_jack_daemon():
             cfg.capture_backend = "jack"
         return srv, cfg

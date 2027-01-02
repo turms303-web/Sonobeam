@@ -7,6 +7,7 @@ controllo DSP libsoxr/dither e gestione kernel audio(4) / pad(4).
 """
 
 
+import json
 import os
 import re
 import select
@@ -303,6 +304,7 @@ class SonoBeamTkApp:
         self.var_selected_player = tk.StringVar(value="Strawberry")
         self.var_jack_src_pattern = tk.StringVar(value="strawberry|gst-launch|jackaudiosink")
         self.var_jack_local_mon = tk.BooleanVar(value=False)
+        self.var_jack_mon_post_master = tk.BooleanVar(value=False)
         self.live_jack_mon_target: str = "system:playback"
         # Ingresso & Formato attivo (Gerarchia: Opus -> Vorbis -> AAC -> MP3 -> FLAC -> WAV)
         self.var_dev = tk.StringVar(value=HAL.default_device)
@@ -1424,6 +1426,17 @@ class SonoBeamTkApp:
         ttk.Label(r_jr2, text="Prefisso Porte Ascolto Locale:", width=26).pack(side="left")
         self.ent_jack_mon_target = ttk.Entry(r_jr2, textvariable=self.var_jack_mon_target, width=26)
         self.ent_jack_mon_target.pack(side="left", padx=(4, 12))
+        self.btn_jack_post_master = tk.Button(
+            r_jr2,
+            text="Ascolto Master",
+            command=self._toggle_jack_post_master,
+            bg="#334155",
+            fg="#ffffff",
+            font=("Arial", 8, "bold"),
+            padx=10,
+            pady=2,
+        )
+        self.btn_jack_post_master.pack(side="left", padx=(0, 10))
         ttk.Button(r_jr2, text="Applica Connessioni JACK Ora", command=self._apply_jack_routing_now).pack(side="left")
 
         f_jmods = ttk.LabelFrame(tab_jack, text="Moduli Studio Esterni (Patchbay SonoBeam_Hub — 0.0 ms)")
@@ -1694,7 +1707,9 @@ class SonoBeamTkApp:
             pass
 
         if src == "system":
+            self.var_jack_mon_post_master.set(False)
             voice_proc = getattr(self, "voice_panel_proc", None)
+
             if voice_proc is not None and voice_proc.poll() is None:
                 try:
                     voice_proc.terminate()
@@ -2160,8 +2175,15 @@ class SonoBeamTkApp:
             _add("s3_lim", "s3_lim_byp", "Ramo Bypass Bit-Transparent (Intatto)", bool(byp_list), "DIRETTO" if byp_list else "NESSUNO", f"Sorgenti che saltano il Limiter senza compressione: {', '.join(byp_list) if byp_list else 'Nessuna'}")
 
             _add("", "s4", "4. Bus di Uscita Multi-Bus (SonoBeam_Hub)", hub_up, "ATTIVO" if hub_up else "STANDBY", "Sommatore finale in memoria condivisa C a 64-bit")
+            pm_tree = bool(self.var_jack_mon_post_master.get()) and mon_on
+            mon_flow_desc = (
+                f"Destinazione: {self.var_jack_mon_target.get()} [ASCOLTO MASTER POST-LIMITER — Identico a broadcast_out]"
+                if pm_tree
+                else f"Destinazione: {self.var_jack_mon_target.get()} (Monitor Regia: Musica + Voce Fuori Onda / Ospiti)"
+            )
             _add("s4", "s4_brd", "Bus Broadcast Master (broadcast_out_1/2)", hub_up, "ATTIVO" if hub_up else "STANDBY", "Somma: Ramo Limiter + Ramo Bypass -> Invio all'Encoder")
-            _add("s4", "s4_mon", "Bus Monitor Cuffie (monitor_out_1/2)", mon_on, "ATTIVO" if mon_on else "SPENTO", f"Destinazione: {self.var_jack_mon_target.get()} (Musica + Voce Fuori Onda / Ospiti)")
+            _add("s4", "s4_mon", "Bus Monitor Cuffie (monitor_out_1/2)", mon_on, "MASTER ON" if pm_tree else ("ATTIVO" if mon_on else "SPENTO"), mon_flow_desc)
+
             _add("s4", "s4_mm", "Matrice Mix-Minus VoIP (mixminus_1..4_out)", voice_up, "ATTIVO" if voice_up else "STANDBY", "Ogni ospite VoIP riceve Musica + Altri Microfoni escludendo sé stesso", default_open=False)
 
             _add("", "s5", "5. Encoding & Trasmissione Finale", self.streaming, "ON AIR" if self.streaming else "STANDBY", f"Cattura 32-bit -> Codec {codec_u} -> Server {self.var_proto.get().upper()}")
@@ -2261,6 +2283,16 @@ class SonoBeamTkApp:
             self.chk_jack_local_mon.config(state="disabled" if no_soundcard else "normal")
         if hasattr(self, "ent_jack_mon_target"):
             self.ent_jack_mon_target.config(state="disabled" if no_soundcard else "normal")
+        if hasattr(self, "btn_jack_post_master"):
+            pm_gui_on = bool(self.var_jack_mon_post_master.get()) and not no_soundcard
+            self.btn_jack_post_master.configure(
+                text="ASCOLTO MASTER: ON" if pm_gui_on else "Ascolto Master",
+                bg="#d97706" if pm_gui_on else "#334155",
+                activebackground="#b45309" if pm_gui_on else "#475569",
+                fg="#ffffff",
+                state="disabled" if no_soundcard else "normal",
+            )
+
         if hasattr(self, "btn_open_voice"):
             self.btn_open_voice.config(
                 state="disabled" if no_soundcard else "normal",
@@ -2485,8 +2517,21 @@ class SonoBeamTkApp:
         if is_jack_running():
             sync_jack_routing(self._build_broadcast_config(), force=True)
 
+    def _toggle_jack_post_master(self):
+        if (self.var_clock_source.get() or "audio").strip().lower() == "system":
+            return
+        new_state = not bool(self.var_jack_mon_post_master.get())
+        self.var_jack_mon_post_master.set(new_state)
+        if new_state and not bool(self.var_jack_local_mon.get()):
+            self.var_jack_local_mon.set(True)
+        self._sync_jack_monitor_to_disk()
+        self._refresh_leds_and_ui()
+
     def _sync_jack_monitor_to_disk(self):
         mon_on = bool(self.var_jack_local_mon.get())
+        if not mon_on and bool(self.var_jack_mon_post_master.get()):
+            self.var_jack_mon_post_master.set(False)
+        pm_on = bool(self.var_jack_mon_post_master.get()) and mon_on
         try:
             from sonobeam_jack import ensure_persistent_jack_hub, update_hub_voice_ctrl
             ensure_persistent_jack_hub("SonoBeam_Hub")
@@ -2504,6 +2549,7 @@ class SonoBeamTkApp:
                     duck_rel_coeff=0.00005,
                     monitor_enable=mon_on,
                     monitor_exclude_voice=True,
+                    monitor_post_master=pm_on,
                 )
 
         except Exception:
@@ -2516,6 +2562,7 @@ class SonoBeamTkApp:
                 srv_disk = self._build_server_config()
                 cfg_disk = self._build_broadcast_config()
             cfg_disk.jack_local_monitor = mon_on
+            cfg_disk.jack_monitor_post_master = pm_on
             save_full_config(srv_disk, cfg_disk, CONFIG_PATH)
             broadcast_sonobeam_event("MON_CHANGED")
         except OSError:
@@ -2744,6 +2791,7 @@ class SonoBeamTkApp:
             selected_player=self.var_selected_player.get().strip() or "Strawberry",
             jack_source_pattern=self.var_jack_src_pattern.get().strip() or "strawberry|gst-launch|jackaudiosink",
             jack_local_monitor=bool(self.var_jack_local_mon.get()),
+            jack_monitor_post_master=bool(self.var_jack_mon_post_master.get()),
             jack_monitor_target=self.var_jack_mon_target.get().strip() or "system:playback",
             active_tx_tier=self.var_active_tier.get(),
             lim_enable=bool(self.var_lim_enable.get()),
@@ -2822,6 +2870,7 @@ class SonoBeamTkApp:
             self.var_selected_player.set(sel_pl if sel_pl in PLAYER_PROFILES else "Strawberry")
             self.var_jack_src_pattern.set(cfg.jack_source_pattern)
             self.var_jack_local_mon.set(cfg.jack_local_monitor)
+            self.var_jack_mon_post_master.set(False)
             self.var_jack_mon_target.set(cfg.jack_monitor_target)
             self.var_lim_enable.set(bool(getattr(cfg, "lim_enable", True)))
             self.var_lim_route_music.set(bool(getattr(cfg, "lim_route_music", False)))
@@ -3612,22 +3661,34 @@ class SonoBeamTkApp:
 
             def _reload_mon_bg():
                 try:
-                    reloaded = load_full_config(CONFIG_PATH)
-                    if reloaded is not None:
-                        disk_mon = bool(reloaded[1].jack_local_monitor)
+                    disk_mon = None
+                    disk_pm = None
+                    if os.path.exists(CONFIG_PATH):
+                        with config_file_lock():
+                            with open(CONFIG_PATH, "r", encoding="utf-8") as fp:
+                                brd_disk = json.load(fp).get("broadcast", {})
+                        if isinstance(brd_disk, dict):
+                            disk_mon = bool(brd_disk.get("jack_local_monitor", False))
+                            disk_pm = bool(brd_disk.get("jack_monitor_post_master", False))
 
-                        def _apply_mon():
-                            if bool(self.var_jack_local_mon.get()) != disk_mon:
-                                self.var_jack_local_mon.set(disk_mon)
-                                if hasattr(self, "cv_jack_mon"):
-                                    self.cv_jack_mon.itemconfig(
-                                        self.led_jack_mon, fill="#00FF00" if disk_mon else "#555555"
-                                    )
+                    if disk_mon is not None and disk_pm is not None:
+                        def _apply_mon(m_val=disk_mon, pm_val=disk_pm):
+                            changed = False
+                            if bool(self.var_jack_local_mon.get()) != m_val:
+                                self.var_jack_local_mon.set(m_val)
+                                changed = True
+                            if bool(self.var_jack_mon_post_master.get()) != pm_val:
+                                self.var_jack_mon_post_master.set(pm_val)
+                                changed = True
+                            if changed:
+                                self._refresh_leds_and_ui()
 
                         try:
                             self.root.after(0, _apply_mon)
                         except RuntimeError:
                             pass
+                except Exception:
+                    pass
                 finally:
                     self._ui_reload_busy = False
 
