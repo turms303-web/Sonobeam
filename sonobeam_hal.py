@@ -847,6 +847,10 @@ class LinuxHAL(BaseAudioHAL):
             if hw_sink:
                 try:
                     subprocess.run(
+                        [pactl_bin, "suspend-sink", hw_sink, "0"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False
+                    )
+                    subprocess.run(
                         [pactl_bin, "set-default-sink", hw_sink],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False
                     )
@@ -864,12 +868,38 @@ class LinuxHAL(BaseAudioHAL):
                                 sname = parts[1].strip()
                                 if sname and not sname.endswith(".monitor") and "SonoBeam" not in sname:
                                     subprocess.run(
+                                        [pactl_bin, "suspend-source", sname, "0"],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False
+                                    )
+                                    subprocess.run(
                                         [pactl_bin, "set-default-source", sname],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False
                                     )
                                     break
                 except (OSError, subprocess.SubprocessError):
                     pass
+                paplay_bin = shutil.which("paplay")
+                if paplay_bin:
+                    try:
+                        silence_20ms = b"\x00" * (int(rate * 0.02) * 4)
+                        subprocess.run(
+                            [
+                                paplay_bin,
+                                "--raw",
+                                f"--rate={rate}",
+                                "--channels=2",
+                                "--format=s16le",
+                                f"--device={hw_sink}",
+                                "--client-name=SonoBeam_Wake",
+                            ],
+                            input=silence_20ms,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=1.5,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
         else:
             self._stop_virtual_sink_proc()
 
