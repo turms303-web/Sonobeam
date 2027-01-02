@@ -319,14 +319,14 @@ def resolve_raw_player_ports(
     pat_raw = (source_pattern or default_rx).strip()
     allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
 
-    internal_excl = excluded_prefixes + (
-        "SonoBeam_Hub:",
-        "SonoBeam_Clock:",
-        "SonoBeam_Dummy_Kick:",
-        "SonoBeam_Jingle_",
-        "SonoBeam_VoIP_",
-        "SonoBeam_MicFeed_",
+    clock_monitors = sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Clock:monitor_")],
+        key=jack_port_sort_key,
     )
+    if clock_monitors:
+        return clock_monitors, clock_monitors
+
+    internal_excl = excluded_prefixes + ("SonoBeam_Hub:", "SonoBeam_Clock:", "SonoBeam_Jingle_", "SonoBeam_VoIP_", "SonoBeam_MicFeed_")
 
     candidates = [
         p for p in out_ports
