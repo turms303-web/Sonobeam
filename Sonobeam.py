@@ -597,7 +597,7 @@ def sync_jack_routing(cfg: BroadcastConfig, force: bool = False) -> Tuple[int, i
     own_prefix = f"{(cfg.jack_client_name or 'SonoBeam_Capture').strip()}:"
     bus_in_prefix = f"{bus_base}_In:"
     bus_out_prefix = f"{bus_base}_Out:"
-    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Virtual_Out", "system:")
+    excluded = (own_prefix, bus_in_prefix, bus_out_prefix, f"{bus_base}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "system:")
 
     mon_prefix = (cfg.jack_monitor_target or "system:playback").strip()
     mon_inputs = resolve_hardware_playback_ports(input_ports, mon_prefix)

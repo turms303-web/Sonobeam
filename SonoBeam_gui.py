@@ -3745,7 +3745,7 @@ class SonoBeamTkApp:
                             query_native_jack_graph()
                         if do_rt and auto_s:
                             bus_b = get_active_voice_bus_name()
-                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_Virtual_Out", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
+                            excl = (f"{cli}:", f"{bus_b}_In:", f"{bus_b}_Out:", f"{bus_b}_Mon:", "SonoBeam_EQ_", "SonoBeam_Hub:", "SonoBeam_VoIP_", "SonoBeam_MicFeed_", "system:")
                             attach_players_to_hub_only(pat, excl, mon_t, allow_hw_monitor=allow_hw)
 
                     finally:

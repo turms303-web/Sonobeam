@@ -518,10 +518,6 @@ class LinuxHAL(BaseAudioHAL):
     diag_button_label = "Verifica Grafo Live (pw-top)"
     jack_drivers = ["pipewire", "alsa", "dummy"]
 
-    def __init__(self) -> None:
-        import atexit
-        atexit.register(self._stop_virtual_sink_proc)
-
     def _find_module_by_prop(self, pactl_bin: str, token: str) -> List[str]:
         found: List[str] = []
         try:
@@ -690,18 +686,6 @@ class LinuxHAL(BaseAudioHAL):
             pass
         return None
 
-    def _stop_virtual_sink_proc(self) -> None:
-        pactl_bin = shutil.which("pactl")
-        if pactl_bin:
-            for mod_id in self._find_module_by_prop(pactl_bin, "SonoBeam_Virtual_Out"):
-                try:
-                    subprocess.run(
-                        [pactl_bin, "unload-module", mod_id],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-
     def _set_alsa_cards_enabled(self, pactl_bin: str, enable: bool) -> None:
         env_c = dict(os.environ, LC_ALL="C")
         try:
@@ -795,36 +779,8 @@ class LinuxHAL(BaseAudioHAL):
 
             if pactl_bin:
                 self._set_alsa_cards_enabled(pactl_bin, enable=False)
-                if not self._find_module_by_prop(pactl_bin, "sink_name=SonoBeam_Virtual_Out"):
-                    try:
-                        subprocess.run(
-                            [
-                                pactl_bin, "load-module", "module-null-sink",
-                                "sink_name=SonoBeam_Virtual_Out",
-                                f"rate={rate}",
-                                "channels=2",
-                                'sink_properties=device.description="SonoBeam_Virtual_Out"',
-                            ],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False
-                        )
-                    except (OSError, subprocess.SubprocessError):
-                        pass
 
-            if pactl_bin:
-                for _ in range(10):
-                    _time.sleep(0.05)
-                    res_s = subprocess.run(
-                        [pactl_bin, "list", "short", "sinks"],
-                        capture_output=True, text=True, timeout=1.0, check=False
-                    )
-                    if "SonoBeam_Virtual_Out" in res_s.stdout:
-                        subprocess.run(
-                            [pactl_bin, "set-default-sink", "SonoBeam_Virtual_Out"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0, check=False
-                        )
-                        break
-
-            return True, f"Clock di Sistema attivo ({rate} Hz): scheda spenta, uscita di sistema su SonoBeam Virtual Out."
+            return True, f"Clock di Sistema attivo ({rate} Hz): scheda spenta, clock JACK master su Dummy-Driver."
 
         if pw_meta:
             try:
@@ -843,7 +799,6 @@ class LinuxHAL(BaseAudioHAL):
                 hw_sink = self._find_first_hardware_sink(pactl_bin)
                 if hw_sink:
                     break
-            self._stop_virtual_sink_proc()
             if hw_sink:
                 try:
                     subprocess.run(
@@ -900,8 +855,6 @@ class LinuxHAL(BaseAudioHAL):
                         )
                     except (OSError, subprocess.SubprocessError):
                         pass
-        else:
-            self._stop_virtual_sink_proc()
 
         return True, "Clock Scheda Audio attivo: quarzo hardware master, ascolto locale instradato da SonoBeam."
 

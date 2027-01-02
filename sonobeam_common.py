@@ -319,18 +319,15 @@ def resolve_raw_player_ports(
     pat_raw = (source_pattern or default_rx).strip()
     allow_hw = any(k in pat_raw.lower() for k in ("system:capture", "alsa_input", "oss_input", "sndio_input", "sun_input"))
 
-    virtual_out_ports = sorted(
-        [
-            p for p in out_ports
-            if p.startswith(("SonoBeam_Virtual_Out:monitor_", "SonoBeam_Pad_Bridge:output_"))
-        ],
+    pad_bridge_ports = sorted(
+        [p for p in out_ports if p.startswith("SonoBeam_Pad_Bridge:output_")],
         key=jack_port_sort_key,
     )
-    if virtual_out_ports:
-        return virtual_out_ports, []
+    if pad_bridge_ports:
+        return pad_bridge_ports, []
 
     internal_excl = excluded_prefixes + (
-        "SonoBeam_Hub:", "SonoBeam_Virtual_Out", "SonoBeam_Pad_Bridge:", "SonoBeam_Jingle_", "SonoBeam_VoIP_", "SonoBeam_MicFeed_"
+        "SonoBeam_Hub:", "SonoBeam_Pad_Bridge:", "SonoBeam_Jingle_", "SonoBeam_VoIP_", "SonoBeam_MicFeed_"
     )
 
     candidates = [
